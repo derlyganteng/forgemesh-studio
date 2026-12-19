@@ -253,6 +253,9 @@ pub fn render_scene_with_vp(
             let c0 = wm.colors.get(i0).copied().unwrap_or(Color::WHITE);
             let c1 = wm.colors.get(i1).copied().unwrap_or(Color::WHITE);
             let c2 = wm.colors.get(i2).copied().unwrap_or(Color::WHITE);
+            let uv0 = wm.uvs.get(i0).copied().unwrap_or(crate::math::Vec2::ZERO);
+            let uv1 = wm.uvs.get(i1).copied().unwrap_or(crate::math::Vec2::ZERO);
+            let uv2 = wm.uvs.get(i2).copied().unwrap_or(crate::math::Vec2::ZERO);
 
             for py in min_y..=max_y {
                 for px in min_x..=max_x {
@@ -273,7 +276,15 @@ pub fn render_scene_with_vp(
                         c0.g * w0 + c1.g * w1 + c2.g * w2,
                         c0.b * w0 + c1.b * w1 + c2.b * w2,
                     );
-                    let albedo = Color::rgb(base_col.r * vc.r, base_col.g * vc.g, base_col.b * vc.b);
+                    let mut albedo = Color::rgb(base_col.r * vc.r, base_col.g * vc.g, base_col.b * vc.b);
+                    if obj.has_custom_texture && !opts.clay_matcap {
+                        let uv = crate::math::Vec2::new(
+                            uv0.x * w0 + uv1.x * w1 + uv2.x * w2,
+                            uv0.y * w0 + uv1.y * w1 + uv2.y * w2,
+                        );
+                        let tc = obj.texture.sample_bilinear(uv);
+                        albedo = Color::rgb(albedo.r * tc.r, albedo.g * tc.g, albedo.b * tc.b);
+                    }
 
                     let hemi = (0.20 + 0.12 * (n.y * 0.5 + 0.5)) * scene.lighting.ibl_strength.clamp(0.15, 1.8);
                     let mut lr = albedo.r * hemi;
