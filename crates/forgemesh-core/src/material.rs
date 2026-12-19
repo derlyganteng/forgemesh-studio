@@ -1,0 +1,199 @@
+//! PBR Materials, 2D UV Texture Canvas, and 3D Vertex/UV Painting tools.
+
+use crate::math::{Color, Vec2, Vec3};
+use crate::mesh::Mesh;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProceduralShader {
+    Solid,
+    Checker,
+    Brick,
+    Marble,
+    Wood,
+    Carbon,
+}
+
+impl ProceduralShader {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Solid => "Solid",
+            Self::Checker => "Checker",
+            Self::Brick => "Brick",
+            Self::Marble => "Marble",
+            Self::Wood => "Wood",
+            Self::Carbon => "Carbon",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Solid => Self::Checker,
+            Self::Checker => Self::Brick,
+            Self::Brick => Self::Marble,
+            Self::Marble => Self::Wood,
+            Self::Wood => Self::Carbon,
+            Self::Carbon => Self::Solid,
+        }
+    }
+
+    pub fn sample(
+        self,
+        p: Vec3,
+        uv: Vec2,
+        scale: f32,
+        base: Color,
+        rough: f32,
+        met: f32,
+    ) -> (Color, f32, f32) {
+        let s = scale.clamp(0.5, 24.0);
+        match self {
+            Self::Solid => (base, rough, met),
+            Self::Checker => {
+                let u = ((p.x + uv.x) * s).floor() as i32;
+                let v = ((p.y + p.z + uv.y) * s).floor() as i32;
+                if ((u + v) & 1) == 0 {
+                    (Color::rgb((base.r * 1.15).min(1.0), (base.g * 1.15).min(1.0), (base.b * 1.15).min(1.0)), (rough * 0.85).max(0.05), met)
+                } else {
+                    (Color::rgb(base.r * 0.32, base.g * 0.34, base.b * 0.38), (rough * 1.15).min(1.0), met)
+                }
+            }
+            Self::Brick => {
+                let row = (p.y * s * 1.2).floor();
+                let x_off = if (row as i32 & 1) == 0 { 0.0 } else { 0.5 };
+                let fx = ((p.x + p.z) * s * 0.65 + x_off).fract().abs();
+                let fy = (p.y * s * 1.2).fract().abs();
+                let mortar = fx < 0.08 || fy < 0.11;
+                if mortar {
+                    (Color::rgb(0.68, 0.67, 0.64), 0.92, 0.0)
+                } else {
+                    let shade = 0.82 + 0.18 * ((row * 1.7 + (p.x * s).floor() * 3.1).sin().abs());
+                    (Color::rgb((base.r * 1.05 * shade).min(1.0), base.g * 0.55 * shade, base.b * 0.45 * shade), 0.78, 0.02)
+                }
+            }
+            Self::Marble => {
+                let turb = (p.x * s * 1.5).sin() * 0.5 + (p.y * s * 2.3).cos() * 0.35 + (p.z * s * 3.1).sin() * 0.25;
+                let vein = ((p.x * s + p.y * s * 0.6 + turb * 2.2).sin() * 0.5 + 0.5).powf(0.35);
+                let c = Color::rgb(
+                    (0.24 + 0.72 * vein) * (0.4 + 0.6 * base.r),
+                    (0.25 + 0.71 * vein) * (0.4 + 0.6 * base.g),
+                    (0.28 + 0.69 * vein) * (0.4 + 0.6 * base.b),
+                );
+                (c, 0.16, 0.05)
+            }
+            Self::Wood => {
+                let rad = ((p.x * p.x + p.z * p.z).sqrt() * s * 2.0 + (p.y * s * 0.5).sin() * 0.8).sin() * 0.5 + 0.5;
+                let c = Color::rgb(
+                    0.34 + 0.36 * rad,
+                    0.20 + 0.24 * rad,
+                    0.10 + 0.12 * rad,
+                );
+                (c, 0.52 + 0.20 * (1.0 - rad), 0.02)
+            }
+            Self::Carbon => {
+                let ix = (p.x * s * 2.5 + p.z * s * 2.5).floor() as i32;
+                let iy = (p.y * s * 2.5).floor() as i32;
+                let weave = ((ix + iy) & 1) == 0;
+                if weave {
+                    (Color::rgb(0.18, 0.20, 0.24), 0.24, 0.65)
+                } else {
+                    (Color::rgb(0.08, 0.09, 0.11), 0.44, 0.35)
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Material {
+    pub name: String,
+    pub base_color: Color,
+    pub roughness: f32,
+    pub metallic: f32,
+    pub emissive: Color,
+    pub shader: ProceduralShader,
+    pub shader_scale: f32,
+}
+
+impl Default for Material {
+    fn default() -> Self {
+        Self {
+            name: "StudioClay".to_string(),
+            base_color: Color::rgb(0.68, 0.74, 0.84),
+            roughness: 0.45,
+            metallic: 0.10,
+            emissive: Color::rgb(0.0, 0.0, 0.0),
+            shader: ProceduralShader::Solid,
+            shader_scale: 4.0,
+        }
+    }
+}
+
+/// 2D RGBA Texture canvas for UV painting.
+#[derive(Debug, Clone)]
+pub struct TextureCanvas {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<Color>,
+}
+
+impl TextureCanvas {
+    pub fn new(width: usize, height: usize, fill: Color) -> Self {
+        let w = width.max(1);
+        let h = height.max(1);
+        Self {
+            width: w,
+            height: h,
+            pixels: vec![fill; w * h],
+        }
+    }
+
+    pub fn sample(&self, uv: Vec2) -> Color {
+        let u = uv.x.clamp(0.0, 0.9999);
+        let v = uv.y.clamp(0.0, 0.9999);
+        let x = (u * self.width as f32) as usize;
+        let y = (v * self.height as f32) as usize;
+        self.pixels[y * self.width + x]
+    }
+
+    /// Paints a soft circular brush dab on the 2D UV canvas.
+    pub fn paint_uv_circle(&mut self, uv: Vec2, radius_uv: f32, color: Color, opacity: f32) {
+        let cx = uv.x * self.width as f32;
+        let cy = uv.y * self.height as f32;
+        let r_px = (radius_uv * self.width.max(self.height) as f32).max(1.0);
+        let x0 = ((cx - r_px).floor() as isize).max(0) as usize;
+        let x1 = ((cx + r_px).ceil() as isize).min(self.width as isize - 1) as usize;
+        let y0 = ((cy - r_px).floor() as isize).max(0) as usize;
+        let y1 = ((cy + r_px).ceil() as isize).min(self.height as isize - 1) as usize;
+
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let dx = x as f32 - cx;
+                let dy = y as f32 - cy;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist <= r_px {
+                    let falloff = 1.0 - (dist / r_px);
+                    let alpha = (falloff * falloff * opacity).clamp(0.0, 1.0);
+                    let idx = y * self.width + x;
+                    self.pixels[idx] = self.pixels[idx].lerp(color, alpha);
+                }
+            }
+        }
+    }
+}
+
+/// Paints vertex colors directly in 3D space with spherical brush falloff.
+pub fn paint_vertices(mesh: &mut Mesh, center: Vec3, radius: f32, color: Color, strength: f32) -> usize {
+    mesh.ensure_attributes();
+    let r = radius.max(1e-4);
+    let mut painted = 0usize;
+    for (i, &v) in mesh.vertices.iter().enumerate() {
+        let d = v.distance(center);
+        if d < r {
+            let t = 1.0 - d / r;
+            let blend = (t * t * strength).clamp(0.0, 1.0);
+            mesh.colors[i] = mesh.colors[i].lerp(color, blend);
+            painted += 1;
+        }
+    }
+    painted
+}
