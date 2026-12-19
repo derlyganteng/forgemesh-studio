@@ -41,7 +41,7 @@ public final class McpBridgeService {
         boolean getAutoFitImports();
     }
 
-    public static final String DEFAULT_WORKER_BASE = "https://forgemesh-studio.workers.dev";
+    public static final String DEFAULT_WORKER_BASE = "https://forgemesh-studio.od8684688.workers.dev";
     public static final int LOCAL_MCP_PORT = 8765;
     private static final String PROTOCOL_VERSION = "2025-03-26";
 
