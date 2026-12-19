@@ -1,0 +1,12 @@
+name = "forgemesh-studio"
+main = "worker.js"
+compatibility_date = "2025-03-01"
+
+[durable_objects]
+bindings = [
+  { name = "MCP_TUNNEL", class_name = "McpTunnelSession" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["McpTunnelSession"]
