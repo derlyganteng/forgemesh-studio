@@ -20,6 +20,11 @@ public class ForgeWgpuView extends SurfaceView implements SurfaceHolder.Callback
     private int activePointerId = MotionEvent.INVALID_POINTER_ID;
     private boolean wasMultiTouch = false;
     private boolean toolCapturedTouch = false;
+    private float orbitSensitivity = 1.0f;
+    private boolean invertOrbitY = false;
+
+    public void setOrbitSensitivity(float s) { this.orbitSensitivity = Math.max(0.3f, Math.min(3.0f, s)); }
+    public void setInvertOrbitY(boolean inv) { this.invertOrbitY = inv; }
     private Runnable onSceneChanged;
 
     public ForgeWgpuView(Context context) {
@@ -196,7 +201,7 @@ public class ForgeWgpuView extends SurfaceView implements SurfaceHolder.Callback
                         float ndcY = 1f - (cy / h) * 2f;
                         NativeBridge.viewportTouch(1, ndcX, ndcY, dx, dy, aspect);
                     } else {
-                        NativeBridge.orbitCamera(-dx * 0.38f, dy * 0.38f, 0f);
+                        NativeBridge.orbitCamera(-dx * 0.38f * orbitSensitivity, (invertOrbitY ? -dy : dy) * 0.38f * orbitSensitivity, 0f);
                     }
                 }
                 return true;
