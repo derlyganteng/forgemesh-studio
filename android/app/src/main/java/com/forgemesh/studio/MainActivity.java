@@ -1,6 +1,8 @@
 package com.forgemesh.studio;
 
 import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.database.Cursor;
@@ -134,6 +136,12 @@ public class MainActivity extends Activity {
     private boolean invertOrbitY = false;
     private int defaultShadingIdx = 0; // 0=Solid, 1=MatCap, 2=Wireframe, 3=X-Ray
     private ImageView settingsTopBtn;
+    private McpBridgeService mcpBridge;
+    private boolean mcpRemoteEnabled = false;
+    private boolean mcpLocalEnabled = false;
+    private String mcpWorkerUrl = McpBridgeService.DEFAULT_WORKER_BASE;
+    private String mcpToken = "";
+    private String mcpStatusText = "OFFLINE";
     private LinearLayout topBarWrapperRef;
     private View topBottomBorderRef;
     private FrameLayout bottomDockRef;
@@ -183,6 +191,14 @@ public class MainActivity extends Activity {
         orbitSensitivity = prefs.getFloat("orbit_sensitivity", 1.0f);
         invertOrbitY = prefs.getBoolean("invert_orbit_y", false);
         defaultShadingIdx = prefs.getInt("default_shading_idx", 0);
+        mcpRemoteEnabled = prefs.getBoolean("mcp_remote_enabled", false);
+        mcpLocalEnabled = prefs.getBoolean("mcp_local_enabled", false);
+        mcpWorkerUrl = prefs.getString("mcp_worker_url", McpBridgeService.DEFAULT_WORKER_BASE);
+        mcpToken = prefs.getString("mcp_token", "");
+        if (mcpToken == null || mcpToken.trim().length() < 12) {
+            mcpToken = McpBridgeService.generateToken();
+            prefs.edit().putString("mcp_token", mcpToken).apply();
+        }
         applyImmersiveFullscreen();
         NativeBridge.initEngine();
         String[] initShades = {"shade_mode_solid", "shade_mode_matcap", "shade_mode_wire", "shade_mode_xray"};
@@ -197,6 +213,24 @@ public class MainActivity extends Activity {
         glView.setOnSceneChangedListener(this::refreshSceneUi);
         glView.setOrbitSensitivity(orbitSensitivity);
         glView.setInvertOrbitY(invertOrbitY);
+        mcpBridge = new McpBridgeService(new McpBridgeService.HostCallback() {
+            @Override
+            public void onSceneMutated(String toastMsg) {
+                hasActiveSession = true;
+                if (glView != null) glView.reloadMesh();
+                refreshSceneUi();
+                if (toastMsg != null && !toastMsg.isEmpty()) showStudioToast(toastMsg);
+            }
+            @Override
+            public void onTunnelStateChanged(String statusLabel, boolean remoteConnected, boolean localRunning) {
+                mcpStatusText = statusLabel;
+            }
+            @Override
+            public boolean getAutoFitImports() {
+                return autoFitImports;
+            }
+        });
+        mcpBridge.configure(mcpWorkerUrl, mcpToken, mcpRemoteEnabled, mcpLocalEnabled);
         rootLayout.addView(glView, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -2425,6 +2459,7 @@ public class MainActivity extends Activity {
             new MenuEntry("export_obj", "Save", ".obj", () -> saveExport("export_obj", activeProjectName + ".obj")),
             new MenuEntry("open", "Import 3D", "obj/glb/fbx+", this::launchModelPicker),
             new MenuEntry("settings", "Settings", "", this::showSettingsModal),
+            new MenuEntry("graph", "MCP Tunnel", "remote", this::showMcpTunnelModal),
             new MenuEntry("export_glb", "Export glTF", ".glb", () -> saveExport("export_glb", activeProjectName + ".glb")),
             new MenuEntry("export_fbx", "Export FBX", ".fbx", () -> saveExport("export_fbx", activeProjectName + ".fbx")),
             new MenuEntry("export_usda", "Export USD", ".usda", () -> saveExport("export_usda", activeProjectName + ".usda")),
@@ -3108,6 +3143,10 @@ public class MainActivity extends Activity {
             .putFloat("orbit_sensitivity", orbitSensitivity)
             .putBoolean("invert_orbit_y", invertOrbitY)
             .putInt("default_shading_idx", defaultShadingIdx)
+            .putBoolean("mcp_remote_enabled", mcpRemoteEnabled)
+            .putBoolean("mcp_local_enabled", mcpLocalEnabled)
+            .putString("mcp_worker_url", mcpWorkerUrl)
+            .putString("mcp_token", mcpToken)
             .apply();
     }
 
@@ -3288,6 +3327,15 @@ public class MainActivity extends Activity {
 
         body.addView(makeSettingsDivider());
 
+        // --- MCP & REMOTE TUNNEL ---
+        body.addView(makePanelSectionLabel("MCP & REMOTE TUNNEL"));
+
+        LinearLayout mcpRow = makeSettingsRow("Remote MCP Tunnel", mcpStatusText);
+        mcpRow.addView(makeStudioToggleChip("Configure", mcpRemoteEnabled || mcpLocalEnabled, v -> showMcpTunnelModal()));
+        body.addView(mcpRow);
+
+        body.addView(makeSettingsDivider());
+
         // --- ENGINE ---
         body.addView(makePanelSectionLabel("ENGINE"));
         TextView engInfo = new TextView(this);
@@ -3345,6 +3393,193 @@ public class MainActivity extends Activity {
         modalOverlay.addView(card, lp);
         modalOverlay.setVisibility(View.VISIBLE);
     }
+
+    private void copyTextToClipboard(String label, String text) {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText(label, text));
+                showStudioToast("Copied: " + text);
+            }
+        } catch (Exception e) {
+            showStudioToast("Copy failed: " + e.getMessage());
+        }
+    }
+
+    private void showMcpTunnelModal() {
+        dismissPopovers();
+        dismissModal();
+
+        LinearLayout card = makeModalCard("MCP Tunnel");
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(0, dp(4), 0, dp(8));
+
+        // Status Pill
+        TextView statusPill = new TextView(this);
+        statusPill.setText("STATUS: " + mcpStatusText);
+        statusPill.setTextSize(10.5f);
+        statusPill.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        boolean active = mcpRemoteEnabled || mcpLocalEnabled;
+        statusPill.setTextColor(active ? Color.parseColor("#ECECEC") : Color.parseColor("#8C8C8C"));
+        statusPill.setPadding(dp(10), dp(6), dp(10), dp(6));
+        GradientDrawable pillBg = new GradientDrawable();
+        pillBg.setCornerRadius(dp(6));
+        pillBg.setColor(active ? Color.parseColor("#2E2E2E") : Color.parseColor("#1D1D1D"));
+        pillBg.setStroke(dp(1), active ? Color.parseColor("#7A7A7A") : Color.parseColor("#3E3E3E"));
+        statusPill.setBackground(pillBg);
+        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pillLp.bottomMargin = dp(8);
+        body.addView(statusPill, pillLp);
+
+        // Remote Tunnel Toggle
+        LinearLayout remoteRow = makeSettingsRow("Remote Cloudflare Tunnel", "Expose MCP over HTTPS token URL");
+        remoteRow.addView(makeStudioToggleChip(mcpRemoteEnabled ? "ON" : "OFF", mcpRemoteEnabled, v -> {
+            mcpRemoteEnabled = !mcpRemoteEnabled;
+            saveStudioPrefs();
+            mcpBridge.configure(mcpWorkerUrl, mcpToken, mcpRemoteEnabled, mcpLocalEnabled);
+            showMcpTunnelModal();
+        }));
+        body.addView(remoteRow);
+
+        // Local Loopback Toggle
+        LinearLayout localRow = makeSettingsRow("Local MCP Server", "127.0.0.1:" + McpBridgeService.LOCAL_MCP_PORT + " (Termux / ADB)");
+        localRow.addView(makeStudioToggleChip(mcpLocalEnabled ? "ON" : "OFF", mcpLocalEnabled, v -> {
+            mcpLocalEnabled = !mcpLocalEnabled;
+            saveStudioPrefs();
+            mcpBridge.configure(mcpWorkerUrl, mcpToken, mcpRemoteEnabled, mcpLocalEnabled);
+            showMcpTunnelModal();
+        }));
+        body.addView(localRow);
+
+        body.addView(makeSettingsDivider());
+        body.addView(makePanelSectionLabel("TUNNEL ENDPOINT & TOKEN"));
+
+        // Worker Base URL input
+        EditText urlInput = new EditText(this);
+        urlInput.setText(mcpWorkerUrl);
+        urlInput.setHint(McpBridgeService.DEFAULT_WORKER_BASE);
+        urlInput.setSingleLine(true);
+        urlInput.setTextSize(11f);
+        urlInput.setTypeface(Typeface.MONOSPACE);
+        urlInput.setTextColor(Color.parseColor("#ECECEC"));
+        urlInput.setHintTextColor(Color.parseColor("#6E6E6E"));
+        urlInput.setPadding(dp(10), dp(7), dp(10), dp(7));
+        GradientDrawable inpBg = new GradientDrawable();
+        inpBg.setCornerRadius(dp(6));
+        inpBg.setColor(Color.parseColor("#181818"));
+        inpBg.setStroke(dp(1), Color.parseColor("#4A4A4A"));
+        urlInput.setBackground(inpBg);
+        LinearLayout.LayoutParams inpLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        inpLp.topMargin = dp(4);
+        inpLp.bottomMargin = dp(8);
+        body.addView(urlInput, inpLp);
+
+        // Full MCP Tunnel URL preview box
+        String fullUrl = McpBridgeService.normalizeBaseUrl(mcpWorkerUrl) + "/" + mcpToken;
+        TextView urlBox = new TextView(this);
+        urlBox.setText(fullUrl);
+        urlBox.setTextSize(10.5f);
+        urlBox.setTypeface(Typeface.MONOSPACE);
+        urlBox.setTextColor(Color.parseColor("#DCDCDC"));
+        urlBox.setPadding(dp(10), dp(8), dp(10), dp(8));
+        GradientDrawable boxBg = new GradientDrawable();
+        boxBg.setCornerRadius(dp(6));
+        boxBg.setColor(Color.parseColor("#161616"));
+        boxBg.setStroke(dp(1), Color.parseColor("#3E3E3E"));
+        urlBox.setBackground(boxBg);
+        urlBox.setOnClickListener(v -> copyTextToClipboard("ForgeMesh MCP URL", fullUrl));
+        LinearLayout.LayoutParams boxLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        boxLp.bottomMargin = dp(8);
+        body.addView(urlBox, boxLp);
+
+        // Action chips: Copy MCP URL, Apply URL, New Token
+        LinearLayout actRow = new LinearLayout(this);
+        actRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        TextView copyBtn = makeStudioToggleChip("Copy MCP URL", true, v ->
+            copyTextToClipboard("ForgeMesh MCP URL", McpBridgeService.normalizeBaseUrl(urlInput.getText().toString()) + "/" + mcpToken));
+        actRow.addView(copyBtn);
+
+        TextView saveUrlBtn = makeStudioToggleChip("Apply URL", false, v -> {
+            mcpWorkerUrl = McpBridgeService.normalizeBaseUrl(urlInput.getText().toString());
+            saveStudioPrefs();
+            mcpBridge.configure(mcpWorkerUrl, mcpToken, mcpRemoteEnabled, mcpLocalEnabled);
+            showStudioToast("Worker URL updated");
+            showMcpTunnelModal();
+        });
+        LinearLayout.LayoutParams suLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        suLp.leftMargin = dp(6);
+        actRow.addView(saveUrlBtn, suLp);
+
+        TextView regenBtn = makeStudioToggleChip("New Token", false, v -> {
+            mcpToken = McpBridgeService.generateToken();
+            saveStudioPrefs();
+            mcpBridge.configure(mcpWorkerUrl, mcpToken, mcpRemoteEnabled, mcpLocalEnabled);
+            showStudioToast("Generated new MCP token");
+            showMcpTunnelModal();
+        });
+        LinearLayout.LayoutParams rgLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rgLp.leftMargin = dp(6);
+        actRow.addView(rgLp != null ? regenBtn : regenBtn, rgLp);
+
+        body.addView(actRow);
+
+        // Recent Activity Log
+        body.addView(makeSettingsDivider());
+        body.addView(makePanelSectionLabel("RECENT MCP ACTIVITY"));
+        java.util.List<String> logs = mcpBridge != null ? mcpBridge.getRecentLogs() : java.util.Collections.emptyList();
+        TextView logTv = new TextView(this);
+        if (logs.isEmpty()) {
+            logTv.setText("No MCP traffic yet. Toggle Remote Tunnel ON and connect your MCP client.");
+        } else {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < Math.min(5, logs.size()); i++) {
+                if (i > 0) sb.append("\n");
+                sb.append(logs.get(i));
+            }
+            logTv.setText(sb.toString());
+        }
+        logTv.setTextSize(10f);
+        logTv.setTypeface(Typeface.MONOSPACE);
+        logTv.setTextColor(Color.parseColor("#9A9A9A"));
+        logTv.setPadding(0, dp(2), 0, dp(4));
+        body.addView(logTv);
+
+        scroll.addView(body);
+        LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(255));
+        scrollLp.topMargin = dp(6);
+        scrollLp.bottomMargin = dp(10);
+        card.addView(scroll, scrollLp);
+
+        // Footer: Back to Settings + Done
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setGravity(Gravity.END);
+        btnRow.addView(makeStudioToggleChip("Back to Settings", false, v -> showSettingsModal()));
+        TextView doneBtn = makeStudioToggleChip("Done", true, v -> dismissModal());
+        LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dLp.leftMargin = dp(8);
+        btnRow.addView(doneBtn, dLp);
+        card.addView(btnRow);
+
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+            dp(390), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+        modalOverlay.addView(card, lp);
+        modalOverlay.setVisibility(View.VISIBLE);
+    }
+
+    @Override protected void onDestroy() { super.onDestroy(); if (mcpBridge != null) mcpBridge.shutdown(); }
 
     @Override protected void onResume() { super.onResume(); applyImmersiveFullscreen(); if (glView != null) glView.onResume(); }
     @Override protected void onPause() { super.onPause(); uiHandler.removeCallbacks(playbackUiTicker); if (glView != null) glView.onPause(); }
