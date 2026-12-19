@@ -858,11 +858,64 @@ fn cmd_paint_uv(st: &mut AppState, req: &JsonVal) -> String {
             obj.texture.paint_uv_circle(Vec2::new(uv[0], uv[1]), radius, color, opacity);
         }
     }
+    if op == "clear" {
+        obj.has_custom_texture = false;
+        obj.texture = forgemesh_core::material::TextureCanvas::new(64, 64, Color::WHITE);
+    } else {
+        if obj.mesh.uvs.len() != obj.mesh.vertices.len() {
+            obj.mesh.uv_unwrap_smart_box();
+        }
+        obj.has_custom_texture = true;
+    }
     let (tw, th) = (obj.texture.width, obj.texture.height);
+    let has_tex = obj.has_custom_texture;
     st.rebuild_buffers();
     ok_json(format!(
-        "\"id\":{},\"op\":\"{}\",\"width\":{},\"height\":{}",
-        id, escape_json(&op), tw, th
+        "\"id\":{},\"op\":\"{}\",\"width\":{},\"height\":{},\"has_texture\":{}",
+        id, escape_json(&op), tw, th, has_tex
+    ))
+}
+
+fn cmd_set_texture_image(st: &mut AppState, req: &JsonVal) -> String {
+    let id = match find_target_id(st, req, "id") {
+        Some(v) => v,
+        None => return err_json("No target object selected"),
+    };
+    let clear = req.get_bool("clear").unwrap_or(false);
+    let obj = match st.scene.objects.iter_mut().find(|o| o.id == id) {
+        Some(o) => o,
+        None => return err_json("Object not found"),
+    };
+    if clear {
+        obj.has_custom_texture = false;
+        obj.texture = forgemesh_core::material::TextureCanvas::new(64, 64, Color::WHITE);
+        st.rebuild_buffers();
+        return ok_json(format!("\"id\":{},\"has_texture\":false", id));
+    }
+    let w = req.get_usize("width").unwrap_or(0);
+    let h = req.get_usize("height").unwrap_or(0);
+    let b64 = match req.get_str("rgb_b64") {
+        Some(s) if !s.is_empty() => s,
+        _ => return err_json("Missing 'rgb_b64' field"),
+    };
+    if w == 0 || h == 0 || w > 512 || h > 512 {
+        return err_json("Texture width/height must be between 1 and 512");
+    }
+    let bytes = forgemesh_core::io_import::decode_base64(b64);
+    if bytes.len() < w * h * 3 {
+        return err_json("Decoded RGB byte length does not match width * height * 3");
+    }
+    let canvas = forgemesh_core::material::TextureCanvas::from_rgb_bytes(w, h, &bytes);
+    if obj.mesh.uvs.len() != obj.mesh.vertices.len() {
+        obj.mesh.uv_unwrap_smart_box();
+    }
+    obj.texture = canvas;
+    obj.has_custom_texture = true;
+    // Set base color to white if it was very dark? Keep user color so tinting still works.
+    st.rebuild_buffers();
+    ok_json(format!(
+        "\"id\":{},\"width\":{},\"height\":{},\"has_texture\":true",
+        id, w, h
     ))
 }
 
@@ -1232,6 +1285,7 @@ pub fn execute_json_command(raw: &str) -> String {
         "add_camera" => cmd_add_camera(&mut st, &req),
         "add_light" => cmd_add_light(&mut st, &req),
         "set_camera_pov" => cmd_set_camera_pov(&mut st, &req),
+        "set_texture_image" => cmd_set_texture_image(&mut st, &req),
         other => err_json(&format!("Unknown native cmd '{}'", other)),
     }
 }
