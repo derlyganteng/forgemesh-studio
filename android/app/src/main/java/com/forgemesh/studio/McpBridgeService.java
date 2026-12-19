@@ -51,22 +51,27 @@ public final class McpBridgeService {
 
     public static final String DEFAULT_WORKER_BASE = "https://forgemesh-studio.od8684688.workers.dev";
     public static final int LOCAL_MCP_PORT = 8765;
-    public static final String APP_VERSION = "3.3.0";
+    public static final String APP_VERSION = "4.0.0";
     private static final String[] PROTOCOL_VERSIONS = { "2025-06-18", "2025-03-26", "2024-11-05" };
     private static final long CLIENT_IDLE_MS = 10L * 60L * 1000L;
     private static final long REGISTER_REFRESH_MS = 15L * 60L * 1000L;
 
     private static final String AI_INSTRUCTIONS =
-        "Connected live to ForgeMesh Studio on Android — a full native 3D modeling, sculpting, UV, rigging, "
-        + "animation, and PBR studio. You have full human-level control over every tool:\n"
-        + "1. EFFICIENCY: Use `batch_execute` to run multiple modeling/transform/material steps in ONE round-trip "
-        + "and set `screenshot: \"quad\"` (or \"single\") on `batch_execute` to immediately inspect your result.\n"
-        + "2. VISUAL FEEDBACK: Call `screenshot` (mode=\"quad\" gives a 4-view Front/Side/Top/3D sheet; mode=\"single\" "
-        + "captures the current camera view) after major edits so you can see proportions, alignment, and materials.\n"
-        + "3. NATIVE CREATION: Use `create_loft` for smooth curved/organic parts (blades, handles, limbs, armor), "
-        + "`create_mesh` for exact custom topology, `add_primitive` (with inline transform + PBR material) for parametric "
-        + "bases, `mesh_edit` for poly/deform/modifier/retopo/boolean ops, and `viewport_stroke` to sculpt, knife-cut, "
-        + "vertex-paint, or place voxels just like a human.";
+        "Connected live to ForgeMesh Studio v4.0 on Android — a Blender-level pure-Rust 3D modeling, procedural CAD, "
+        + "modifier stack, CSG boolean, bmesh topology, sculpting, UV, rigging, animation, and PBR studio.\n"
+        + "1. ULTRA-LOW-TOKEN PROCEDURAL CREATION (native pure-Rust, zero OBJ overhead):\n"
+        + "   - `create_lathe`: revolve a 2D [radius, y] profile (vases, barrels, columns, helmets, wheels, pommels).\n"
+        + "   - `create_sweep`: sweep a 2D profile or circle along a 3D path with Catmull-Rom spline smoothing, per-point "
+        + "scales, and twist (curved blades, horns, pipes, cables, arches, branches, handles).\n"
+        + "   - `create_extrude_2d`: extrude any 2D polygon with multi-segment chamfer/bevel (guards, shields, plates, emblems).\n"
+        + "   - `create_loft` / `create_mesh` / `add_primitive`: all support inline position/rotation/scale, PBR color/metallic/roughness, "
+        + "procedural shaders (solid/checker/brick/marble/wood/carbon), emissive, and smooth_shaded.\n"
+        + "2. BLENDER MODIFIERS, BOOLEANS & BMESH: Use `modifier_stack` (non-destructive mirror/subsurf/solidify/bevel/array_linear/"
+        + "array_radial/twist/taper/bend + apply), `boolean_op` (union/subtract/intersect up to res 64), `edit_elements` (exact face "
+        + "selection by indices/top/bottom/front/back/left/right/normal/box + extrude/inset/bevel/transform/delete/merge/duplicate), "
+        + "and `sculpt_dab` / `paint_uv` / `voxel_ops` for direct 3D world-space sculpting, UV painting, and voxel building.\n"
+        + "3. EFFICIENCY & EYES: Chain up to 40 steps in ONE `batch_execute` call (optional `step_delay_ms` for live visual build-up) "
+        + "and set `screenshot: \"quad\"` (or call `screenshot`) to inspect Front/Side/Top/3D views immediately.";
 
     private static final class ClientSession {
         final String name;
@@ -776,100 +781,40 @@ public final class McpBridgeService {
                 return textToolResult(msg, msg != null && msg.startsWith("ERR:"));
             }
             case "create_mesh": {
-                String objName = args.optString("name", "CustomMesh");
-                JSONArray verts = args.optJSONArray("vertices");
-                JSONArray faces = args.optJSONArray("faces");
-                if (verts == null || verts.length() < 3 || faces == null || faces.length() < 1) {
-                    return textToolResult("ERR: vertices (>=3) and faces (>=1) arrays are required", true);
-                }
-                StringBuilder obj = new StringBuilder();
-                obj.append("o ").append(objName.replaceAll("[^A-Za-z0-9_.-]", "_")).append('\n');
-                for (int i = 0; i < verts.length(); i++) {
-                    JSONArray v = verts.optJSONArray(i);
-                    if (v == null || v.length() < 3) continue;
-                    obj.append(String.format(Locale.US, "v %.5f %.5f %.5f\n",
-                        v.optDouble(0, 0.0), v.optDouble(1, 0.0), v.optDouble(2, 0.0)));
-                }
-                for (int i = 0; i < faces.length(); i++) {
-                    JSONArray f = faces.optJSONArray(i);
-                    if (f == null || f.length() < 3) continue;
-                    obj.append("f");
-                    for (int k = 0; k < f.length(); k++) {
-                        obj.append(' ').append(f.optInt(k, 0) + 1);
-                    }
-                    obj.append('\n');
-                }
-                return spawnNativeMeshObj(objName, obj.toString(), args);
+                return execNativeJson("create_mesh", args);
             }
             case "create_loft": {
-                String objName = args.optString("name", "LoftMesh");
-                JSONArray rings = args.optJSONArray("rings");
-                if (rings == null || rings.length() < 2) {
-                    return textToolResult("ERR: rings array with >= 2 cross-section rings is required", true);
-                }
-                int nRings = rings.length();
-                JSONArray firstRing = rings.optJSONArray(0);
-                if (firstRing == null || firstRing.length() < 3) {
-                    return textToolResult("ERR: each ring needs >= 3 [x,y,z] points", true);
-                }
-                int m = firstRing.length();
-                boolean capStart = args.optBoolean("cap_start", true);
-                boolean capEnd = args.optBoolean("cap_end", true);
-                StringBuilder obj = new StringBuilder();
-                obj.append("o ").append(objName.replaceAll("[^A-Za-z0-9_.-]", "_")).append('\n');
-                int vCount = 0;
-                for (int r = 0; r < nRings; r++) {
-                    JSONArray ring = rings.optJSONArray(r);
-                    if (ring == null || ring.length() != m) {
-                        return textToolResult("ERR: all rings must have the same point count (" + m + ")", true);
-                    }
-                    for (int j = 0; j < m; j++) {
-                        JSONArray p = ring.optJSONArray(j);
-                        obj.append(String.format(Locale.US, "v %.5f %.5f %.5f\n",
-                            p.optDouble(0, 0.0), p.optDouble(1, 0.0), p.optDouble(2, 0.0)));
-                        vCount++;
-                    }
-                }
-                for (int r = 0; r < nRings - 1; r++) {
-                    for (int j = 0; j < m; j++) {
-                        int jn = (j + 1) % m;
-                        int a = r * m + j + 1;
-                        int b = r * m + jn + 1;
-                        int c = (r + 1) * m + jn + 1;
-                        int d = (r + 1) * m + j + 1;
-                        obj.append("f ").append(a).append(' ').append(b).append(' ').append(c).append('\n');
-                        obj.append("f ").append(a).append(' ').append(c).append(' ').append(d).append('\n');
-                    }
-                }
-                if (capStart) {
-                    double cx = 0, cy = 0, cz = 0;
-                    for (int j = 0; j < m; j++) {
-                        JSONArray p = firstRing.optJSONArray(j);
-                        cx += p.optDouble(0, 0.0); cy += p.optDouble(1, 0.0); cz += p.optDouble(2, 0.0);
-                    }
-                    obj.append(String.format(Locale.US, "v %.5f %.5f %.5f\n", cx / m, cy / m, cz / m));
-                    int ci = ++vCount;
-                    for (int j = 0; j < m; j++) {
-                        int jn = (j + 1) % m;
-                        obj.append("f ").append(ci).append(' ').append(jn + 1).append(' ').append(j + 1).append('\n');
-                    }
-                }
-                if (capEnd) {
-                    JSONArray lastRing = rings.optJSONArray(nRings - 1);
-                    double cx = 0, cy = 0, cz = 0;
-                    for (int j = 0; j < m; j++) {
-                        JSONArray p = lastRing.optJSONArray(j);
-                        cx += p.optDouble(0, 0.0); cy += p.optDouble(1, 0.0); cz += p.optDouble(2, 0.0);
-                    }
-                    obj.append(String.format(Locale.US, "v %.5f %.5f %.5f\n", cx / m, cy / m, cz / m));
-                    int ci = ++vCount;
-                    int base = (nRings - 1) * m;
-                    for (int j = 0; j < m; j++) {
-                        int jn = (j + 1) % m;
-                        obj.append("f ").append(ci).append(' ').append(base + j + 1).append(' ').append(base + jn + 1).append('\n');
-                    }
-                }
-                return spawnNativeMeshObj(objName, obj.toString(), args);
+                JSONObject copy = new JSONObject(args.toString());
+                if (copy.has("cap_start") && !copy.has("cap_bottom")) copy.put("cap_bottom", copy.optBoolean("cap_start", true));
+                if (copy.has("cap_end") && !copy.has("cap_top")) copy.put("cap_top", copy.optBoolean("cap_end", true));
+                return execNativeJson("create_loft", copy);
+            }
+            case "create_lathe": {
+                return execNativeJson("create_lathe", args);
+            }
+            case "create_sweep": {
+                return execNativeJson("create_sweep", args);
+            }
+            case "create_extrude_2d": {
+                return execNativeJson("create_extrude_2d", args);
+            }
+            case "boolean_op": {
+                return execNativeJson("boolean_op", args);
+            }
+            case "modifier_stack": {
+                return execNativeJson("modifier", args);
+            }
+            case "edit_elements": {
+                return execNativeJson("edit_elements", args);
+            }
+            case "sculpt_dab": {
+                return execNativeJson("sculpt_dab", args);
+            }
+            case "paint_uv": {
+                return execNativeJson("paint_uv", args);
+            }
+            case "voxel_ops": {
+                return execNativeJson("voxel_ops", args);
             }
 
             // ---------- 3. OBJECT & POLY EDITING ----------
@@ -953,9 +898,13 @@ public final class McpBridgeService {
                                 if (args.has("name")) { NativeBridge.renameObject(oid, args.optString("name")); sb.append("renamed "); }
                                 if (hasTransformArgs(args)) { applyTransformArgs(oid, args); sb.append("transformed "); }
                                 if (hasMaterialArgs(args)) { applyMaterialArgs(oid, args); sb.append("material "); }
-                                if (args.has("smooth")) {
-                                    NativeBridge.dispatchAction(args.optBoolean("smooth") ? "shade_smooth" : "shade_flat");
-                                    sb.append("shading ");
+                                if (args.has("shader") || args.has("shader_scale") || args.has("emissive") || args.has("smooth_shaded") || args.has("smooth")) {
+                                    try {
+                                        JSONObject mReq = normalizeNativeArgs("set_material_ex", args);
+                                        mReq.put("id", oid);
+                                        NativeBridge.execJson(mReq.toString());
+                                        sb.append("shader/shading ");
+                                    } catch (Exception ignored) {}
                                 }
                             }
                             res = sb.length() > 0 ? "Updated #" + oid + " (" + sb.toString().trim() + ")" : "ERR: specify operation or fields";
@@ -1060,6 +1009,9 @@ public final class McpBridgeService {
                 return textToolResult(msg, msg.contains("ERR:"));
             }
             case "set_camera": {
+                if (args.has("yaw_deg") || args.has("pitch_deg") || args.has("distance") || args.has("target") || args.has("fov_deg")) {
+                    return execNativeJson("set_camera_exact", args);
+                }
                 String preset = args.optString("preset", "").toLowerCase(Locale.US);
                 float dx = (float) args.optDouble("yaw", 0.0);
                 float dy = (float) args.optDouble("pitch", 0.0);
@@ -1253,9 +1205,13 @@ public final class McpBridgeService {
                     return textToolResult("ERR: steps array is required", true);
                 }
                 int limit = Math.min(steps.length(), 40);
+                int stepDelayMs = Math.max(0, Math.min(500, args.optInt("step_delay_ms", 0)));
                 JSONArray results = new JSONArray();
                 boolean anyErr = false;
                 for (int i = 0; i < limit; i++) {
+                    if (stepDelayMs > 0 && i > 0) {
+                        try { Thread.sleep(stepDelayMs); } catch (InterruptedException ignored) {}
+                    }
                     JSONObject step = steps.optJSONObject(i);
                     if (step == null) continue;
                     String tName = step.optString("tool", "");
@@ -1400,14 +1356,126 @@ public final class McpBridgeService {
                 .put("metallic", prop("number", "Metallic 0..1")).put("roughness", prop("number", "Roughness 0..1"))
                 .put("smooth", prop("boolean", "Enable smooth shading"))));
         tools.put(toolDef("create_mesh",
-            "Natively construct a custom 3D mesh on-device from JSON vertices and 0-based triangle/quad face indices with inline PBR material.",
+            "Natively construct a custom 3D mesh directly in Rust (zero OBJ overhead) from JSON vertices and 0-based face indices with inline transform, PBR material, and procedural shader.",
             new JSONObject()
                 .put("name", prop("string", "Object name"))
                 .put("vertices", prop("array", "Array of [x,y,z] vertex coordinates"))
-                .put("faces", prop("array", "Array of [i,j,k] 0-based vertex index tuples"))
-                .put("r", prop("number", "Red 0..1")).put("g", prop("number", "Green 0..1")).put("b", prop("number", "Blue 0..1"))
-                .put("metallic", prop("number", "Metallic 0..1")).put("roughness", prop("number", "Roughness 0..1"))
+                .put("faces", prop("array", "Array of [i,j,k,...] 0-based vertex index tuples"))
+                .put("position", prop("array", "[x,y,z]")).put("rotation", prop("array", "[rx,ry,rz] deg")).put("scale", prop("array", "[sx,sy,sz]"))
+                .put("color", prop("array", "[r,g,b] 0..1")).put("metallic", prop("number", "0..1")).put("roughness", prop("number", "0..1"))
+                .put("shader", prop("string", "solid, checker, brick, marble, wood, carbon")).put("shader_scale", prop("number", "0.5..24"))
                 .put("smooth", prop("boolean", "Enable smooth shading"))));
+        tools.put(toolDef("create_lathe",
+            "Revolve a 2D [radius, y] profile around Y in pure Rust (vases, barrels, columns, helmets, wheels, bottles, pommels) in ~30 tokens.",
+            new JSONObject()
+                .put("name", prop("string", "Object name"))
+                .put("profile", prop("array", "Array of [radius, y] points (>=2)"))
+                .put("segments", prop("integer", "Radial segments 3..128 (default 24)"))
+                .put("arc_deg", prop("number", "Revolve angle degrees 5..360 (default 360)"))
+                .put("cap_ends", prop("boolean", "Cap open ends (default true)"))
+                .put("position", prop("array", "[x,y,z]")).put("rotation", prop("array", "[rx,ry,rz] deg")).put("scale", prop("array", "[sx,sy,sz]"))
+                .put("color", prop("array", "[r,g,b] 0..1")).put("metallic", prop("number", "0..1")).put("roughness", prop("number", "0..1"))
+                .put("shader", prop("string", "solid, checker, brick, marble, wood, carbon")).put("smooth", prop("boolean", "Smooth shading"))));
+        tools.put(toolDef("create_sweep",
+            "Sweep a 2D cross-section profile (or circle via radius) along a 3D path with optional Catmull-Rom spline smoothing, per-point scales, and twist (curved blades, horns, pipes, cables, branches, handles).",
+            new JSONObject()
+                .put("name", prop("string", "Object name"))
+                .put("path", prop("array", "Array of [x,y,z] 3D path control points (>=2)"))
+                .put("profile", prop("array", "Optional 2D [u,v] cross-section points (omit for circular tube)"))
+                .put("radius", prop("number", "Tube radius when profile is omitted (default 0.15)"))
+                .put("profile_segments", prop("integer", "Circle segments when profile is omitted (default 12)"))
+                .put("smooth_subdivs", prop("integer", "Catmull-Rom spline subdivisions per segment 0..16 (default 0)"))
+                .put("scales", prop("array", "Optional per-path-point scale multipliers"))
+                .put("twists_deg", prop("array", "Optional per-path-point twist angles in degrees"))
+                .put("closed_path", prop("boolean", "Loop path end-to-start (default false)"))
+                .put("cap_ends", prop("boolean", "Cap start/end (default true)"))
+                .put("position", prop("array", "[x,y,z]")).put("rotation", prop("array", "[rx,ry,rz] deg")).put("scale", prop("array", "[sx,sy,sz]"))
+                .put("color", prop("array", "[r,g,b] 0..1")).put("metallic", prop("number", "0..1")).put("roughness", prop("number", "0..1"))
+                .put("shader", prop("string", "solid, checker, brick, marble, wood, carbon")).put("smooth", prop("boolean", "Smooth shading"))));
+        tools.put(toolDef("create_extrude_2d",
+            "Extrude any 2D [x,z] polygon along Y with optional multi-segment chamfer/bevel (sword guards, shields, plates, gears, emblems).",
+            new JSONObject()
+                .put("name", prop("string", "Object name"))
+                .put("polygon", prop("array", "Array of [x,z] 2D polygon vertices (>=3)"))
+                .put("depth", prop("number", "Extrusion height along Y (default 0.25)"))
+                .put("bevel_size", prop("number", "Chamfer/bevel size (default 0)"))
+                .put("bevel_segments", prop("integer", "Bevel smoothness 1..6 (default 2)"))
+                .put("position", prop("array", "[x,y,z]")).put("rotation", prop("array", "[rx,ry,rz] deg")).put("scale", prop("array", "[sx,sy,sz]"))
+                .put("color", prop("array", "[r,g,b] 0..1")).put("metallic", prop("number", "0..1")).put("roughness", prop("number", "0..1"))
+                .put("shader", prop("string", "solid, checker, brick, marble, wood, carbon")).put("smooth", prop("boolean", "Smooth shading"))));
+        tools.put(toolDef("boolean_op",
+            "Perform watertight world-space CSG Boolean (union, subtract, intersect) between any two objects by ID.",
+            new JSONObject()
+                .put("target_id", prop("integer", "Base object ID"))
+                .put("cutter_id", prop("integer", "Cutter/second object ID"))
+                .put("op", prop("string", "subtract (default), union, intersect"))
+                .put("resolution", prop("integer", "Voxel SDF grid resolution 8..64 (default 28)"))
+                .put("keep_cutter", prop("boolean", "Keep cutter object after boolean (default false)"))
+                .put("name", prop("string", "Optional new name for result"))));
+        tools.put(toolDef("modifier_stack",
+            "Blender-style non-destructive Modifier Stack: add, apply, toggle, remove, clear, or list modifiers on an object.",
+            new JSONObject()
+                .put("id", prop("integer", "Target object ID (defaults to selected)"))
+                .put("action", prop("string", "add, apply, remove, toggle, clear, list"))
+                .put("kind", prop("string", "mirror, subsurf, solidify, bevel, array_linear, array_radial, twist, taper, bend"))
+                .put("axis", prop("string", "Mirror axis: x, y, or z"))
+                .put("levels", prop("integer", "Subsurf levels 1..3"))
+                .put("thickness", prop("number", "Solidify thickness"))
+                .put("amount", prop("number", "Bevel amount"))
+                .put("count", prop("integer", "Array count"))
+                .put("step", prop("number", "Linear array step X"))
+                .put("radius", prop("number", "Radial array radius"))
+                .put("angle", prop("number", "Twist or Bend angle in degrees"))
+                .put("factor", prop("number", "Taper factor"))
+                .put("index", prop("integer", "Modifier index for remove/toggle"))));
+        tools.put(toolDef("edit_elements",
+            "Blender bmesh-style exact topology editing: select faces by indices, normal direction (top/bottom/front/back/left/right/normal), or bounding box, then extrude, inset, bevel, transform, delete, deform, merge_with, or duplicate.",
+            new JSONObject()
+                .put("id", prop("integer", "Target object ID (defaults to selected)"))
+                .put("select_by", prop("string", "all, top, bottom, front, back, left, right, normal, box, indices"))
+                .put("face_indices", prop("array", "Explicit 0-based face indices"))
+                .put("normal", prop("array", "Target normal [nx,ny,nz] when select_by='normal'"))
+                .put("normal_dot", prop("number", "Dot-product threshold (default 0.5)"))
+                .put("box_min", prop("array", "[x,y,z] min when select_by='box'"))
+                .put("box_max", prop("array", "[x,y,z] max when select_by='box'"))
+                .put("op", prop("string", "extrude, inset, bevel, translate, scale, rotate, delete_faces, subdivide, poke, solidify, smooth, twist, taper, bend, flip_normals, mirror, drop_to_floor, center_origin, merge_with, duplicate"))
+                .put("distance", prop("number", "Extrude/poke distance"))
+                .put("ratio", prop("number", "Inset ratio 0.02..0.92"))
+                .put("amount", prop("number", "Bevel amount"))
+                .put("delta", prop("array", "[dx,dy,dz] for translate/duplicate"))
+                .put("scale_xyz", prop("array", "[sx,sy,sz] for scale"))
+                .put("rot_deg", prop("array", "[rx,ry,rz] for rotate"))
+                .put("other_id", prop("integer", "Other object ID for merge_with"))
+                .put("name", prop("string", "Name for duplicate"))));
+        tools.put(toolDef("sculpt_dab",
+            "Apply a direct 3D world-space sculpt brush dab (clay, grab, inflate, crease, smooth, flatten) with optional X symmetry.",
+            new JSONObject()
+                .put("id", prop("integer", "Target object ID"))
+                .put("kind", prop("string", "clay, grab, inflate, crease, smooth, flatten"))
+                .put("center", prop("array", "3D brush center [x,y,z]"))
+                .put("delta", prop("array", "3D drag delta [dx,dy,dz] for grab"))
+                .put("radius", prop("number", "Brush radius (default 0.45)"))
+                .put("strength", prop("number", "Brush strength -2..2 (negative inverts)"))
+                .put("sym_x", prop("boolean", "Mirror across X axis"))));
+        tools.put(toolDef("paint_uv",
+            "Paint directly onto an object's 2D UV TextureCanvas (circle brush or solid fill).",
+            new JSONObject()
+                .put("id", prop("integer", "Target object ID"))
+                .put("op", prop("string", "circle (default) or fill"))
+                .put("uv", prop("array", "[u,v] in 0..1"))
+                .put("radius", prop("number", "UV brush radius 0.01..1"))
+                .put("color", prop("array", "[r,g,b] 0..1"))
+                .put("opacity", prop("number", "0..1"))));
+        tools.put(toolDef("voxel_ops",
+            "Build LEGO/stud voxel structures directly on the 3D voxel grid (add, remove, fill_box, clear, rebuild).",
+            new JSONObject()
+                .put("op", prop("string", "add, remove, fill_box, clear, rebuild"))
+                .put("pos", prop("array", "[x,y,z] integer grid cell"))
+                .put("min", prop("array", "[x,y,z] min for fill_box"))
+                .put("max", prop("array", "[x,y,z] max for fill_box"))
+                .put("color", prop("array", "[r,g,b] 0..1"))
+                .put("stud", prop("boolean", "Add top LEGO stud (default true)"))
+                .put("name", prop("string", "Object name when op='rebuild'"))));
 
         // 3. Object & Poly Editing
         tools.put(toolDef("edit_object",
@@ -1502,7 +1570,8 @@ public final class McpBridgeService {
             "Execute up to 40 MCP tool steps in ONE fast round-trip, with an optional final 'quad' or 'single' PNG screenshot so you can build and visually inspect a whole model in a single call.",
             new JSONObject()
                 .put("steps", prop("array", "Ordered array of { tool: string, arguments: object }"))
-                .put("screenshot", prop("string", "Optional final screenshot mode: 'quad' (4-view) or 'single'"))));
+                .put("screenshot", prop("string", "Optional final screenshot mode: 'quad' (4-view) or 'single'"))
+                .put("step_delay_ms", prop("integer", "Optional delay 0..500 ms between steps to watch live build-up"))));
 
         return tools;
     }
@@ -1595,6 +1664,43 @@ public final class McpBridgeService {
             return "Created " + objName + (newId > 0 ? " (id=" + newId + ")" : "") + " [" + r + "]";
         });
         return textToolResult(msg, msg != null && msg.startsWith("ERR:"));
+    }
+
+    private static JSONObject normalizeNativeArgs(String cmd, JSONObject args) throws Exception {
+        JSONObject req = new JSONObject(args.toString());
+        req.put("cmd", cmd);
+        if (!req.has("position") && (args.has("px") || args.has("py") || args.has("pz"))) {
+            req.put("position", new JSONArray()
+                .put(args.optDouble("px", 0.0)).put(args.optDouble("py", 0.0)).put(args.optDouble("pz", 0.0)));
+        }
+        if (!req.has("rotation") && (args.has("rx") || args.has("ry") || args.has("rz"))) {
+            req.put("rotation", new JSONArray()
+                .put(args.optDouble("rx", 0.0)).put(args.optDouble("ry", 0.0)).put(args.optDouble("rz", 0.0)));
+        }
+        if (!req.has("scale") && (args.has("sx") || args.has("sy") || args.has("sz"))) {
+            req.put("scale", new JSONArray()
+                .put(args.optDouble("sx", 1.0)).put(args.optDouble("sy", 1.0)).put(args.optDouble("sz", 1.0)));
+        }
+        if (!req.has("color") && (args.has("r") || args.has("g") || args.has("b"))) {
+            req.put("color", new JSONArray()
+                .put(args.optDouble("r", 0.8)).put(args.optDouble("g", 0.8)).put(args.optDouble("b", 0.8)));
+        }
+        if (!req.has("smooth_shaded") && args.has("smooth")) {
+            req.put("smooth_shaded", args.optBoolean("smooth", false));
+        }
+        return req;
+    }
+
+    private JSONObject execNativeJson(String cmd, JSONObject args) throws Exception {
+        JSONObject req = normalizeNativeArgs(cmd, args);
+        String payload = req.toString();
+        String raw = runOnMain(() -> {
+            String r = NativeBridge.execJson(payload);
+            host.onSceneMutated("MCP: " + cmd);
+            return r;
+        });
+        boolean isErr = raw == null || !raw.contains("\"ok\":true");
+        return textToolResult(raw != null ? raw : "{\"ok\":false,\"error\":\"null response\"}", isErr);
     }
 
     private static JSONObject prop(String type, String desc) throws Exception {
