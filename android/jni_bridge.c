@@ -32,6 +32,7 @@ extern int32_t forgemesh_rename_object(uint64_t id, const char* name);
 extern int32_t forgemesh_set_transform(uint64_t id, float px, float py, float pz, float rx, float ry, float rz, float sx, float sy, float sz);
 extern int32_t forgemesh_set_material(uint64_t id, float r, float g, float b, float metallic, float roughness);
 extern char* forgemesh_dispatch_action(const char* action_id);
+extern char* forgemesh_exec_json(const char* cmd_json);
 extern char* forgemesh_import_obj(const uint8_t* data, size_t len);
 extern char* forgemesh_import_model(const char* filename, const uint8_t* data, size_t len, int32_t auto_fit);
 extern size_t forgemesh_copy_vertices(float* dst, size_t cap);
@@ -204,6 +205,16 @@ JNIEXPORT jstring JNICALL Java_com_forgemesh_studio_NativeBridge_dispatchAction(
     char* res = forgemesh_dispatch_action(cid);
     (*env)->ReleaseStringUTFChars(env, actionId, cid);
     jstring out = (*env)->NewStringUTF(env, res ? res : "");
+    forgemesh_free_string(res);
+    return out;
+}
+
+JNIEXPORT jstring JNICALL Java_com_forgemesh_studio_NativeBridge_execJson(JNIEnv* env, jclass c, jstring cmdJson) {
+    (void)c;
+    const char* raw = cmdJson ? (*env)->GetStringUTFChars(env, cmdJson, NULL) : "{}";
+    char* res = forgemesh_exec_json(raw);
+    if (cmdJson) (*env)->ReleaseStringUTFChars(env, cmdJson, raw);
+    jstring out = (*env)->NewStringUTF(env, res ? res : "{\"ok\":false}");
     forgemesh_free_string(res);
     return out;
 }
