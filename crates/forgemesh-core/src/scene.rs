@@ -60,7 +60,11 @@ pub enum ModifierKind {
     Solidify(f32),
     Mirror(u8),
     ArrayLinear(usize, f32),
+    ArrayRadial(usize, f32),
     Bevel(f32),
+    Twist(f32),
+    Taper(f32),
+    Bend(f32),
 }
 
 impl ModifierKind {
@@ -70,7 +74,11 @@ impl ModifierKind {
             Self::Solidify(t) => format!("Solidify {:.2}", t),
             Self::Mirror(ax) => format!("Mirror {}", match ax { 0 => "X", 1 => "Y", _ => "Z" }),
             Self::ArrayLinear(n, _) => format!("Array {}x", n),
+            Self::ArrayRadial(n, r) => format!("Radial {}x r{:.2}", n, r),
             Self::Bevel(w) => format!("Bevel {:.2}", w),
+            Self::Twist(a) => format!("Twist {:.0}deg", a),
+            Self::Taper(f) => format!("Taper {:.2}", f),
+            Self::Bend(a) => format!("Bend {:.0}deg", a),
         }
     }
 
@@ -88,17 +96,46 @@ impl ModifierKind {
             }
             Self::ArrayLinear(count, step) => {
                 let mut out = mesh.clone();
-                for i in 1..count {
+                for i in 1..count.max(1) {
                     let mut c = mesh.clone();
                     for v in &mut c.vertices { v.x += step * (i as f32); }
                     out = crate::poly_ops::merge(&out, &c);
                 }
                 out
             }
+            Self::ArrayRadial(count, radius) => {
+                let n = count.max(1);
+                let mut acc = Mesh::empty();
+                for i in 0..n {
+                    let deg = 360.0 * (i as f32) / (n as f32);
+                    let mut copy = mesh.clone();
+                    if radius.abs() > 1e-5 {
+                        crate::poly_ops::translate(&mut copy, Vec3::new(radius, 0.0, 0.0));
+                    }
+                    crate::poly_ops::rotate_euler_deg(&mut copy, Vec3::new(0.0, deg, 0.0));
+                    acc = crate::poly_ops::merge(&acc, &copy);
+                }
+                acc
+            }
             Self::Bevel(w) => {
                 let mut m = mesh.clone();
                 let all: Vec<usize> = (0..m.faces.len()).collect();
                 crate::poly_ops::bevel_faces(&mut m, &all, w);
+                m
+            }
+            Self::Twist(angle_deg) => {
+                let mut m = mesh.clone();
+                crate::poly_ops::deform_twist(&mut m, angle_deg);
+                m
+            }
+            Self::Taper(factor) => {
+                let mut m = mesh.clone();
+                crate::poly_ops::deform_taper(&mut m, factor);
+                m
+            }
+            Self::Bend(angle_deg) => {
+                let mut m = mesh.clone();
+                crate::poly_ops::deform_bend(&mut m, angle_deg);
                 m
             }
         }
