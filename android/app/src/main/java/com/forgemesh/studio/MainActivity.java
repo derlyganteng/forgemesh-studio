@@ -1298,4 +1298,654 @@ public class MainActivity extends Activity {
             body.addView(expRow);
 
             LinearLayout envToggleRow = new LinearLayout(this);
+            envToggleRow.setOrientation(LinearLayout.HORIZONTAL);
+            envToggleRow.setPadding(0, dp(4), 0, dp(6));
+            TextView sunChip = makeStudioToggleChip("Sun " + sunAz + "°", false, v -> {
+                dispatchAndNotify("light_sun_rot");
+                showLightingRenderPanel(anchor);
+            });
+            TextView aoChip = makeStudioToggleChip(ao > 0.1f ? "AO ON" : "AO OFF", ao > 0.1f, v -> {
+                dispatchAndNotify("light_ao_toggle");
+                showLightingRenderPanel(anchor);
+            });
+            TextView rstChip = makeStudioToggleChip("Reset", false, v -> {
+                dispatchAndNotify("light_reset");
+                showLightingRenderPanel(anchor);
+            });
+            LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            lp2.leftMargin = dp(4);
+            LinearLayout.LayoutParams lp3 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.85f);
+            lp3.leftMargin = dp(4);
+            envToggleRow.addView(sunChip, lp1);
+            envToggleRow.addView(aoChip, lp2);
+            envToggleRow.addView(rstChip, lp3);
+            body.addView(envToggleRow);
+
+            // 3. Add Lights Row
+            body.addView(makePanelSectionLabel("LIGHTS (MAX 4)"));
+            LinearLayout addLightRow = new LinearLayout(this);
+            addLightRow.setOrientation(LinearLayout.HORIZONTAL);
+            addLightRow.setGravity(Gravity.CENTER);
+            addLightRow.addView(makeIconMicroBtn("light_sun", "+Sun", () -> { dispatchAndNotify("add_light_sun"); showLightingRenderPanel(anchor); }, null, null));
+            addLightRow.addView(makeIconMicroBtn("light_point", "+Point", () -> { dispatchAndNotify("add_light_point"); showLightingRenderPanel(anchor); }, null, null));
+            addLightRow.addView(makeIconMicroBtn("light_spot", "+Spot", () -> { dispatchAndNotify("add_light_spot"); showLightingRenderPanel(anchor); }, null, null));
+            addLightRow.addView(makeIconMicroBtn("light_area", "+Area", () -> { dispatchAndNotify("add_light_area"); showLightingRenderPanel(anchor); }, null, null));
+            body.addView(addLightRow);
+
+            // 4. Active Lights List
+            if (lights != null) {
+                for (int i = 0; i < lights.length(); i++) {
+                    JSONObject li = lights.getJSONObject(i);
+                    final long lid = li.getLong("id");
+                    String lname = li.optString("name", "Light");
+                    String lkind = li.optString("kind", "Sun");
+                    boolean len = li.optBoolean("enabled", true);
+                    float lint = (float) li.optDouble("intensity", 1.0);
+                    JSONArray lc = li.optJSONArray("color");
+                    int lcol = lc != null ? Color.rgb(
+                        (int) (clamp01((float) lc.optDouble(0, 1.0)) * 255),
+                        (int) (clamp01((float) lc.optDouble(1, 1.0)) * 255),
+                        (int) (clamp01((float) lc.optDouble(2, 1.0)) * 255)
+                    ) : Color.WHITE;
+
+                    LinearLayout lrow = new LinearLayout(this);
+                    lrow.setOrientation(LinearLayout.HORIZONTAL);
+                    lrow.setGravity(Gravity.CENTER_VERTICAL);
+                    lrow.setPadding(dp(4), dp(4), dp(4), dp(4));
+
+                    String ikey = "Point".equals(lkind) ? "light_point"
+                        : ("Spot".equals(lkind) ? "light_spot"
+                        : ("Area".equals(lkind) ? "light_area" : "light_sun"));
+                    ImageView liv = new ImageView(this);
+                    liv.setImageDrawable(new OutlineIconDrawable(this, ikey, len));
+                    lrow.addView(liv, new LinearLayout.LayoutParams(dp(15), dp(15)));
+
+                    TextView ltv = new TextView(this);
+                    ltv.setText(" " + lname);
+                    ltv.setTextSize(10.5f);
+                    ltv.setTextColor(len ? Color.WHITE : Color.parseColor("#666666"));
+                    ltv.setSingleLine(true);
+                    lrow.addView(ltv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                    View cdot = new View(this);
+                    GradientDrawable cbg = new GradientDrawable();
+                    cbg.setColor(lcol);
+                    cbg.setCornerRadius(dp(6));
+                    cbg.setStroke(dp(1), Color.parseColor("#888888"));
+                    cdot.setBackground(cbg);
+                    cdot.setOnClickListener(v -> {
+                        NativeBridge.cycleLightColor(lid);
+                        glView.reloadMesh();
+                        showLightingRenderPanel(anchor);
+                    });
+                    LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(16), dp(16));
+                    clp.rightMargin = dp(4);
+                    lrow.addView(cdot, clp);
+
+                    lrow.addView(makeWinIconCtrl("minus", v -> {
+                        NativeBridge.stepLightIntensity(lid, -0.35f);
+                        glView.reloadMesh();
+                        showLightingRenderPanel(anchor);
+                    }));
+                    TextView itv = new TextView(this);
+                    itv.setText(String.format(Locale.US, "%.1f", lint));
+                    itv.setTextSize(9.5f);
+                    itv.setTypeface(Typeface.MONOSPACE);
+                    itv.setTextColor(Color.parseColor("#CCCCCC"));
+                    itv.setPadding(dp(3), 0, dp(3), 0);
+                    lrow.addView(itv);
+                    lrow.addView(makeWinIconCtrl("plus", v -> {
+                        NativeBridge.stepLightIntensity(lid, 0.35f);
+                        glView.reloadMesh();
+                        showLightingRenderPanel(anchor);
+                    }));
+
+                    ImageView eye = new ImageView(this);
+                    eye.setPadding(dp(4), dp(4), dp(2), dp(4));
+                    eye.setImageDrawable(new OutlineIconDrawable(this, len ? "eye_on" : "eye_off",
+                        len ? Color.WHITE : Color.parseColor("#666666")));
+                    eye.setOnClickListener(v -> {
+                        NativeBridge.toggleLightEnabled(lid);
+                        glView.reloadMesh();
+                        showLightingRenderPanel(anchor);
+                    });
+                    lrow.addView(eye, new LinearLayout.LayoutParams(dp(22), dp(22)));
+                    body.addView(lrow);
+                }
+            }
+
+            // 5. Render Output Settings
+            View sep = new View(this);
+            sep.setBackgroundColor(Color.parseColor("#3A3A3A"));
+            LinearLayout.LayoutParams sepLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+            sepLp.topMargin = dp(6);
+            sepLp.bottomMargin = dp(6);
+            body.addView(sep, sepLp);
+
+            body.addView(makePanelSectionLabel("RENDER"));
+            LinearLayout rOptRow = new LinearLayout(this);
+            rOptRow.setOrientation(LinearLayout.HORIZONTAL);
+            TextView resChip = makeStudioToggleChip(resLbl, true, v -> {
+                dispatchAndNotify("render_res_cycle");
+                showLightingRenderPanel(anchor);
+            });
+            TextView bgChip = makeStudioToggleChip(alphaBg ? "Alpha" : "Studio", alphaBg, v -> {
+                dispatchAndNotify("render_bg_toggle");
+                showLightingRenderPanel(anchor);
+            });
+            TextView clayChip = makeStudioToggleChip("Clay", clayPass, v -> {
+                dispatchAndNotify("render_clay_toggle");
+                showLightingRenderPanel(anchor);
+            });
+            TextView gridChip = makeStudioToggleChip("Grid", showGrid, v -> {
+                dispatchAndNotify("render_grid_toggle");
+                showLightingRenderPanel(anchor);
+            });
+            for (int i = 0; i < 4; i++) {
+                TextView c = i == 0 ? resChip : (i == 1 ? bgChip : (i == 2 ? clayChip : gridChip));
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                if (i > 0) rlp.leftMargin = dp(4);
+                rOptRow.addView(c, rlp);
+            }
+            body.addView(rOptRow);
+
+            LinearLayout rGoRow = new LinearLayout(this);
+            rGoRow.setOrientation(LinearLayout.HORIZONTAL);
+            rGoRow.setPadding(0, dp(6), 0, 0);
+            TextView snapBtn = makeStudioToggleChip("Render PNG", true, v -> {
+                dismissPopovers();
+                dispatchAndNotify("render_snap");
+            });
+            TextView quadBtn = makeStudioToggleChip("4-View Sheet", false, v -> {
+                dismissPopovers();
+                dispatchAndNotify("render_quad");
+            });
+            LinearLayout.LayoutParams glp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            LinearLayout.LayoutParams glp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            glp2.leftMargin = dp(6);
+            rGoRow.addView(snapBtn, glp1);
+            rGoRow.addView(quadBtn, glp2);
+            body.addView(rGoRow);
+        } catch (Exception ignored) {}
+
+        scroll.addView(body);
+        card.addView(scroll, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(panelW, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = left;
+        lp.topMargin = top;
+        popoverOverlay.addView(card, lp);
+        popoverOverlay.setVisibility(View.VISIBLE);
+    }
+
+    private TextView makePanelSectionLabel(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(9f);
+        tv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tv.setLetterSpacing(0.12f);
+        tv.setTextColor(Color.parseColor("#888E98"));
+        tv.setPadding(dp(2), dp(2), dp(2), dp(4));
+        return tv;
+    }
+
+    private TextView makeMiniMetric(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(9.5f);
+        tv.setTypeface(Typeface.MONOSPACE);
+        tv.setTextColor(Color.WHITE);
+        tv.setGravity(Gravity.CENTER);
+        tv.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        return tv;
+    }
+
+    private TextView makeStudioToggleChip(String text, boolean active, View.OnClickListener click) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(10f);
+        tv.setTypeface(Typeface.MONOSPACE, active ? Typeface.BOLD : Typeface.NORMAL);
+        tv.setTextColor(active ? cPillActiveFg() : Color.parseColor("#D8DCE2"));
+        tv.setGravity(Gravity.CENTER);
+        tv.setPadding(dp(4), dp(6), dp(4), dp(6));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(active ? cPillActiveBg() : cChipBg());
+        bg.setCornerRadius(dp(7));
+        bg.setStroke(dp(1), active ? cAccent() : cBorder());
+        tv.setBackground(bg);
+        tv.setOnClickListener(click);
+        return tv;
+    }
+
+    private void showCustomMenu(View anchor, String title, MenuEntry[] entries) {
+        dismissPopovers();
+        int[] loc = new int[2];
+        anchor.getLocationInWindow(loc);
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        int menuW = dp(246);
+        int left = Math.max(dp(8), Math.min(loc[0], screenW - menuW - dp(8)));
+        int top = Math.min(loc[1] + anchor.getHeight() + dp(3), screenH - dp(120));
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setClickable(true);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(cPanelBg(0xF5));
+        bg.setCornerRadius(dp(12));
+        bg.setStroke(dp(1), cBorder());
+        card.setBackground(bg);
+        card.setPadding(dp(6), dp(6), dp(6), dp(6));
+
+        TextView hdr = new TextView(this);
+        hdr.setText(title.toUpperCase(Locale.US));
+        hdr.setTextSize(9.5f);
+        hdr.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        hdr.setLetterSpacing(0.14f);
+        hdr.setTextColor(Color.parseColor("#888888"));
+        hdr.setPadding(dp(10), dp(4), dp(10), dp(6));
+        card.addView(hdr);
+
+        View sep = new View(this);
+        sep.setBackgroundColor(Color.parseColor("#3A3A3A"));
+        card.addView(sep, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(0, dp(4), 0, dp(2));
+
+        for (final MenuEntry e : entries) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(10), dp(8), dp(10), dp(8));
+
+            ImageView iv = new ImageView(this);
+            iv.setLayoutParams(new LinearLayout.LayoutParams(dp(16), dp(16)));
+            iv.setImageDrawable(new OutlineIconDrawable(this, e.iconKey, true));
+            row.addView(iv);
+
+            TextView lbl = new TextView(this);
+            lbl.setText("  " + e.label);
+            lbl.setTextSize(12.5f);
+            lbl.setTextColor(Color.parseColor("#F0F0F0"));
+            lbl.setSingleLine(true);
+            row.addView(lbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            if (e.badge != null && !e.badge.isEmpty()) {
+                TextView bd = new TextView(this);
+                bd.setText(e.badge);
+                bd.setTextSize(10f);
+                bd.setTypeface(Typeface.MONOSPACE);
+                bd.setTextColor(Color.parseColor("#8E94A0"));
+                bd.setPadding(dp(6), 0, 0, 0);
+                row.addView(bd);
+            }
+
+            row.setOnClickListener(v -> {
+                dismissPopovers();
+                e.action.run();
+            });
+            list.addView(row);
+        }
+        scroll.addView(list);
+
+        int maxH = Math.max(dp(160), (int) (screenH * 0.72f) - top);
+        card.addView(scroll, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        FrameLayout.LayoutParams cLp = new FrameLayout.LayoutParams(menuW, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cLp.leftMargin = left;
+        cLp.topMargin = top;
+        if (entries.length * dp(36) > maxH) cLp.height = maxH;
+        popoverOverlay.addView(card, cLp);
+        popoverOverlay.setVisibility(View.VISIBLE);
+    }
+
+    private interface TextConsumer { void accept(String s); }
+
+    private void showCustomInputModal(String title, String initial, boolean numeric, String confirmLabel, TextConsumer onOk) {
+        dismissModal();
+        LinearLayout card = makeModalCard(title);
+
+        EditText et = new EditText(this);
+        et.setText(initial);
+        et.setTextColor(Color.WHITE);
+        et.setTextSize(13.5f);
+        et.setTypeface(Typeface.MONOSPACE);
+        et.setPadding(dp(12), dp(10), dp(12), dp(10));
+        if (numeric) {
+            et.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL | InputType.TYPE_NUMBER_FLAG_SIGNED);
+        }
+        GradientDrawable ebg = new GradientDrawable();
+        ebg.setColor(Color.parseColor("#181818"));
+        ebg.setCornerRadius(dp(8));
+        ebg.setStroke(dp(1), Color.parseColor("#5A5A5A"));
+        et.setBackground(ebg);
+        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        elp.topMargin = dp(10);
+        elp.bottomMargin = dp(14);
+        card.addView(et, elp);
+
+        card.addView(makeModalButtons("Cancel", confirmLabel, () -> {
+            String val = et.getText().toString().trim();
+            dismissModal();
+            onOk.accept(val);
+        }));
+
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(290), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+        modalOverlay.addView(card, lp);
+        modalOverlay.setVisibility(View.VISIBLE);
+    }
+
+    private void showCustomConfirmModal(String title, String body, String confirmLabel, Runnable onConfirm) {
+        dismissModal();
+        LinearLayout card = makeModalCard(title);
+
+        TextView msg = new TextView(this);
+        msg.setText(body);
+        msg.setTextSize(12.5f);
+        msg.setTextColor(Color.parseColor("#BDBDBD"));
+        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mlp.topMargin = dp(8);
+        mlp.bottomMargin = dp(14);
+        card.addView(msg, mlp);
+
+        card.addView(makeModalButtons("Cancel", confirmLabel, () -> {
+            dismissModal();
+            onConfirm.run();
+        }));
+
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(280), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+        modalOverlay.addView(card, lp);
+        modalOverlay.setVisibility(View.VISIBLE);
+    }
+
+    private LinearLayout makeModalCard(String title) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setClickable(true);
+        card.setPadding(dp(16), dp(14), dp(16), dp(14));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(cPanelBg(0xF7));
+        bg.setCornerRadius(dp(14));
+        bg.setStroke(dp(1), cBorder());
+        card.setBackground(bg);
+
+        TextView tv = new TextView(this);
+        tv.setText(title);
+        tv.setTextSize(13.5f);
+        tv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tv.setTextColor(Color.WHITE);
+        card.addView(tv);
+        return card;
+    }
+
+    private LinearLayout makeModalButtons(String cancelText, String okText, Runnable onOk) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.END);
+
+        TextView cancel = new TextView(this);
+        cancel.setText(cancelText);
+        cancel.setTextSize(12f);
+        cancel.setTextColor(Color.parseColor("#CCCCCC"));
+        cancel.setPadding(dp(14), dp(8), dp(14), dp(8));
+        GradientDrawable cbg = new GradientDrawable();
+        cbg.setColor(Color.parseColor("#2E2E2E"));
+        cbg.setCornerRadius(dp(8));
+        cbg.setStroke(dp(1), Color.parseColor("#555555"));
+        cancel.setBackground(cbg);
+        cancel.setOnClickListener(v -> dismissModal());
+        row.addView(cancel);
+
+        row.addView(makeSpacer(dp(8)));
+
+        TextView ok = new TextView(this);
+        ok.setText(okText);
+        ok.setTextSize(12f);
+        ok.setTypeface(Typeface.DEFAULT_BOLD);
+        ok.setTextColor(Color.parseColor("#141414"));
+        ok.setPadding(dp(16), dp(8), dp(16), dp(8));
+        GradientDrawable obg = new GradientDrawable();
+        obg.setColor(Color.parseColor("#F2F2F2"));
+        obg.setCornerRadius(dp(8));
+        ok.setBackground(obg);
+        ok.setOnClickListener(v -> onOk.run());
+        row.addView(ok);
+
+        return row;
+    }
+
+    // ==================== ROBLOX + BLENDER EXPLORER & INSPECTOR ====================
+
+    private LinearLayout buildExplorerDrawer() {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor("#EE202020"));
+        bg.setStroke(dp(1), Color.parseColor("#5A5A5A"));
+        bg.setCornerRadius(dp(12));
+        panel.setBackground(bg);
+        panel.setClickable(true);
+        panel.setPadding(dp(8), dp(8), dp(8), dp(8));
+
+        LinearLayout hdr = new LinearLayout(this);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        hdr.setPadding(dp(4), dp(2), dp(2), dp(6));
+
+        ImageView exIco = new ImageView(this);
+        exIco.setImageDrawable(new OutlineIconDrawable(this, "explorer", true));
+        hdr.addView(exIco, new LinearLayout.LayoutParams(dp(15), dp(15)));
+
+        explorerTitleTv = new TextView(this);
+        explorerTitleTv.setText(" Scene");
+        explorerTitleTv.setTextSize(10.5f);
+        explorerTitleTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        explorerTitleTv.setTextColor(Color.WHITE);
+        hdr.addView(explorerTitleTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        multiSelBtn = makeWinIconCtrl("multiselect", v -> {
+            multiSelectMode = !multiSelectMode;
+            multiSelBtn.setImageDrawable(new OutlineIconDrawable(this, "multiselect",
+                multiSelectMode ? Color.parseColor("#FF9A3C") : Color.parseColor("#B4BAC4")));
+            refreshSceneUi();
+            showStudioToast(multiSelectMode ? "Multi-Select: ON" : "Multi-Select: OFF");
+        });
+        hdr.addView(multiSelBtn);
+        hdr.addView(makeSpacer(dp(3)));
+        hdr.addView(makeWinIconCtrl("select_all", v -> {
+            multiSelectMode = true;
+            if (multiSelBtn != null) {
+                multiSelBtn.setImageDrawable(new OutlineIconDrawable(this, "multiselect", Color.parseColor("#FF9A3C")));
+            }
+            NativeBridge.selectAllObjects();
+            glView.reloadMesh();
+            refreshSceneUi();
+        }));
+        hdr.addView(makeSpacer(dp(3)));
+        hdr.addView(makeWinIconCtrl("plus", this::showAddMenu));
+        hdr.addView(makeSpacer(dp(3)));
+        hdr.addView(makeWinIconCtrl("close", v -> toggleExplorerDrawer()));
+        panel.addView(hdr);
+
+        ScrollView treeScroll = new ScrollView(this);
+        treeScroll.setVerticalScrollBarEnabled(false);
+        explorerTreeContainer = new LinearLayout(this);
+        explorerTreeContainer.setOrientation(LinearLayout.VERTICAL);
+        treeScroll.addView(explorerTreeContainer);
+        panel.addView(treeScroll, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 0.46f));
+
+        View sep = new View(this);
+        sep.setBackgroundColor(Color.parseColor("#444444"));
+        LinearLayout.LayoutParams sepLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+        sepLp.setMargins(0, dp(6), 0, dp(6));
+        panel.addView(sep, sepLp);
+
+
+
+        ScrollView propScroll = new ScrollView(this);
+        propScroll.setVerticalScrollBarEnabled(false);
+        inspectorContainer = new LinearLayout(this);
+        inspectorContainer.setOrientation(LinearLayout.VERTICAL);
+        propScroll.addView(inspectorContainer);
+        panel.addView(propScroll, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 0.54f));
+
+        return panel;
+    }
+
+    private void toggleExplorerDrawer() {
+        explorerOpen = !explorerOpen;
+        explorerDrawer.setVisibility(explorerOpen ? View.VISIBLE : View.GONE);
+        setTopTabHighlight(explorerTabIcon, explorerTabLabel, "explorer", explorerOpen);
+        if (explorerOpen) refreshSceneUi();
+    }
+
+    private void refreshSceneUi() {
+        refreshTimelineUi();
+        try {
+            JSONObject root = new JSONObject(NativeBridge.getSceneHierarchyJson());
+            JSONArray objs = root.getJSONArray("objects");
+            String mode = root.optString("mode", "object");
+            int tv = root.optInt("total_verts", 0);
+            int tf = root.optInt("total_faces", 0);
+            int tt = root.optInt("total_tris", 0);
+            int sf = root.optInt("sel_faces", 0);
+            int sv = root.optInt("sel_verts", 0);
+            int frame = root.optInt("frame", 1);
+            int fps = root.optInt("fps", 24);
+            int selCount = root.optInt("selected_count", 0);
+            boolean knifeActive = root.optBoolean("knife_active", false);
+            boolean knifeMid = root.optBoolean("knife_mid", false);
+            int knifeAxis = root.optInt("knife_axis", -1);
+            boolean knifeAngle = root.optBoolean("knife_angle", false);
+            boolean knifeThru = root.optBoolean("knife_thru", false);
+            updateKnifeHudUi(knifeActive, knifeMid, knifeThru, knifeAxis, knifeAngle);
+            long primarySelId = root.optLong("selected_id", -1L);
+
+            JSONObject selectedObj = null;
+            for (int i = 0; i < objs.length(); i++) {
+                JSONObject o = objs.getJSONObject(i);
+                if (o.optLong("id", -2L) == primarySelId) { selectedObj = o; break; }
+                if (selectedObj == null && o.optBoolean("selected", false)) { selectedObj = o; }
+            }
+
+            String selName = selCount > 1
+                ? (selCount + " sel")
+                : (selectedObj != null ? selectedObj.optString("name", "None") : "None");
+            if ("edit".equals(mode)) {
+                statsBadge.setText(selName + " · " + sf + "f " + sv + "v");
+            } else if ("animate".equals(mode)) {
+                statsBadge.setText(selName + " · F" + frame + " · " + fps + "fps");
+            } else {
+                statsBadge.setText(selName + " · " + tv + "v " + tf + "f");
+            }
+
+            if (!explorerOpen) return;
+
+            if (explorerTitleTv != null) {
+                explorerTitleTv.setText(selCount > 1 ? (" Scene · " + selCount + " sel") : " Scene");
+            }
+            explorerTreeContainer.removeAllViews();
+
+            for (int i = 0; i < objs.length(); i++) {
+                JSONObject o = objs.getJSONObject(i);
+                final long id = o.getLong("id");
+                final String name = o.getString("name");
+                final boolean sel = o.optBoolean("selected", false);
+                final boolean vis = o.optBoolean("visible", true);
+                final int vCount = o.optInt("verts", 0);
+                final int fCount = o.optInt("faces", 0);
+                final int kCount = o.optInt("keys", 0);
+
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(dp(8), dp(6), dp(6), dp(6));
+                GradientDrawable rbg = new GradientDrawable();
+                rbg.setColor(sel ? Color.parseColor("#383838") : Color.TRANSPARENT);
+                rbg.setCornerRadius(dp(7));
+                if (sel) rbg.setStroke(dp(1), cAccent());
+                row.setBackground(rbg);
+
+                if (multiSelectMode || selCount > 1) {
+                    ImageView chk = new ImageView(this);
+                    chk.setPadding(dp(2), dp(2), dp(4), dp(2));
+                    chk.setImageDrawable(new OutlineIconDrawable(
+                        this, sel ? "check_on" : "check_off",
+                        sel ? Color.parseColor("#FF9A3C") : Color.parseColor("#7C828C")));
+                    chk.setOnClickListener(v -> {
+                        NativeBridge.toggleSelectObject(id);
+                        glView.reloadMesh();
+                        refreshSceneUi();
+                    });
+                    row.addView(chk, new LinearLayout.LayoutParams(dp(20), dp(20)));
+                }
+                ImageView icon = new ImageView(this);
+                icon.setLayoutParams(new LinearLayout.LayoutParams(dp(15), dp(15)));
+                icon.setImageDrawable(new OutlineIconDrawable(this, kCount > 0 ? "anim_key_insert" : "add_cube", sel));
+                row.addView(icon);
+
+                TextView lbl = new TextView(this);
+                String meta = kCount > 0 ? (" [" + kCount + "k]") : (" (" + vCount + "v " + fCount + "f)");
+                lbl.setText(" " + name + meta);
+                lbl.setTextSize(11f);
+                lbl.setTextColor(vis ? (sel ? Color.WHITE : Color.parseColor("#CCCCCC")) : Color.parseColor("#666666"));
+                lbl.setSingleLine(true);
+                row.addView(lbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                ImageView eyeBtn = new ImageView(this);
+                eyeBtn.setPadding(dp(4), dp(4), dp(4), dp(4));
+                eyeBtn.setImageDrawable(new OutlineIconDrawable(
+                    this, vis ? "eye_on" : "eye_off", vis ? Color.WHITE : Color.parseColor("#666666")));
+                eyeBtn.setOnClickListener(v -> {
+                    NativeBridge.toggleVisibility(id);
+                    glView.reloadMesh();
+                    refreshSceneUi();
+                });
+                row.addView(eyeBtn, new LinearLayout.LayoutParams(dp(24), dp(24)));
+
+                row.setOnClickListener(v -> {
+                    if (multiSelectMode) {
+                        NativeBridge.toggleSelectObject(id);
+                    } else {
+                        NativeBridge.selectObject(id);
+                    }
+                    glView.reloadMesh();
+                    refreshSceneUi();
+                });
+                row.setOnLongClickListener(v -> {
+                    NativeBridge.selectObject(id);
+                    showRenameModal(id, name);
+                    return true;
+                });
+
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                rlp.bottomMargin = dp(3);
+                explorerTreeContainer.addView(row, rlp);
+            }
+
+            inspectorContainer.removeAllViews();
+            if (selectedObj == null) {
+                TextView none = new TextView(this);
+                none.setText("No selection");
+                none.setTextSize(11.5f);
+                none.setTextColor(Color.parseColor("#808080"));
+                inspectorContainer.addView(none);
+                return;
+            }
+
+            final long selId = selectedObj.getLong("id");
+            final String selObjName = selectedObj.getString("name");
+            final JSONArray pos = selectedObj.getJSONArray("pos");
 // __NEXT_CHUNK__
