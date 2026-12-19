@@ -9,6 +9,7 @@ pub mod math;
 pub mod mesh;
 pub mod poly_ops;
 pub mod primitives;
+pub mod project;
 pub mod registry;
 pub mod render;
 pub mod rig;
