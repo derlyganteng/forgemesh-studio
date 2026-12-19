@@ -219,7 +219,7 @@ impl AppState {
                 return Some(if self.active_tool == "move" { m.transform_point(tl) } else { m.transform_point(h) });
             }
         }
-        let wm = obj.world_mesh(anim_t);
+        let wm = self.scene.object_world_mesh(obj, anim_t);
         if self.workspace_mode == "edit" {
             let mut sum = Vec3::ZERO;
             let mut count = 0usize;
@@ -399,7 +399,7 @@ impl AppState {
         let mut wire = Vec::new();
         for obj in &self.scene.objects {
             if !obj.visible { continue; }
-            let wm = obj.world_mesh(t);
+            let wm = self.scene.object_world_mesh(obj, t);
             let is_sel = self.scene.is_selected(obj.id);
             let (r, g, b) = if is_sel { (0.95, 0.96, 1.0) } else { (0.34, 0.37, 0.42) };
             for (a, b_idx) in wm.unique_edges() {
@@ -415,7 +415,7 @@ impl AppState {
         let mut edit_pts = Vec::new();
         if let Some(obj) = self.scene.selected() {
             if obj.visible {
-                let wm = obj.world_mesh(t);
+                let wm = self.scene.object_world_mesh(obj, t);
                 if is_edit {
                     for (fi, face) in wm.faces.iter().enumerate() {
                         let sel_f = self.selected_faces.contains(&fi);
@@ -483,7 +483,7 @@ impl AppState {
                 if !obj.visible || self.scene.selected_id == Some(obj.id) || !self.scene.is_selected(obj.id) {
                     continue;
                 }
-                let wm = obj.world_mesh(t);
+                let wm = self.scene.object_world_mesh(obj, t);
                 for (a, b_idx) in wm.unique_edges() {
                     let va = wm.vertices[a];
                     let vb = wm.vertices[b_idx];
@@ -772,7 +772,7 @@ impl AppState {
         let mut best: Option<(u64, usize, Vec3, f32)> = None;
         for obj in &self.scene.objects {
             if !obj.visible { continue; }
-            let wm = obj.world_mesh(None);
+            let wm = self.scene.object_world_mesh(obj, None);
             for (fi, face) in wm.faces.iter().enumerate() {
                 if face.len() < 3 { continue; }
                 for k in 1..(face.len() - 1) {
@@ -793,7 +793,7 @@ impl AppState {
     fn pick_closest_vertex_ndc(&self, ndc_x: f32, ndc_y: f32, aspect: f32) -> Option<usize> {
         let obj = self.scene.selected()?;
         if !obj.visible { return None; }
-        let wm = obj.world_mesh(None);
+        let wm = self.scene.object_world_mesh(obj, None);
         let mut best: Option<(usize, f32)> = None;
         for (vi, &v) in wm.vertices.iter().enumerate() {
             if let Some((vx, vy, _)) = self.project_to_ndc(v, aspect) {
@@ -809,7 +809,7 @@ impl AppState {
     fn pick_closest_edge_ndc(&self, ndc_x: f32, ndc_y: f32, aspect: f32) -> Option<(usize, usize)> {
         let obj = self.scene.selected()?;
         if !obj.visible { return None; }
-        let wm = obj.world_mesh(None);
+        let wm = self.scene.object_world_mesh(obj, None);
         let mut best: Option<((usize, usize), f32)> = None;
         for (a, b) in wm.unique_edges() {
             if let (Some((ax, ay, _)), Some((bx, by, _))) = (
@@ -969,7 +969,7 @@ pub extern "C" fn forgemesh_viewport_touch(
             let sel_id = obj.id;
             let m = obj.transform.matrix();
             let mesh_clone = obj.mesh.clone();
-            let wm = obj.world_mesh(None);
+            let wm = app.scene.object_world_mesh(obj, None);
             let bb = wm.bounds();
             let (bmin, bmax) = (bb.min, bb.max);
             let center = (bmin + bmax) * 0.5;
@@ -1481,9 +1481,10 @@ pub extern "C" fn forgemesh_scene_hierarchy_json() -> *mut c_char {
         let s = obj.transform.scale;
         let c = obj.material.base_color;
         let kcount = obj.anim_track.keyframes.len();
+        let pid_json = obj.parent_id.map(|pid| pid.to_string()).unwrap_or_else(|| "null".into());
         objs_json.push(format!(
-            r#"{{"id":{},"name":"{}","visible":{},"selected":{},"smooth":{},"verts":{},"faces":{},"tris":{},"keys":{},"pos":[{:.3},{:.3},{:.3}],"rot":[{:.2},{:.2},{:.2}],"scale":[{:.3},{:.3},{:.3}],"color":[{:.3},{:.3},{:.3}],"metallic":{:.3},"roughness":{:.3}}}"#,
-            obj.id, escape_json(&obj.name), obj.visible, sel, obj.smooth_shaded,
+            r#"{{"id":{},"name":"{}","parent_id":{},"visible":{},"selected":{},"smooth":{},"verts":{},"faces":{},"tris":{},"keys":{},"pos":[{:.3},{:.3},{:.3}],"rot":[{:.2},{:.2},{:.2}],"scale":[{:.3},{:.3},{:.3}],"color":[{:.3},{:.3},{:.3}],"metallic":{:.3},"roughness":{:.3}}}"#,
+            obj.id, escape_json(&obj.name), pid_json, obj.visible, sel, obj.smooth_shaded,
             v, f, tr, kcount,
             p.x, p.y, p.z, r.x, r.y, r.z, s.x, s.y, s.z,
             c.r, c.g, c.b, obj.material.metallic, obj.material.roughness
@@ -2111,9 +2112,9 @@ pub unsafe extern "C" fn forgemesh_dispatch_action(action_id: *const c_char) -> 
             if sel_ids.len() >= 2 {
                 app.scene.push_undo("Join Selected (Ctrl+J)");
                 let to_join: Vec<_> = app.scene.objects.iter().filter(|o| sel_ids.contains(&o.id)).cloned().collect();
-                let mut acc = to_join[0].world_mesh(None);
+                let mut acc = app.scene.object_world_mesh(&to_join[0], None);
                 for o in &to_join[1..] {
-                    acc = poly_ops::merge(&acc, &o.world_mesh(None));
+                    acc = poly_ops::merge(&acc, &app.scene.object_world_mesh(o, None));
                 }
                 app.scene.objects.retain(|o| !sel_ids.contains(&o.id));
                 app.scene.add_object("Joined_Mesh", acc);
@@ -2123,9 +2124,9 @@ pub unsafe extern "C" fn forgemesh_dispatch_action(action_id: *const c_char) -> 
                 Err("Need 2+ objects to Join".into())
             } else {
                 app.scene.push_undo("Join All (Ctrl+J)");
-                let mut acc = app.scene.objects[0].world_mesh(None);
+                let mut acc = app.scene.object_world_mesh(&app.scene.objects[0], None);
                 for o in &app.scene.objects[1..] {
-                    acc = poly_ops::merge(&acc, &o.world_mesh(None));
+                    acc = poly_ops::merge(&acc, &app.scene.object_world_mesh(o, None));
                 }
                 app.scene.objects.clear();
                 app.scene.add_object("Joined_Mesh", acc);
@@ -3494,5 +3495,45 @@ mod gauntlet_tests {
         assert!(r_cam.contains(r#""ok":true"#), "cam={}", r_cam);
         let r_mat = native_exec::execute_json_command(&format!(r#"{{"cmd":"set_material_ex","id":{},"shader":"carbon","shader_scale":6.0,"metallic":0.8,"roughness":0.25,"smooth_shaded":true}}"#, id_a));
         assert!(r_mat.contains(r#""ok":true"#), "mat={}", r_mat);
+
+        // 9. v4.5.0 Smooth SDF Sculpt / Metaballs (Surface Nets)
+        let r_sdf = native_exec::execute_json_command(r#"{"cmd":"create_sdf_sculpt","name":"OrganicBlob","resolution":20,"smooth_iters":1,"primitives":[{"shape":"sphere","center":[0,0,0],"radius":0.6,"op":"union"},{"shape":"sphere","center":[0,0.65,0],"radius":0.42,"op":"smooth_union","blend_k":0.2},{"shape":"capsule","a":[-0.5,0.2,0],"b":[0.5,0.2,0],"radius":0.16,"op":"smooth_union","blend_k":0.15},{"shape":"sphere","center":[0,0.65,0.35],"radius":0.15,"op":"smooth_subtract","blend_k":0.08}]}"#);
+        assert!(r_sdf.contains(r#""ok":true"#) && r_sdf.contains(r#""name":"OrganicBlob""#), "sdf={}", r_sdf);
+        let id_sdf = extract_id(&r_sdf);
+
+        // 10. v4.5.0 Smooth SDF Boolean with smooth_k fillet
+        let r_sa = native_exec::execute_json_command(r#"{"cmd":"create_extrude_2d","name":"SmoothBase","polygon":[[-0.8,-0.8],[0.8,-0.8],[0.8,0.8],[-0.8,0.8]],"depth":1.2}"#);
+        let r_sb = native_exec::execute_json_command(r#"{"cmd":"create_lathe","name":"SmoothPeg","profile":[[0.35,-0.8],[0.35,0.8]],"segments":12,"position":[0.3,0.2,0]}"#);
+        let id_sa = extract_id(&r_sa);
+        let id_sb = extract_id(&r_sb);
+        let r_sbool = native_exec::execute_json_command(&format!(r#"{{"cmd":"boolean_op","target_id":{},"cutter_id":{},"op":"union","resolution":18,"smooth_k":0.12}}"#, id_sa, id_sb));
+        assert!(r_sbool.contains(r#""ok":true"#) && r_sbool.contains(r#""smooth_k":0.120"#), "sbool={}", r_sbool);
+
+        // 11. v4.5.0 Parent-Child Hierarchy + Cycle Protection + World Bounds Propagation
+        let r_parent = native_exec::execute_json_command(r#"{"cmd":"create_mesh","name":"ParentRig","vertices":[[-0.5,-0.5,-0.5],[0.5,-0.5,-0.5],[0.5,0.5,-0.5],[-0.5,0.5,-0.5],[-0.5,-0.5,0.5],[0.5,-0.5,0.5],[0.5,0.5,0.5],[-0.5,0.5,0.5]],"faces":[[0,3,2,1],[4,5,6,7],[0,1,5,4],[2,3,7,6],[0,4,7,3],[1,2,6,5]],"position":[10.0,0.0,0.0]}"#);
+        let id_parent = extract_id(&r_parent);
+        let r_child = native_exec::execute_json_command(&format!(r#"{{"cmd":"create_mesh","name":"ChildPart","vertices":[[-0.5,-0.5,-0.5],[0.5,-0.5,-0.5],[0.5,0.5,-0.5],[-0.5,0.5,-0.5],[-0.5,-0.5,0.5],[0.5,-0.5,0.5],[0.5,0.5,0.5],[-0.5,0.5,0.5]],"faces":[[0,3,2,1],[4,5,6,7],[0,1,5,4],[2,3,7,6],[0,4,7,3],[1,2,6,5]],"position":[2.0,0.0,0.0],"parent_id":{}}}"#, id_parent));
+        assert!(r_child.contains(r#""ok":true"#), "child={}", r_child);
+        let id_child = extract_id(&r_child);
+        let r_cyc = native_exec::execute_json_command(&format!(r#"{{"cmd":"set_parent","id":{},"parent_id":{}}}"#, id_parent, id_child));
+        assert!(r_cyc.contains(r#""ok":false"#), "cycle should fail: {}", r_cyc);
+        let r_bnd = native_exec::execute_json_command(&format!(r#"{{"cmd":"inspect_bounds","id":{}}}"#, id_child));
+        assert!(r_bnd.contains(r#""ok":true"#) && r_bnd.contains(r#""center":[12.0000,"#), "bounds={}", r_bnd);
+        let r_sbnd = native_exec::execute_json_command(r#"{"cmd":"inspect_bounds"}"#);
+        assert!(r_sbnd.contains(r#""ok":true"#) && r_sbnd.contains(r#""scene_bounds""#), "scene_bounds={}", r_sbnd);
+
+        // 12. v4.5.0 Auto-Frame Camera (frame_scene)
+        let r_frame = native_exec::execute_json_command(&format!(r#"{{"cmd":"frame_scene","id":{},"yaw_deg":35,"pitch_deg":22,"padding":1.3}}"#, id_child));
+        assert!(r_frame.contains(r#""ok":true"#) && r_frame.contains(r#""target":[12.0000,"#), "frame={}", r_frame);
+
+        // 13. v4.5.0 Higher-Res Procedural UV Painting (256x256 + gradient/noise/line/rect/checker)
+        let r_uv1 = native_exec::execute_json_command(&format!(r#"{{"cmd":"paint_uv","id":{},"op":"gradient","resolution":256,"color":[0.2,0.3,0.8],"color_b":[0.9,0.5,0.2],"vertical":true}}"#, id_sdf));
+        assert!(r_uv1.contains(r#""ok":true"#) && r_uv1.contains(r#""width":256"#), "uv1={}", r_uv1);
+        let r_uv2 = native_exec::execute_json_command(&format!(r#"{{"cmd":"paint_uv","id":{},"op":"noise","scale":10.0,"color":[0.1,0.1,0.1],"color_b":[0.8,0.8,0.8],"opacity":0.35}}"#, id_sdf));
+        assert!(r_uv2.contains(r#""ok":true"#), "uv2={}", r_uv2);
+        let r_uv3 = native_exec::execute_json_command(&format!(r#"{{"cmd":"paint_uv","id":{},"op":"line","uv0":[0.1,0.1],"uv1":[0.9,0.9],"radius":0.02,"color":[1.0,1.0,1.0]}}"#, id_sdf));
+        assert!(r_uv3.contains(r#""ok":true"#), "uv3={}", r_uv3);
+        let r_uv4 = native_exec::execute_json_command(&format!(r#"{{"cmd":"paint_uv","id":{},"op":"checker","cells":8,"color":[0.9,0.9,0.9],"color_b":[0.1,0.1,0.1],"opacity":0.25}}"#, id_sdf));
+        assert!(r_uv4.contains(r#""ok":true"#), "uv4={}", r_uv4);
     }
 }
