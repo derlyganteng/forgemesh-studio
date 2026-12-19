@@ -32,7 +32,7 @@ const DEFAULT_PROTOCOL_VERSION = PROTOCOL_VERSIONS[0];
 const SERVER_INFO = {
   name: "forgemesh-studio-mcp",
   title: "ForgeMesh Studio",
-  version: "3.2.0",
+  version: "3.3.0",
 };
 
 const CORS_HEADERS = {
@@ -810,7 +810,7 @@ export class McpTunnelSession {
         this.sessions.set(sessionId, { clientName, lastSeen: Date.now() });
 
         const instructions = online
-          ? "Connected live to ForgeMesh Studio on Android. Tools mutate the active 3D scene in real time (primitives, transforms, PBR materials, universal 3D model import/export, knife/UV/retopo/sculpt actions, camera, and PNG snapshots)."
+          ? "Connected live to ForgeMesh Studio on Android — a full native 3D modeling, sculpting, UV, rigging, animation, and PBR studio. Use `batch_execute` (with optional `screenshot: \"quad\"`) to combine multiple modeling/transform/material steps + visual inspection in ONE round-trip. Call `screenshot` (quad 4-view or single) after major edits so you can visually verify your 3D model. Use `create_loft`, `create_mesh`, `add_primitive`, `mesh_edit`, and `viewport_stroke` to build natively on-device."
           : "ForgeMesh Studio on Android is currently offline. Open ForgeMesh Studio and turn ON Settings -> MCP Tunnel so tool calls can reach your 3D scene.";
 
         return jsonResponse(
