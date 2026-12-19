@@ -60,6 +60,9 @@ pub(crate) struct AppState {
     anim_playing: bool,
     anim_time: f32,
     last_vertex_buf: Vec<f32>,
+    last_atlas_rgba: Vec<u8>,
+    last_atlas_w: u32,
+    last_atlas_h: u32,
     last_wire_buf: Vec<f32>,
     last_sel_overlay_buf: Vec<f32>,
     last_edit_points_buf: Vec<f32>,
@@ -117,6 +120,9 @@ pub(crate) fn state() -> &'static Mutex<AppState> {
             anim_playing: false,
             anim_time: 0.0,
             last_vertex_buf: Vec::new(),
+            last_atlas_rgba: vec![255, 255, 255, 255],
+            last_atlas_w: 1,
+            last_atlas_h: 1,
             last_wire_buf: Vec::new(),
             last_sel_overlay_buf: Vec::new(),
             last_edit_points_buf: Vec::new(),
@@ -420,8 +426,12 @@ impl AppState {
         let t = if self.anim_playing { Some(self.anim_time) } else { None };
         let is_edit = self.workspace_mode == "edit";
 
-        // 1. 12-float PBR vertex buffer
-        self.last_vertex_buf = self.scene.build_gl_pbr_vertex_buffer(t, is_edit, &self.selected_faces, self.uv_checker);
+        // 1. 14-float PBR vertex buffer + 2D Albedo Texture Atlas
+        let (vbuf, atlas_rgba, atlas_w, atlas_h) = self.scene.build_gl_pbr_vertex_buffer_with_atlas(t, is_edit, &self.selected_faces, self.uv_checker);
+        self.last_vertex_buf = vbuf;
+        self.last_atlas_rgba = atlas_rgba;
+        self.last_atlas_w = atlas_w;
+        self.last_atlas_h = atlas_h;
 
         // 2. Full wireframe buffer
         let mut wire = Vec::new();
@@ -1572,14 +1582,15 @@ pub extern "C" fn forgemesh_scene_hierarchy_json() -> *mut c_char {
         let r = obj.transform.rotation_deg;
         let s = obj.transform.scale;
         let c = obj.material.base_color;
+        let em = obj.material.emissive;
         let kcount = obj.anim_track.keyframes.len();
         let pid_json = obj.parent_id.map(|pid| pid.to_string()).unwrap_or_else(|| "null".into());
         objs_json.push(format!(
-            r#"{{"id":{},"name":"{}","kind":"{}","parent_id":{},"visible":{},"selected":{},"smooth":{},"verts":{},"faces":{},"tris":{},"keys":{},"fov":{:.1},"intensity":{:.2},"pos":[{:.3},{:.3},{:.3}],"rot":[{:.2},{:.2},{:.2}],"scale":[{:.3},{:.3},{:.3}],"color":[{:.3},{:.3},{:.3}],"metallic":{:.3},"roughness":{:.3}}}"#,
-            obj.id, escape_json(&obj.name), obj.kind.as_str(), pid_json, obj.visible, sel, obj.smooth_shaded,
+            r#"{{"id":{},"name":"{}","kind":"{}","parent_id":{},"visible":{},"selected":{},"smooth":{},"has_texture":{},"verts":{},"faces":{},"tris":{},"keys":{},"fov":{:.1},"intensity":{:.2},"pos":[{:.3},{:.3},{:.3}],"rot":[{:.2},{:.2},{:.2}],"scale":[{:.3},{:.3},{:.3}],"color":[{:.3},{:.3},{:.3}],"emissive":[{:.3},{:.3},{:.3}],"metallic":{:.3},"roughness":{:.3}}}"#,
+            obj.id, escape_json(&obj.name), obj.kind.as_str(), pid_json, obj.visible, sel, obj.smooth_shaded, obj.has_custom_texture,
             v, f, tr, kcount, obj.camera_fov_deg, obj.light_intensity,
             p.x, p.y, p.z, r.x, r.y, r.z, s.x, s.y, s.z,
-            c.r, c.g, c.b, obj.material.metallic, obj.material.roughness
+            c.r, c.g, c.b, em.r, em.g, em.b, obj.material.metallic, obj.material.roughness
         ));
     }
 
@@ -2735,6 +2746,7 @@ pub unsafe extern "C" fn forgemesh_dispatch_action(action_id: *const c_char) -> 
             Ok(format!("Exported USD ({} KB, {} anim)", app.last_export_buf.len().max(1024) / 1024, tracks))
         }
         "export_stl" => { app.last_export_buf = io::export_stl_binary(&app.scene); Ok(format!("Exported STL ({} KB)", app.last_export_buf.len().max(1024) / 1024)) }
+        "save_project" => { app.last_export_buf = forgemesh_core::project::save_project_json(&app.scene).into_bytes(); Ok(format!("Saved Project ({} KB)", app.last_export_buf.len().max(1024) / 1024)) }
         "export_obj" => { app.last_export_buf = io::export_obj(&app.scene, None).into_bytes(); Ok(format!("Exported OBJ ({} KB)", app.last_export_buf.len().max(1024) / 1024)) }
         "mode_uv" => {
             app.workspace_mode = "uv".into();
@@ -3155,6 +3167,22 @@ pub unsafe extern "C" fn forgemesh_import_model(
     };
     let bytes = slice::from_raw_parts(data, len);
     let mut app = state().lock().unwrap();
+    if fname.to_ascii_lowercase().ends_with(".fmproj") {
+        let text = String::from_utf8_lossy(bytes);
+        let msg = match forgemesh_core::project::load_project_json(&text) {
+            Ok(loaded_scene) => {
+                let n_obj = loaded_scene.objects.len();
+                app.scene = loaded_scene;
+                app.camera_pov_mode = false;
+                app.anim_playing = false;
+                app.clear_sub_selection();
+                app.rebuild_buffers();
+                format!("Loaded Project ({} objects)", n_obj)
+            }
+            Err(e) => format!("ERR: {}", e),
+        };
+        return CString::new(msg).unwrap().into_raw();
+    }
     let msg = match io::import_model(fname, bytes, auto_fit != 0) {
         Ok(model) => {
             let fmt = model.format.clone();
@@ -3392,7 +3420,7 @@ pub extern "C" fn forgemesh_wgpu_render_frame(dt_sec: f32) -> i32 {
     };
 
     let aspect = host.aspect();
-    let (vp, eye, shading_mode, wire_ov, show_grid, env_preset, env_params, l_pos, l_col, needs_upload, gen, mesh_b, wire_b, sel_b, pts_b, gz_b) = {
+    let (vp, eye, shading_mode, wire_ov, show_grid, env_preset, env_params, l_pos, l_col, needs_upload, gen, mesh_b, wire_b, sel_b, pts_b, gz_b, atlas_b, atlas_w, atlas_h) = {
         let mut app = state().lock().unwrap();
         if app.anim_playing {
             let dt = dt_sec.clamp(0.0, 0.1);
@@ -3440,18 +3468,22 @@ pub extern "C" fn forgemesh_wgpu_render_frame(dt_sec: f32) -> i32 {
                 app.last_vertex_buf.clone(), app.last_wire_buf.clone(),
                 app.last_sel_overlay_buf.clone(), app.last_edit_points_buf.clone(),
                 app.last_gizmo_buf.clone(),
+                app.last_atlas_rgba.clone(),
+                app.last_atlas_w,
+                app.last_atlas_h,
             )
         } else {
             (
                 vp_m, [eye_v.x, eye_v.y, eye_v.z], app.shading_mode, app.wireframe_overlay,
                 s_grid, ep, env_p, l_pos, l_col, false, app.scene_generation,
                 Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+                Vec::new(), 0u32, 0u32,
             )
         }
     };
 
     if needs_upload {
-        host.upload_geometry(gen, &mesh_b, &wire_b, &sel_b, &pts_b, &gz_b);
+        host.upload_geometry(gen, &mesh_b, &wire_b, &sel_b, &pts_b, &gz_b, &atlas_b, atlas_w, atlas_h);
     }
     host.render(vp, eye, shading_mode, wire_ov, show_grid, env_preset, env_params, l_pos, l_col)
 }
@@ -3726,5 +3758,44 @@ mod gauntlet_tests {
         assert!(snap_msg.contains("HeroCam"), "snap should render via HeroCam: {}", snap_msg);
         let r_pov_off = native_exec::execute_json_command(r#"{"cmd":"set_camera_pov","enabled":false}"#);
         assert!(r_pov_off.contains(r#""camera_pov":false"#), "pov_off={}", r_pov_off);
+
+        // 15. v4.7.0 Custom Image Texture + Native .fmproj Full-Scene Save/Reload
+        // 2x2 RGB pixels (12 bytes -> base64 "/wAAAP8AAAD/AP//")
+        let r_tex = native_exec::execute_json_command(&format!(
+            r#"{{"cmd":"set_texture_image","id":{},"width":2,"height":2,"rgb_b64":"/wAAAP8AAAD/AP//"}}"#,
+            id_sdf
+        ));
+        assert!(r_tex.contains(r#""ok":true"#) && r_tex.contains(r#""has_texture":true"#), "tex={}", r_tex);
+        {
+            let st_guard = state().lock().unwrap();
+            assert!(st_guard.last_atlas_w >= 2 && st_guard.last_atlas_h >= 2, "atlas built");
+            assert_eq!(st_guard.last_vertex_buf.len() % 14, 0, "14-float PBR stride");
+        }
+        let save_msg = run_action("save_project");
+        assert!(save_msg.contains("Saved Project"), "save_msg={}", save_msg);
+        let saved_bytes = {
+            let st_guard = state().lock().unwrap();
+            st_guard.last_export_buf.clone()
+        };
+        let obj_count_before = {
+            let st_guard = state().lock().unwrap();
+            st_guard.scene.objects.len()
+        };
+        // Reset scene and reload .fmproj via forgemesh_import_model
+        let _ = run_action("new_default_cube");
+        let load_msg = unsafe {
+            let fn_c = CString::new("roundtrip.fmproj").unwrap();
+            let ptr = forgemesh_import_model(fn_c.as_ptr(), saved_bytes.as_ptr(), saved_bytes.len(), 0);
+            let s = CStr::from_ptr(ptr).to_str().unwrap().to_string();
+            forgemesh_free_string(ptr);
+            s
+        };
+        assert!(load_msg.contains("Loaded Project"), "load_msg={}", load_msg);
+        {
+            let st_guard = state().lock().unwrap();
+            assert_eq!(st_guard.scene.objects.len(), obj_count_before, "all objects preserved across .fmproj quit/reload");
+            let restored = st_guard.scene.objects.iter().find(|o| o.id == id_sdf).unwrap();
+            assert!(restored.has_custom_texture, "custom texture preserved across .fmproj reload");
+        }
     }
 }
