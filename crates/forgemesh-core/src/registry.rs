@@ -211,8 +211,8 @@ pub fn dispatch(scene: &mut Scene, action: EditorAction) -> Result<String, Strin
             }
             scene.push_undo("CSG Boolean");
             let n = scene.objects.len();
-            let a = scene.objects[n - 2].world_mesh(None);
-            let b = scene.objects[n - 1].world_mesh(None);
+            let a = scene.object_world_mesh(&scene.objects[n - 2], None);
+            let b = scene.object_world_mesh(&scene.objects[n - 1], None);
             let res = cad::csg_boolean(&a, &b, op, 18);
             let id = scene.add_object("CSG_Result", res);
             Ok(format!("Boolean {:?} -> #{}", op, id))
