@@ -708,13 +708,168 @@ public final class McpBridgeService {
             }
             case "add_primitive": {
                 String prim = args.optString("type", "cube").toLowerCase(Locale.US);
-                String actionId = "add_" + prim;
+                String actionId;
+                switch (prim) {
+                    case "sphere":
+                    case "uv_sphere": actionId = "add_uv_sphere"; break;
+                    case "gear":
+                    case "cad_gear": actionId = "cad_gear"; break;
+                    case "tube":
+                    case "cad_tube": actionId = "cad_tube"; break;
+                    case "brick":
+                    case "stud_brick": actionId = "stud_brick"; break;
+                    default: actionId = "add_" + prim; break;
+                }
+                String customName = args.optString("name", "");
+                boolean hasTransform = args.has("px") || args.has("py") || args.has("pz")
+                    || args.has("rx") || args.has("ry") || args.has("rz")
+                    || args.has("sx") || args.has("sy") || args.has("sz");
+                boolean hasMat = args.has("r") || args.has("g") || args.has("b")
+                    || args.has("metallic") || args.has("roughness");
+                boolean smooth = args.optBoolean("smooth", false);
                 String msg = runOnMain(() -> {
                     String r = NativeBridge.dispatchAction(actionId);
+                    if (r != null && r.startsWith("ERR:")) return r;
+                    long newId = findNewestObjectId();
+                    if (newId > 0) {
+                        NativeBridge.selectObject(newId);
+                        if (!customName.isEmpty()) NativeBridge.renameObject(newId, customName);
+                        if (hasTransform) {
+                            NativeBridge.setTransform(newId,
+                                (float) args.optDouble("px", 0.0), (float) args.optDouble("py", 0.0), (float) args.optDouble("pz", 0.0),
+                                (float) args.optDouble("rx", 0.0), (float) args.optDouble("ry", 0.0), (float) args.optDouble("rz", 0.0),
+                                (float) args.optDouble("sx", 1.0), (float) args.optDouble("sy", 1.0), (float) args.optDouble("sz", 1.0));
+                        }
+                        if (hasMat) {
+                            NativeBridge.setMaterial(newId,
+                                (float) args.optDouble("r", 0.8), (float) args.optDouble("g", 0.8), (float) args.optDouble("b", 0.8),
+                                (float) args.optDouble("metallic", 0.0), (float) args.optDouble("roughness", 0.45));
+                        }
+                        if (smooth) NativeBridge.dispatchAction("shade_smooth");
+                    }
                     host.onSceneMutated("MCP: " + r);
-                    return r;
+                    return r + (newId > 0 ? " (id=" + newId + ")" : "");
                 });
                 return textToolResult(msg, msg != null && msg.startsWith("ERR:"));
+            }
+            case "create_mesh": {
+                String objName = args.optString("name", "CustomMesh");
+                JSONArray verts = args.optJSONArray("vertices");
+                JSONArray faces = args.optJSONArray("faces");
+                if (verts == null || verts.length() < 3 || faces == null || faces.length() < 1) {
+                    return textToolResult("ERR: vertices (>=3) and faces (>=1) arrays are required", true);
+                }
+                StringBuilder obj = new StringBuilder();
+                obj.append("o ").append(objName.replaceAll("[^A-Za-z0-9_.-]", "_")).append('\n');
+                for (int i = 0; i < verts.length(); i++) {
+                    JSONArray v = verts.optJSONArray(i);
+                    if (v == null || v.length() < 3) continue;
+                    obj.append(String.format(Locale.US, "v %.5f %.5f %.5f\n",
+                        v.optDouble(0, 0.0), v.optDouble(1, 0.0), v.optDouble(2, 0.0)));
+                }
+                for (int i = 0; i < faces.length(); i++) {
+                    JSONArray f = faces.optJSONArray(i);
+                    if (f == null || f.length() < 3) continue;
+                    obj.append("f");
+                    for (int k = 0; k < f.length(); k++) {
+                        // Accept 0-based indices from JSON and emit 1-based OBJ indices
+                        obj.append(' ').append(f.optInt(k, 0) + 1);
+                    }
+                    obj.append('\n');
+                }
+                return spawnNativeMeshObj(objName, obj.toString(), args);
+            }
+            case "create_loft": {
+                String objName = args.optString("name", "LoftMesh");
+                JSONArray rings = args.optJSONArray("rings");
+                if (rings == null || rings.length() < 2) {
+                    return textToolResult("ERR: rings array with >= 2 cross-section rings is required", true);
+                }
+                int nRings = rings.length();
+                JSONArray firstRing = rings.optJSONArray(0);
+                if (firstRing == null || firstRing.length() < 3) {
+                    return textToolResult("ERR: each ring needs >= 3 [x,y,z] points", true);
+                }
+                int m = firstRing.length();
+                boolean capStart = args.optBoolean("cap_start", true);
+                boolean capEnd = args.optBoolean("cap_end", true);
+                StringBuilder obj = new StringBuilder();
+                obj.append("o ").append(objName.replaceAll("[^A-Za-z0-9_.-]", "_")).append('\n');
+                int vCount = 0;
+                for (int r = 0; r < nRings; r++) {
+                    JSONArray ring = rings.optJSONArray(r);
+                    if (ring == null || ring.length() != m) {
+                        return textToolResult("ERR: all rings must have the same point count (" + m + ")", true);
+                    }
+                    for (int j = 0; j < m; j++) {
+                        JSONArray p = ring.optJSONArray(j);
+                        obj.append(String.format(Locale.US, "v %.5f %.5f %.5f\n",
+                            p.optDouble(0, 0.0), p.optDouble(1, 0.0), p.optDouble(2, 0.0)));
+                        vCount++;
+                    }
+                }
+                for (int r = 0; r < nRings - 1; r++) {
+                    for (int j = 0; j < m; j++) {
+                        int jn = (j + 1) % m;
+                        int a = r * m + j + 1;
+                        int b = r * m + jn + 1;
+                        int c = (r + 1) * m + jn + 1;
+                        int d = (r + 1) * m + j + 1;
+                        obj.append("f ").append(a).append(' ').append(b).append(' ').append(c).append('\n');
+                        obj.append("f ").append(a).append(' ').append(c).append(' ').append(d).append('\n');
+                    }
+                }
+                if (capStart) {
+                    double cx = 0, cy = 0, cz = 0;
+                    for (int j = 0; j < m; j++) {
+                        JSONArray p = firstRing.optJSONArray(j);
+                        cx += p.optDouble(0, 0.0); cy += p.optDouble(1, 0.0); cz += p.optDouble(2, 0.0);
+                    }
+                    obj.append(String.format(Locale.US, "v %.5f %.5f %.5f\n", cx / m, cy / m, cz / m));
+                    int ci = ++vCount;
+                    for (int j = 0; j < m; j++) {
+                        int jn = (j + 1) % m;
+                        obj.append("f ").append(ci).append(' ').append(jn + 1).append(' ').append(j + 1).append('\n');
+                    }
+                }
+                if (capEnd) {
+                    JSONArray lastRing = rings.optJSONArray(nRings - 1);
+                    double cx = 0, cy = 0, cz = 0;
+                    for (int j = 0; j < m; j++) {
+                        JSONArray p = lastRing.optJSONArray(j);
+                        cx += p.optDouble(0, 0.0); cy += p.optDouble(1, 0.0); cz += p.optDouble(2, 0.0);
+                    }
+                    obj.append(String.format(Locale.US, "v %.5f %.5f %.5f\n", cx / m, cy / m, cz / m));
+                    int ci = ++vCount;
+                    int base = (nRings - 1) * m;
+                    for (int j = 0; j < m; j++) {
+                        int jn = (j + 1) % m;
+                        obj.append("f ").append(ci).append(' ').append(base + j + 1).append(' ').append(base + jn + 1).append('\n');
+                    }
+                }
+                return spawnNativeMeshObj(objName, obj.toString(), args);
+            }
+            case "clear_scene": {
+                String msg = runOnMain(() -> {
+                    int removed = 0;
+                    try {
+                        JSONObject h = new JSONObject(NativeBridge.getSceneHierarchyJson());
+                        JSONArray objs = h.optJSONArray("objects");
+                        if (objs != null) {
+                            for (int i = objs.length() - 1; i >= 0; i--) {
+                                long oid = objs.getJSONObject(i).optLong("id", 0);
+                                if (oid > 0) {
+                                    NativeBridge.selectObject(oid);
+                                    NativeBridge.dispatchAction("delete_obj");
+                                    removed++;
+                                }
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                    host.onSceneMutated("MCP: Cleared " + removed + " objects");
+                    return "Cleared " + removed + " objects";
+                });
+                return textToolResult(msg, false);
             }
             case "select_object": {
                 long oid = args.optLong("id", 0);
@@ -813,13 +968,24 @@ public final class McpBridgeService {
                 return textToolResult(out, out.startsWith("ERR:"));
             }
             case "set_camera": {
-                String preset = args.optString("preset", "");
+                String preset = args.optString("preset", "").toLowerCase(Locale.US);
                 float dx = (float) args.optDouble("yaw", 0.0);
                 float dy = (float) args.optDouble("pitch", 0.0);
                 float zoom = (float) args.optDouble("zoom", 0.0);
                 String msg = runOnMain(() -> {
                     if (!preset.isEmpty()) {
-                        String r = NativeBridge.dispatchAction("cam_" + preset.toLowerCase(Locale.US));
+                        String r;
+                        if ("side".equals(preset) || "right".equals(preset)) {
+                            r = NativeBridge.dispatchAction("cam_right");
+                        } else if ("top".equals(preset)) {
+                            r = NativeBridge.dispatchAction("cam_top");
+                        } else if ("front".equals(preset)) {
+                            r = NativeBridge.dispatchAction("cam_front");
+                        } else {
+                            NativeBridge.dispatchAction("cam_front");
+                            NativeBridge.orbitCamera(35.0f, -20.0f, 0.0f);
+                            r = "Isometric View";
+                        }
                         host.onSceneMutated(null);
                         return r;
                     }
@@ -855,8 +1021,34 @@ public final class McpBridgeService {
         JSONArray tools = new JSONArray();
         tools.put(toolDef("get_scene_info", "Get current 3D scene hierarchy, objects, lighting, and GPU backend.", new JSONObject()));
         tools.put(toolDef("get_session_info", "Get ForgeMesh Studio app version, active MCP clients, and tunnel URLs.", new JSONObject()));
-        tools.put(toolDef("add_primitive", "Add a 3D primitive mesh to the scene.",
-            new JSONObject().put("type", prop("string", "Primitive type: cube, sphere, cylinder, cone, torus, plane, icosphere, monkey, capsule, gear"))));
+        tools.put(toolDef("add_primitive", "Add a 3D primitive mesh to the scene with optional inline name, transform, and PBR material.",
+            new JSONObject()
+                .put("type", prop("string", "Primitive: cube, sphere, cylinder, cone, torus, plane, circle, icosphere, grid, monkey, gear, tube, stud_brick"))
+                .put("name", prop("string", "Optional object name"))
+                .put("px", prop("number", "Pos X")).put("py", prop("number", "Pos Y")).put("pz", prop("number", "Pos Z"))
+                .put("rx", prop("number", "Rot X deg")).put("ry", prop("number", "Rot Y deg")).put("rz", prop("number", "Rot Z deg"))
+                .put("sx", prop("number", "Scale X")).put("sy", prop("number", "Scale Y")).put("sz", prop("number", "Scale Z"))
+                .put("r", prop("number", "Red 0..1")).put("g", prop("number", "Green 0..1")).put("b", prop("number", "Blue 0..1"))
+                .put("metallic", prop("number", "Metallic 0..1")).put("roughness", prop("number", "Roughness 0..1"))
+                .put("smooth", prop("boolean", "Enable smooth shading"))));
+        tools.put(toolDef("create_mesh", "Natively construct a custom 3D mesh inside ForgeMesh Studio from JSON vertices and 0-based face indices with optional PBR material.",
+            new JSONObject()
+                .put("name", prop("string", "Object name"))
+                .put("vertices", prop("array", "Array of [x, y, z] vertex coordinates"))
+                .put("faces", prop("array", "Array of [i, j, k] 0-based triangle/quad vertex indices"))
+                .put("r", prop("number", "Red 0..1")).put("g", prop("number", "Green 0..1")).put("b", prop("number", "Blue 0..1"))
+                .put("metallic", prop("number", "Metallic 0..1")).put("roughness", prop("number", "Roughness 0..1"))
+                .put("smooth", prop("boolean", "Enable smooth shading"))));
+        tools.put(toolDef("create_loft", "Natively loft a closed 3D mesh inside ForgeMesh Studio from cross-section rings (ideal for blades, handles, limbs, pipes) with optional PBR material.",
+            new JSONObject()
+                .put("name", prop("string", "Object name"))
+                .put("rings", prop("array", "Array of rings, each ring is an array of [x, y, z] points of equal length"))
+                .put("cap_start", prop("boolean", "Cap first ring (default true)"))
+                .put("cap_end", prop("boolean", "Cap last ring (default true)"))
+                .put("r", prop("number", "Red 0..1")).put("g", prop("number", "Green 0..1")).put("b", prop("number", "Blue 0..1"))
+                .put("metallic", prop("number", "Metallic 0..1")).put("roughness", prop("number", "Roughness 0..1"))
+                .put("smooth", prop("boolean", "Enable smooth shading"))));
+        tools.put(toolDef("clear_scene", "Remove all objects from the current 3D scene.", new JSONObject()));
         tools.put(toolDef("select_object", "Select a 3D object by its numeric ID.",
             new JSONObject().put("id", prop("integer", "Object ID from get_scene_info"))));
         tools.put(toolDef("delete_object", "Delete the currently selected 3D object.", new JSONObject()));
@@ -891,6 +1083,42 @@ public final class McpBridgeService {
         tools.put(toolDef("render_snapshot", "Render a studio PNG or 4-view orthographic sheet and return it as an image.",
             new JSONObject().put("mode", prop("string", "single or quad (default: quad)"))));
         return tools;
+    }
+
+    private long findNewestObjectId() {
+        try {
+            JSONObject h = new JSONObject(NativeBridge.getSceneHierarchyJson());
+            JSONArray objs = h.optJSONArray("objects");
+            if (objs != null && objs.length() > 0) {
+                return objs.getJSONObject(objs.length() - 1).optLong("id", 0);
+            }
+        } catch (Exception ignored) {}
+        return 0;
+    }
+
+    private JSONObject spawnNativeMeshObj(String objName, String objText, JSONObject args) throws Exception {
+        byte[] bytes = objText.getBytes(StandardCharsets.UTF_8);
+        boolean hasMat = args.has("r") || args.has("g") || args.has("b")
+            || args.has("metallic") || args.has("roughness");
+        boolean smooth = args.optBoolean("smooth", false);
+        String msg = runOnMain(() -> {
+            String r = NativeBridge.importModel(objName + ".obj", bytes, false);
+            if (r != null && r.startsWith("ERR:")) return r;
+            long newId = findNewestObjectId();
+            if (newId > 0) {
+                NativeBridge.selectObject(newId);
+                NativeBridge.renameObject(newId, objName);
+                if (hasMat) {
+                    NativeBridge.setMaterial(newId,
+                        (float) args.optDouble("r", 0.8), (float) args.optDouble("g", 0.8), (float) args.optDouble("b", 0.8),
+                        (float) args.optDouble("metallic", 0.0), (float) args.optDouble("roughness", 0.45));
+                }
+                if (smooth) NativeBridge.dispatchAction("shade_smooth");
+            }
+            host.onSceneMutated("MCP: Created " + objName);
+            return "Created " + objName + (newId > 0 ? " (id=" + newId + ")" : "") + " [" + r + "]";
+        });
+        return textToolResult(msg, msg != null && msg.startsWith("ERR:"));
     }
 
     private static JSONObject prop(String type, String desc) throws Exception {
