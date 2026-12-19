@@ -155,10 +155,40 @@ pub struct ShapeKey {
     pub weight: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectKind {
+    Mesh,
+    Camera,
+    Light(LightKind),
+}
+
+impl ObjectKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mesh => "mesh",
+            Self::Camera => "camera",
+            Self::Light(LightKind::Sun) => "light_sun",
+            Self::Light(LightKind::Point) => "light_point",
+            Self::Light(LightKind::Spot) => "light_spot",
+            Self::Light(LightKind::Area) => "light_area",
+        }
+    }
+}
+
+/// Computes XYZ Euler degrees (matching Mat4::from_euler_deg = Rz * Ry * Rx)
+/// so an object's local -Z forward axis aims from `eye` toward `target`.
+pub fn look_at_euler_deg(eye: Vec3, target: Vec3) -> Vec3 {
+    let d = (target - eye).normalize();
+    let pitch_deg = d.y.clamp(-0.9999, 0.9999).asin().to_degrees();
+    let yaw_deg = (-d.x).atan2(-d.z).to_degrees();
+    Vec3::new(pitch_deg, yaw_deg, 0.0)
+}
+
 #[derive(Debug, Clone)]
 pub struct SceneObject {
     pub id: u64,
     pub name: String,
+    pub kind: ObjectKind,
     pub mesh: Mesh,
     pub transform: Transform,
     pub material: Material,
@@ -171,6 +201,8 @@ pub struct SceneObject {
     pub visible: bool,
     pub smooth_shaded: bool,
     pub parent_id: Option<u64>,
+    pub camera_fov_deg: f32,
+    pub light_intensity: f32,
 }
 
 impl SceneObject {
@@ -178,6 +210,7 @@ impl SceneObject {
         let mut obj = Self {
             id,
             name: name.into(),
+            kind: ObjectKind::Mesh,
             mesh,
             transform: Transform::default(),
             material: Material::default(),
@@ -190,9 +223,31 @@ impl SceneObject {
             visible: true,
             smooth_shaded: false, // Blender Default Cube starts Crisp Flat-Shaded!
             parent_id: None,
+            camera_fov_deg: 45.0,
+            light_intensity: 2.5,
         };
         obj.mesh.ensure_attributes();
         obj
+    }
+
+    pub fn new_camera(id: u64, name: impl Into<String>, fov_deg: f32) -> Self {
+        let mut obj = Self::new(id, name, Mesh::empty());
+        obj.kind = ObjectKind::Camera;
+        obj.camera_fov_deg = fov_deg.clamp(15.0, 120.0);
+        obj.material.base_color = Color::rgb(0.95, 0.82, 0.32);
+        obj
+    }
+
+    pub fn new_light(id: u64, name: impl Into<String>, kind: LightKind, color: Color, intensity: f32) -> Self {
+        let mut obj = Self::new(id, name, Mesh::empty());
+        obj.kind = ObjectKind::Light(kind);
+        obj.material.base_color = color;
+        obj.light_intensity = intensity.clamp(0.0, 20.0);
+        obj
+    }
+
+    pub fn is_renderable_mesh(&self) -> bool {
+        self.kind == ObjectKind::Mesh && !self.mesh.vertices.is_empty()
     }
 
     /// Blender-order non-destructive evaluation: Base Mesh -> Shape Keys -> Modifier Stack.
@@ -408,6 +463,7 @@ pub struct Scene {
     pub objects: Vec<SceneObject>,
     pub selected_id: Option<u64>,
     pub selected_ids: HashSet<u64>,
+    pub active_camera_id: Option<u64>,
     pub mode: EditMode,
     pub voxel_grid: VoxelGrid,
     pub next_id: u64,
@@ -428,6 +484,7 @@ impl Scene {
             objects: Vec::new(),
             selected_id: None,
             selected_ids: HashSet::new(),
+            active_camera_id: None,
             mode: EditMode::Poly,
             voxel_grid: VoxelGrid::new(0.4),
             next_id: 1,
@@ -549,6 +606,121 @@ impl Scene {
         id
     }
 
+    fn unique_name(&self, base_name: String) -> String {
+        if self.objects.iter().any(|o| o.name == base_name) {
+            let mut idx = 2usize;
+            loop {
+                let cand = format!("{}.{:03}", base_name, idx);
+                if !self.objects.iter().any(|o| o.name == cand) {
+                    return cand;
+                }
+                idx += 1;
+            }
+        } else {
+            base_name
+        }
+    }
+
+    pub fn add_camera(&mut self, name: impl Into<String>, position: Vec3, target: Option<Vec3>, fov_deg: f32) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let uname = self.unique_name(name.into());
+        let mut obj = SceneObject::new_camera(id, uname, fov_deg);
+        obj.transform.position = position;
+        if let Some(t) = target {
+            obj.transform.rotation_deg = look_at_euler_deg(position, t);
+        }
+        self.objects.push(obj);
+        self.active_camera_id = Some(id);
+        self.select_single(id);
+        id
+    }
+
+    pub fn add_light_object(
+        &mut self,
+        name: impl Into<String>,
+        kind: LightKind,
+        position: Vec3,
+        color: Color,
+        intensity: f32,
+    ) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let uname = self.unique_name(name.into());
+        let mut obj = SceneObject::new_light(id, uname, kind, color, intensity);
+        obj.transform.position = position;
+        if matches!(kind, LightKind::Sun | LightKind::Spot) {
+            obj.transform.rotation_deg = look_at_euler_deg(position, Vec3::ZERO);
+        }
+        self.objects.push(obj);
+        self.select_single(id);
+        self.sync_lights_from_objects();
+        id
+    }
+
+    pub fn set_active_camera(&mut self, id: u64) -> Result<(), String> {
+        if let Some(obj) = self.objects.iter().find(|o| o.id == id) {
+            if obj.kind == ObjectKind::Camera {
+                self.active_camera_id = Some(id);
+                return Ok(());
+            }
+            return Err(format!("Object '{}' is not a Camera", obj.name));
+        }
+        Err(format!("Camera object {} not found", id))
+    }
+
+    pub fn active_camera_object(&self) -> Option<&SceneObject> {
+        if let Some(cid) = self.active_camera_id {
+            if let Some(obj) = self.objects.iter().find(|o| o.id == cid && o.kind == ObjectKind::Camera) {
+                return Some(obj);
+            }
+        }
+        self.objects.iter().find(|o| o.kind == ObjectKind::Camera)
+    }
+
+    /// Computes `(view_proj, eye, forward, up, fov_deg)` from the active Camera object's world matrix.
+    pub fn active_camera_view_proj(&self, aspect: f32) -> Option<(Mat4, Vec3, Vec3, Vec3, f32)> {
+        let cam = self.active_camera_object()?;
+        let m = self.world_matrix_of(cam.id);
+        let eye = m.transform_point(Vec3::ZERO);
+        let fwd = (m.transform_point(Vec3::new(0.0, 0.0, -1.0)) - eye).normalize();
+        let mut up = (m.transform_point(Vec3::Y) - eye).normalize();
+        if fwd.cross(up).length_sq() < 1e-6 {
+            up = Vec3::Y;
+        }
+        let fov = cam.camera_fov_deg.clamp(15.0, 120.0);
+        let view = Mat4::look_at(eye, eye + fwd, up);
+        let proj = Mat4::perspective(fov.to_radians(), aspect.max(0.1), 0.05, 250.0);
+        Some((proj.mul_mat4(view), eye, fwd, up, fov))
+    }
+
+    /// Syncs world positions, colors, intensities, and visibility of `ObjectKind::Light` scene objects
+    /// into `self.lighting.lights` (up to 4 GPU lights).
+    pub fn sync_lights_from_objects(&mut self) {
+        let mut synced: Vec<SceneLight> = Vec::new();
+        for obj in &self.objects {
+            if let ObjectKind::Light(kind) = obj.kind {
+                let world_pos = self.world_matrix_of(obj.id).transform_point(Vec3::ZERO);
+                let c = obj.material.base_color;
+                synced.push(SceneLight {
+                    id: obj.id,
+                    name: obj.name.clone(),
+                    kind,
+                    position: world_pos,
+                    color: [c.r, c.g, c.b],
+                    intensity: obj.light_intensity,
+                    enabled: obj.visible,
+                });
+                if synced.len() >= 4 {
+                    break;
+                }
+            }
+        }
+        if !synced.is_empty() {
+            self.lighting.lights = synced;
+        }
+    }
+
     pub fn selected(&self) -> Option<&SceneObject> {
         let id = self.selected_id?;
         self.objects.iter().find(|o| o.id == id)
@@ -648,7 +820,7 @@ impl Scene {
         let mut mx = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
         let mut any = false;
         for obj in &self.objects {
-            if !obj.visible {
+            if !obj.visible || !obj.is_renderable_mesh() {
                 continue;
             }
             if let Some((omn, omx)) = self.object_world_bounds(obj, anim_time_sec) {
@@ -667,17 +839,18 @@ impl Scene {
                 obj.transform = tr;
             }
         }
+        self.sync_lights_from_objects();
     }
 
     pub fn total_triangles(&self) -> usize {
-        self.objects.iter().filter(|o| o.visible).map(|o| o.mesh.triangulate().len()).sum()
+        self.objects.iter().filter(|o| o.visible && o.is_renderable_mesh()).map(|o| o.mesh.triangulate().len()).sum()
     }
 
     /// Exports interleaved GPU buffer `(pos.xyz, norm.xyz, color.rgb)` for compatibility.
     pub fn build_gl_vertex_buffer(&self, anim_time_sec: Option<f32>) -> Vec<f32> {
         let mut out = Vec::new();
         for obj in &self.objects {
-            if !obj.visible { continue; }
+            if !obj.visible || !obj.is_renderable_mesh() { continue; }
             let wm = self.object_world_mesh(obj, anim_time_sec);
             let smooth_normals = if obj.smooth_shaded { Some(wm.compute_vertex_normals()) } else { None };
             let tris = wm.triangulate();
@@ -718,7 +891,7 @@ impl Scene {
     ) -> Vec<f32> {
         let mut out = Vec::new();
         for obj in &self.objects {
-            if !obj.visible { continue; }
+            if !obj.visible || !obj.is_renderable_mesh() { continue; }
             let wm = self.object_world_mesh(obj, anim_time_sec);
             let smooth_normals = if obj.smooth_shaded { Some(wm.compute_vertex_normals()) } else { None };
             let base = obj.material.base_color;
