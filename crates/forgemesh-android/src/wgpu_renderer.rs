@@ -40,6 +40,7 @@ pub struct PbrVertex {
     pub norm: [f32; 3],
     pub color: [f32; 3],
     pub mat: [f32; 3], // x = metallic, y = roughness, z = highlight
+    pub uv: [f32; 2],  // negative x = untextured, >= 0 = atlas UV
 }
 
 #[repr(C)]
@@ -61,12 +62,17 @@ struct FrameUniforms {
 
 @group(0) @binding(0)
 var<uniform> u: FrameUniforms;
+@group(0) @binding(1)
+var albedo_tex: texture_2d<f32>;
+@group(0) @binding(2)
+var albedo_sampler: sampler;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
     @location(1) norm: vec3<f32>,
     @location(2) color: vec3<f32>,
     @location(3) mat: vec3<f32>,
+    @location(4) uv: vec2<f32>,
 };
 
 struct VsOut {
@@ -75,6 +81,7 @@ struct VsOut {
     @location(1) world_norm: vec3<f32>,
     @location(2) base_color: vec3<f32>,
     @location(3) mat: vec3<f32>,
+    @location(4) uv: vec2<f32>,
 };
 
 @vertex
@@ -88,6 +95,7 @@ fn vs_main(in: VsIn) -> VsOut {
     out.world_norm = in.norm;
     out.base_color = in.color;
     out.mat = in.mat;
+    out.uv = in.uv;
     return out;
 }
 
@@ -251,8 +259,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(finalize_color(col), 0.36 + rim * 0.38);
     }
 
-    // Mode 0: True Cook-Torrance GGX PBR + Procedural Studio IBL + Ground Contact AO
-    let albedo = pow(clamp(in.base_color, vec3<f32>(0.01), vec3<f32>(1.0)), vec3<f32>(2.2));
+    // Mode 0: True Cook-Torrance GGX PBR + Procedural Studio IBL + 2D Albedo Atlas + Ground Contact AO
+    let tex_sample = textureSample(albedo_tex, albedo_sampler, clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0)));
+    var base_srgb = in.base_color;
+    if (in.uv.x >= 0.0) {
+        base_srgb = base_srgb * tex_sample.rgb;
+    }
+    let albedo = pow(clamp(base_srgb, vec3<f32>(0.01), vec3<f32>(1.0)), vec3<f32>(2.2));
     let metallic = clamp(in.mat.x, 0.0, 1.0);
     let roughness = clamp(in.mat.y, 0.05, 1.0);
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
@@ -385,6 +398,11 @@ pub struct WgpuRenderer {
     config: wgpu::SurfaceConfiguration,
     depth_view: wgpu::TextureView,
     uniform_buf: wgpu::Buffer,
+    uniform_bgl: wgpu::BindGroupLayout,
+    albedo_tex: wgpu::Texture,
+    albedo_sampler: wgpu::Sampler,
+    atlas_w: u32,
+    atlas_h: u32,
     uniform_bg: wgpu::BindGroup,
 
     pbr_solid_pipeline: wgpu::RenderPipeline,
@@ -531,26 +549,49 @@ impl WgpuRendererHost {
 
         let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("FrameUniformBGL"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
         });
 
-        let uniform_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("FrameUniformBG"),
-            layout: &uniform_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buf.as_entire_binding(),
-            }],
+        let albedo_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("AlbedoAtlasSampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
         });
+        let (albedo_tex, uniform_bg) = create_atlas_texture_and_bg(
+            &device, &queue, &uniform_bgl, &uniform_buf, &albedo_sampler,
+            &[255, 255, 255, 255], 1, 1,
+        );
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ForgeMeshPipelineLayout"),
@@ -575,6 +616,7 @@ impl WgpuRendererHost {
                 wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 12, shader_location: 1 },
                 wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 24, shader_location: 2 },
                 wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 36, shader_location: 3 },
+                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 48, shader_location: 4 },
             ],
         };
 
@@ -780,6 +822,11 @@ impl WgpuRendererHost {
             config,
             depth_view,
             uniform_buf,
+            uniform_bgl,
+            albedo_tex,
+            albedo_sampler,
+            atlas_w: 1,
+            atlas_h: 1,
             uniform_bg,
             pbr_solid_pipeline,
             pbr_xray_pipeline,
@@ -830,11 +877,43 @@ impl WgpuRendererHost {
         sel_f32: &[f32],
         edit_pts_f32: &[f32],
         gizmo_f32: &[f32],
+        atlas_rgba: &[u8],
+        atlas_w: u32,
+        atlas_h: u32,
     ) {
         let r = &mut self.renderer;
         r.last_generation = generation;
 
-        r.mesh_vert_count = (mesh_f32.len() / 12) as u32;
+        if atlas_w > 0 && atlas_h > 0 && atlas_rgba.len() == (atlas_w as usize * atlas_h as usize * 4) {
+            if r.atlas_w == atlas_w && r.atlas_h == atlas_h {
+                r.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &r.albedo_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    atlas_rgba,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(4 * atlas_w),
+                        rows_per_image: Some(atlas_h),
+                    },
+                    wgpu::Extent3d { width: atlas_w, height: atlas_h, depth_or_array_layers: 1 },
+                );
+            } else {
+                let (tex, bg) = create_atlas_texture_and_bg(
+                    &r.device, &r.queue, &r.uniform_bgl, &r.uniform_buf, &r.albedo_sampler,
+                    atlas_rgba, atlas_w, atlas_h,
+                );
+                r.albedo_tex = tex;
+                r.uniform_bg = bg;
+                r.atlas_w = atlas_w;
+                r.atlas_h = atlas_h;
+            }
+        }
+
+        r.mesh_vert_count = (mesh_f32.len() / 14) as u32;
         r.mesh_buf = if r.mesh_vert_count > 0 {
             Some(r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("MeshVBO"),
@@ -1037,6 +1116,67 @@ impl WgpuRendererHost {
     }
 }
 
+fn create_atlas_texture_and_bg(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    uniform_bgl: &wgpu::BindGroupLayout,
+    uniform_buf: &wgpu::Buffer,
+    sampler: &wgpu::Sampler,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::BindGroup) {
+    let w = width.max(1);
+    let h = height.max(1);
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("AlbedoAtlasTex"),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    if rgba.len() == (w as usize * h as usize * 4) {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * w),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+    }
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("FrameUniformBG"),
+        layout: uniform_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    (tex, bg)
+}
+
 fn create_depth_view(device: &wgpu::Device, w: u32, h: u32) -> wgpu::TextureView {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("Depth32Float"),
@@ -1105,7 +1245,7 @@ mod wgpu_shader_tests {
                 .validate(&module)
                 .unwrap_or_else(|e| panic!("WGSL validation failed in {}: {:?}", name, e));
         }
-        assert_eq!(std::mem::size_of::<PbrVertex>(), 48);
+        assert_eq!(std::mem::size_of::<PbrVertex>(), 56);
         assert_eq!(std::mem::size_of::<LineVertex>(), 24);
         assert_eq!(std::mem::size_of::<FrameUniforms>(), 240);
     }
