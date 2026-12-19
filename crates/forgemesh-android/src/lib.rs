@@ -2985,6 +2985,50 @@ pub unsafe extern "C" fn forgemesh_dispatch_action(action_id: *const c_char) -> 
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn forgemesh_import_model(
+    filename: *const c_char,
+    data: *const u8,
+    len: usize,
+    auto_fit: i32,
+) -> *mut c_char {
+    if data.is_null() || len == 0 {
+        return CString::new("ERR: Empty 3D model file").unwrap().into_raw();
+    }
+    let fname = if filename.is_null() {
+        "model.obj"
+    } else {
+        CStr::from_ptr(filename).to_str().unwrap_or("model.obj")
+    };
+    let bytes = slice::from_raw_parts(data, len);
+    let mut app = state().lock().unwrap();
+    let msg = match io::import_model(fname, bytes, auto_fit != 0) {
+        Ok(model) => {
+            let fmt = model.format.clone();
+            let tris = model.total_triangles();
+            let part_count = model.parts.len();
+            app.scene.push_undo(&format!("Import {}", fmt));
+            for part in model.parts {
+                let id = app.scene.add_object(&part.name, part.mesh);
+                if let Some(col) = part.base_color {
+                    if let Some(obj) = app.scene.objects.iter_mut().find(|o| o.id == id) {
+                        obj.material.base_color = col;
+                    }
+                }
+            }
+            app.clear_sub_selection();
+            app.rebuild_buffers();
+            if part_count > 1 {
+                format!("Loaded {} ({} parts, {} tris)", fmt, part_count, tris)
+            } else {
+                format!("Loaded {} ({} tris)", fmt, tris)
+            }
+        }
+        Err(e) => format!("ERR: {}", e),
+    };
+    CString::new(msg).unwrap().into_raw()
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn forgemesh_import_obj(data: *const u8, len: usize) -> *mut c_char {
     if data.is_null() || len == 0 { return CString::new("ERR: Empty OBJ").unwrap().into_raw(); }
     let bytes = slice::from_raw_parts(data, len);
