@@ -75,7 +75,34 @@ public class OutlineIconDrawable extends Drawable {
     }
 
     private void drawSymbol(Canvas c, String k) {
-        if ("graph".equals(k)) {
+        if ("settings".equals(k)) {
+            // Precision monochrome 8-tooth studio gear
+            c.drawCircle(12.0f, 12.0f, 3.2f, stroke);
+            Path gear = new Path();
+            for (int i = 0; i < 8; i++) {
+                double a0 = Math.toRadians(i * 45.0 - 11.0);
+                double a1 = Math.toRadians(i * 45.0 - 6.0);
+                double a2 = Math.toRadians(i * 45.0 + 6.0);
+                double a3 = Math.toRadians(i * 45.0 + 11.0);
+                float rIn = 6.5f;
+                float rOut = 9.4f;
+                float x0 = 12.0f + (float) Math.cos(a0) * rIn;
+                float y0 = 12.0f + (float) Math.sin(a0) * rIn;
+                float x1 = 12.0f + (float) Math.cos(a1) * rOut;
+                float y1 = 12.0f + (float) Math.sin(a1) * rOut;
+                float x2 = 12.0f + (float) Math.cos(a2) * rOut;
+                float y2 = 12.0f + (float) Math.sin(a2) * rOut;
+                float x3 = 12.0f + (float) Math.cos(a3) * rIn;
+                float y3 = 12.0f + (float) Math.sin(a3) * rIn;
+                if (i == 0) gear.moveTo(x0, y0);
+                else gear.lineTo(x0, y0);
+                gear.lineTo(x1, y1);
+                gear.lineTo(x2, y2);
+                gear.lineTo(x3, y3);
+            }
+            gear.close();
+            c.drawPath(gear, stroke);
+        } else if ("graph".equals(k)) {
             // Blender F-Curve Bezier Graph icon
             c.drawLine(3.8f, 19.6f, 20.2f, 19.6f, subtle);
             c.drawLine(3.8f, 4.4f, 3.8f, 19.6f, subtle);
