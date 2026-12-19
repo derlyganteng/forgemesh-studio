@@ -21,7 +21,7 @@ use forgemesh_core::poly_ops::{self, Axis};
 use forgemesh_core::primitives;
 use forgemesh_core::registry::{dispatch, EditorAction};
 use forgemesh_core::render::{self, OrbitCamera, RenderOptions};
-use forgemesh_core::scene::{EditMode, LightKind, Scene, SceneLighting};
+use forgemesh_core::scene::{look_at_euler_deg, EditMode, LightKind, ObjectKind, Scene, SceneLighting};
 use forgemesh_core::sculpt::{self, SculptBrush, SculptBrushKind};
 use std::collections::HashSet;
 use std::ffi::{CStr, CString};
@@ -34,6 +34,7 @@ use std::sync::{Mutex, OnceLock};
 pub(crate) struct AppState {
     pub(crate) scene: Scene,
     pub(crate) camera: OrbitCamera,
+    pub(crate) camera_pov_mode: bool,
     workspace_mode: String, // "object", "edit", "sculpt", "voxel", "paint", "animate", "rig", "render"
     sub_select_mode: String, // "face", "edge", "vert"
     active_tool: String,
@@ -90,6 +91,7 @@ pub(crate) fn state() -> &'static Mutex<AppState> {
         let mut st = AppState {
             scene: Scene::new(),
             camera: default_blender_camera(),
+            camera_pov_mode: false,
             workspace_mode: "object".into(),
             sub_select_mode: "face".into(),
             active_tool: "select".into(),
@@ -147,6 +149,7 @@ impl AppState {
     fn reset_to_default_cube(&mut self) {
         self.scene = Scene::new();
         self.camera = default_blender_camera();
+        self.camera_pov_mode = false;
         self.workspace_mode = "object".into();
         self.sub_select_mode = "face".into();
         self.active_tool = "select".into();
@@ -162,7 +165,28 @@ impl AppState {
             o.material.roughness = 0.45;
             o.smooth_shaded = false;
         }
+        // Blender-style default scene objects: movable/animatable Camera + 3-point Light rig
+        let _cam_id = self.scene.add_camera("Camera", Vec3::new(4.2, 2.8, 4.4), Some(Vec3::new(0.0, 0.2, 0.0)), 45.0);
+        let _sun_id = self.scene.add_light_object("Key Sun", LightKind::Sun, Vec3::new(3.2, 4.6, 3.0), Color::rgb(1.0, 0.96, 0.91), 2.85);
+        let _fill_id = self.scene.add_light_object("Fill Point", LightKind::Point, Vec3::new(-4.2, 2.4, -2.5), Color::rgb(0.76, 0.86, 1.0), 1.35);
+        let _rim_id = self.scene.add_light_object("Rim Spot", LightKind::Spot, Vec3::new(-1.2, 3.2, -4.5), Color::rgb(0.88, 0.94, 1.0), 1.45);
+        self.scene.select_single(id);
+        self.scene.sync_lights_from_objects();
         self.rebuild_buffers();
+    }
+
+    pub(crate) fn effective_view_proj(&self, aspect: f32) -> (forgemesh_core::math::Mat4, Vec3, Vec3, Vec3, f32) {
+        let a = aspect.max(0.1);
+        if self.camera_pov_mode {
+            if let Some(res) = self.scene.active_camera_view_proj(a) {
+                return res;
+            }
+        }
+        let eye = self.camera.eye();
+        let fwd = (self.camera.target - eye).normalize();
+        let right = fwd.cross(Vec3::Y).normalize();
+        let up = right.cross(fwd).normalize();
+        (self.camera.view_proj(a), eye, fwd, up, self.camera.fov_deg)
     }
 
     fn clear_sub_selection(&mut self) {
@@ -218,6 +242,9 @@ impl AppState {
                 let m = obj.transform.matrix();
                 return Some(if self.active_tool == "move" { m.transform_point(tl) } else { m.transform_point(h) });
             }
+        }
+        if !obj.is_renderable_mesh() {
+            return Some(self.scene.world_matrix_of(obj.id).transform_point(Vec3::ZERO));
         }
         let wm = self.scene.object_world_mesh(obj, anim_t);
         if self.workspace_mode == "edit" {
@@ -388,6 +415,7 @@ impl AppState {
     }
 
     pub(crate) fn rebuild_buffers(&mut self) {
+        self.scene.sync_lights_from_objects();
         self.prune_sub_selection();
         let t = if self.anim_playing { Some(self.anim_time) } else { None };
         let is_edit = self.workspace_mode == "edit";
@@ -491,38 +519,69 @@ impl AppState {
                 }
             }
         }
-        // 3D Viewport Light Gizmos (diamonds + directional rays for active studio lights)
-        let az = self.scene.lighting.sun_azimuth_deg.to_radians();
-        let (sa, ca) = (az.sin(), az.cos());
-        for light in &self.scene.lighting.lights {
-            if !light.enabled { continue; }
-            let mut p = light.position;
-            if light.kind == LightKind::Sun {
-                let rx = p.x * ca - p.z * sa;
-                let rz = p.x * sa + p.z * ca;
-                p = Vec3::new(rx, p.y, rz);
-            }
-            let (r, g, b) = (
-                (light.color[0] * 0.85 + 0.15).min(1.0),
-                (light.color[1] * 0.85 + 0.15).min(1.0),
-                (light.color[2] * 0.85 + 0.15).min(1.0),
-            );
-            let s = 0.22;
-            let pts = [
-                p + Vec3::new(s, 0.0, 0.0), p + Vec3::new(-s, 0.0, 0.0),
-                p + Vec3::new(0.0, s, 0.0), p + Vec3::new(0.0, -s, 0.0),
-                p + Vec3::new(0.0, 0.0, s), p + Vec3::new(0.0, 0.0, -s),
-            ];
-            let edges = [(0,2),(0,3),(1,2),(1,3),(4,2),(4,3),(5,2),(5,3),(0,4),(4,1),(1,5),(5,0)];
-            for (ia, ib) in edges {
-                let va = pts[ia];
-                let vb = pts[ib];
-                sel_ov.extend_from_slice(&[va.x, va.y, va.z, r, g, b, vb.x, vb.y, vb.z, r, g, b]);
-            }
-            if matches!(light.kind, LightKind::Sun | LightKind::Spot) {
-                let dir = (Vec3::new(0.0, 0.3, 0.0) - p).normalize();
-                let tip = p + dir * 0.95;
-                sel_ov.extend_from_slice(&[p.x, p.y, p.z, r, g, b, tip.x, tip.y, tip.z, r, g, b]);
+        // 3D Viewport Camera Frustum & Movable Light Object Gizmos
+        let active_cam_id = self.scene.active_camera_object().map(|c| c.id);
+        for obj in &self.scene.objects {
+            if !obj.visible { continue; }
+            let is_sel = self.scene.is_selected(obj.id);
+            let wm = self.scene.world_matrix_of(obj.id);
+            match obj.kind {
+                ObjectKind::Camera => {
+                    // Hide the active camera's own wireframe when viewing through its POV
+                    if self.camera_pov_mode && active_cam_id == Some(obj.id) {
+                        continue;
+                    }
+                    let (r, g, b) = if is_sel {
+                        (1.0, 0.72, 0.18)
+                    } else if active_cam_id == Some(obj.id) {
+                        (0.76, 0.90, 1.0)
+                    } else {
+                        (0.58, 0.62, 0.68)
+                    };
+                    let o = wm.transform_point(Vec3::ZERO);
+                    let tl = wm.transform_point(Vec3::new(-0.42, 0.28, -0.68));
+                    let tr = wm.transform_point(Vec3::new(0.42, 0.28, -0.68));
+                    let br = wm.transform_point(Vec3::new(0.42, -0.28, -0.68));
+                    let bl = wm.transform_point(Vec3::new(-0.42, -0.28, -0.68));
+                    let up_tip = wm.transform_point(Vec3::new(0.0, 0.48, -0.68));
+                    let up_l = wm.transform_point(Vec3::new(-0.18, 0.31, -0.68));
+                    let up_r = wm.transform_point(Vec3::new(0.18, 0.31, -0.68));
+                    let segs = [
+                        (o, tl), (o, tr), (o, br), (o, bl),
+                        (tl, tr), (tr, br), (br, bl), (bl, tl),
+                        (up_l, up_r), (up_r, up_tip), (up_tip, up_l),
+                    ];
+                    for (va, vb) in segs {
+                        sel_ov.extend_from_slice(&[va.x, va.y, va.z, r, g, b, vb.x, vb.y, vb.z, r, g, b]);
+                    }
+                }
+                ObjectKind::Light(lkind) => {
+                    let p = wm.transform_point(Vec3::ZERO);
+                    let c = obj.material.base_color;
+                    let (r, g, b) = if is_sel {
+                        (1.0, 0.72, 0.18)
+                    } else {
+                        ((c.r * 0.85 + 0.15).min(1.0), (c.g * 0.85 + 0.15).min(1.0), (c.b * 0.85 + 0.15).min(1.0))
+                    };
+                    let s = if is_sel { 0.28 } else { 0.22 };
+                    let pts = [
+                        p + Vec3::new(s, 0.0, 0.0), p + Vec3::new(-s, 0.0, 0.0),
+                        p + Vec3::new(0.0, s, 0.0), p + Vec3::new(0.0, -s, 0.0),
+                        p + Vec3::new(0.0, 0.0, s), p + Vec3::new(0.0, 0.0, -s),
+                    ];
+                    let edges = [(0,2),(0,3),(1,2),(1,3),(4,2),(4,3),(5,2),(5,3),(0,4),(4,1),(1,5),(5,0)];
+                    for (ia, ib) in edges {
+                        let va = pts[ia];
+                        let vb = pts[ib];
+                        sel_ov.extend_from_slice(&[va.x, va.y, va.z, r, g, b, vb.x, vb.y, vb.z, r, g, b]);
+                    }
+                    if matches!(lkind, LightKind::Sun | LightKind::Spot) {
+                        let fwd = (wm.transform_point(Vec3::new(0.0, 0.0, -1.0)) - p).normalize();
+                        let tip = p + fwd * 1.0;
+                        sel_ov.extend_from_slice(&[p.x, p.y, p.z, r, g, b, tip.x, tip.y, tip.z, r, g, b]);
+                    }
+                }
+                ObjectKind::Mesh => {}
             }
         }
         self.last_sel_overlay_buf = sel_ov;
@@ -731,13 +790,30 @@ impl AppState {
     }
 
     fn project_to_ndc(&self, p: Vec3, aspect: f32) -> Option<(f32, f32, f32)> {
-        let vp = self.camera.view_proj(aspect.max(0.1));
+        let (vp, _, _, _, _) = self.effective_view_proj(aspect);
         let x = vp.m[0][0] * p.x + vp.m[1][0] * p.y + vp.m[2][0] * p.z + vp.m[3][0];
         let y = vp.m[0][1] * p.x + vp.m[1][1] * p.y + vp.m[2][1] * p.z + vp.m[3][1];
         let z = vp.m[0][2] * p.x + vp.m[1][2] * p.y + vp.m[2][2] * p.z + vp.m[3][2];
         let w = vp.m[0][3] * p.x + vp.m[1][3] * p.y + vp.m[2][3] * p.z + vp.m[3][3];
         if w <= 1e-4 { return None; }
         Some((x / w, y / w, z / w))
+    }
+
+    fn pick_helper_object_ndc(&self, ndc_x: f32, ndc_y: f32, aspect: f32) -> Option<u64> {
+        let active_cam_id = self.scene.active_camera_object().map(|c| c.id);
+        let mut best: Option<(u64, f32)> = None;
+        for obj in &self.scene.objects {
+            if !obj.visible || obj.is_renderable_mesh() { continue; }
+            if self.camera_pov_mode && active_cam_id == Some(obj.id) { continue; }
+            let p = self.scene.world_matrix_of(obj.id).transform_point(Vec3::ZERO);
+            if let Some((vx, vy, _)) = self.project_to_ndc(p, aspect) {
+                let d = ((vx - ndc_x).powi(2) + (vy - ndc_y).powi(2)).sqrt();
+                if d < 0.11 && best.map(|b| d < b.1).unwrap_or(true) {
+                    best = Some((obj.id, d));
+                }
+            }
+        }
+        best.map(|b| b.0)
     }
 
     fn hit_test_gizmo_axis(&self, ndc_x: f32, ndc_y: f32, aspect: f32) -> Option<u8> {
@@ -758,11 +834,9 @@ impl AppState {
     }
 
     fn screen_ray(&self, ndc_x: f32, ndc_y: f32, aspect: f32) -> (Vec3, Vec3) {
-        let eye = self.camera.eye();
-        let fwd = (self.camera.target - eye).normalize();
-        let right = fwd.cross(Vec3::Y).normalize();
-        let up = right.cross(fwd).normalize();
-        let half_h = (self.camera.fov_deg.to_radians() * 0.5).tan();
+        let (_, eye, fwd, up, fov_deg) = self.effective_view_proj(aspect);
+        let right = fwd.cross(up).normalize();
+        let half_h = (fov_deg.to_radians() * 0.5).tan();
         let half_w = half_h * aspect.max(0.1);
         let dir = (fwd + right * (ndc_x * half_w) + up * (ndc_y * half_h)).normalize();
         (eye, dir)
@@ -879,6 +953,10 @@ pub extern "C" fn forgemesh_init() -> i32 {
 #[no_mangle]
 pub extern "C" fn forgemesh_orbit(dx_deg: f32, dy_deg: f32, zoom_delta: f32) {
     let mut app = state().lock().unwrap();
+    if app.camera_pov_mode {
+        app.camera_pov_mode = false;
+        app.rebuild_buffers();
+    }
     app.camera.yaw_deg = (app.camera.yaw_deg + dx_deg) % 360.0;
     app.camera.pitch_deg = (app.camera.pitch_deg + dy_deg).clamp(-85.0, 85.0);
     app.camera.distance = (app.camera.distance + zoom_delta).clamp(1.1, 45.0);
@@ -887,6 +965,10 @@ pub extern "C" fn forgemesh_orbit(dx_deg: f32, dy_deg: f32, zoom_delta: f32) {
 #[no_mangle]
 pub extern "C" fn forgemesh_pan(dx: f32, dy: f32) {
     let mut app = state().lock().unwrap();
+    if app.camera_pov_mode {
+        app.camera_pov_mode = false;
+        app.rebuild_buffers();
+    }
     let eye = app.camera.eye();
     let fwd = (app.camera.target - eye).normalize();
     let right = fwd.cross(Vec3::Y).normalize();
@@ -1073,6 +1155,12 @@ pub extern "C" fn forgemesh_viewport_touch(
                 app.gizmo_axis_lock = Some(axis);
                 app.scene.push_undo(format!("Transform {} axis", tool));
                 app.rebuild_buffers();
+                return 1;
+            }
+            let helper_hit = app.pick_helper_object_ndc(ndc_x, ndc_y, aspect);
+            if helper_hit.is_some() && app.scene.selected_id == helper_hit {
+                app.gizmo_axis_lock = None;
+                app.scene.push_undo(format!("Transform {}", tool));
                 return 1;
             }
             if let Some((hit_id, _, _, _)) = app.raycast_scene_face(orig, dir) {
@@ -1326,9 +1414,13 @@ pub extern "C" fn forgemesh_viewport_touch(
         }
     }
 
-    // 3. Object / Animate Mode tap-to-select
+    // 3. Object / Animate Mode tap-to-select (meshes + Camera/Light helper objects)
     if (mode == "object" || mode == "animate") && tool == "select" && phase == 0 {
-        if let Some((hit_id, _, _, _)) = app.raycast_scene_face(orig, dir) {
+        if let Some(hid) = app.pick_helper_object_ndc(ndc_x, ndc_y, aspect) {
+            app.scene.select_single(hid);
+            app.clear_sub_selection();
+            app.rebuild_buffers();
+        } else if let Some((hit_id, _, _, _)) = app.raycast_scene_face(orig, dir) {
             app.scene.select_single(hit_id);
             app.clear_sub_selection();
             app.rebuild_buffers();
@@ -1483,15 +1575,16 @@ pub extern "C" fn forgemesh_scene_hierarchy_json() -> *mut c_char {
         let kcount = obj.anim_track.keyframes.len();
         let pid_json = obj.parent_id.map(|pid| pid.to_string()).unwrap_or_else(|| "null".into());
         objs_json.push(format!(
-            r#"{{"id":{},"name":"{}","parent_id":{},"visible":{},"selected":{},"smooth":{},"verts":{},"faces":{},"tris":{},"keys":{},"pos":[{:.3},{:.3},{:.3}],"rot":[{:.2},{:.2},{:.2}],"scale":[{:.3},{:.3},{:.3}],"color":[{:.3},{:.3},{:.3}],"metallic":{:.3},"roughness":{:.3}}}"#,
-            obj.id, escape_json(&obj.name), pid_json, obj.visible, sel, obj.smooth_shaded,
-            v, f, tr, kcount,
+            r#"{{"id":{},"name":"{}","kind":"{}","parent_id":{},"visible":{},"selected":{},"smooth":{},"verts":{},"faces":{},"tris":{},"keys":{},"fov":{:.1},"intensity":{:.2},"pos":[{:.3},{:.3},{:.3}],"rot":[{:.2},{:.2},{:.2}],"scale":[{:.3},{:.3},{:.3}],"color":[{:.3},{:.3},{:.3}],"metallic":{:.3},"roughness":{:.3}}}"#,
+            obj.id, escape_json(&obj.name), obj.kind.as_str(), pid_json, obj.visible, sel, obj.smooth_shaded,
+            v, f, tr, kcount, obj.camera_fov_deg, obj.light_intensity,
             p.x, p.y, p.z, r.x, r.y, r.z, s.x, s.y, s.z,
             c.r, c.g, c.b, obj.material.metallic, obj.material.roughness
         ));
     }
 
     let sel_id = app.scene.selected_id.map(|i| i.to_string()).unwrap_or_else(|| "null".into());
+    let active_cam_json = app.scene.active_camera_object().map(|c| c.id.to_string()).unwrap_or_else(|| "null".into());
     let sel_count = app.scene.all_selected_ids().len();
     let (sel_shader, sel_shader_scale, sel_emissive, mods_json, sk_json, fc_json) =
         if let Some(o) = app.scene.selected() {
@@ -1510,8 +1603,8 @@ pub extern "C" fn forgemesh_scene_hierarchy_json() -> *mut c_char {
             ("Solid", 4.0f32, false, String::new(), String::new(), String::new())
         };
     let json = format!(
-        r#"{{"selected_id":{},"selected_count":{},"knife_active":{},"knife_mid":{},"knife_axis":{},"knife_angle":{},"knife_thru":{},"mode":"{}","sub_select":"{}","shading_mode":{},"sel_faces":{},"sel_verts":{},"total_verts":{},"total_faces":{},"total_tris":{},"frame":{:.0},"total_frames":{},"fps":{:.0},"playing":{},"sel_shader":"{}","sel_shader_scale":{:.1},"sel_emissive":{},"sel_modifiers":[{}],"sel_shapekeys":[{}],"sel_fcurves":[{}],"objects":[{}]}}"#,
-        sel_id, sel_count,
+        r#"{{"selected_id":{},"selected_count":{},"active_camera_id":{},"camera_pov":{},"knife_active":{},"knife_mid":{},"knife_axis":{},"knife_angle":{},"knife_thru":{},"mode":"{}","sub_select":"{}","shading_mode":{},"sel_faces":{},"sel_verts":{},"total_verts":{},"total_faces":{},"total_tris":{},"frame":{:.0},"total_frames":{},"fps":{:.0},"playing":{},"sel_shader":"{}","sel_shader_scale":{:.1},"sel_emissive":{},"sel_modifiers":[{}],"sel_shapekeys":[{}],"sel_fcurves":[{}],"objects":[{}]}}"#,
+        sel_id, sel_count, active_cam_json, app.camera_pov_mode,
         app.active_tool == "knife",
         app.knife_mid_snap,
         app.knife_axis_lock.map(|a| a as i32).unwrap_or(-1),
@@ -2472,22 +2565,66 @@ pub unsafe extern "C" fn forgemesh_dispatch_action(action_id: *const c_char) -> 
             Ok(if app.anim_playing { "Playing Animation".into() } else { "Paused Animation".into() })
         }
 
-        // Studio Lighting Controls
+        // Movable Camera Object & POV Controls
+        "add_camera" => {
+            app.scene.push_undo("Add Camera");
+            let eye = app.camera.eye();
+            let target = app.camera.target;
+            let fov = app.camera.fov_deg;
+            let cid = app.scene.add_camera("Camera", eye, Some(target), fov);
+            Ok(format!("Added Camera (id={})", cid))
+        }
+        "cam_pov" => {
+            if app.scene.active_camera_object().is_none() {
+                let eye = app.camera.eye();
+                let target = app.camera.target;
+                let fov = app.camera.fov_deg;
+                app.scene.add_camera("Camera", eye, Some(target), fov);
+            }
+            app.camera_pov_mode = !app.camera_pov_mode;
+            Ok(if app.camera_pov_mode { "Camera POV: ON".into() } else { "Camera POV: OFF (Viewport)".into() })
+        }
+        "cam_align_view" => {
+            app.scene.push_undo("Align Camera to View");
+            let eye = app.camera.eye();
+            let target = app.camera.target;
+            let fov = app.camera.fov_deg;
+            let cid = match app.scene.active_camera_object() {
+                Some(c) => c.id,
+                None => app.scene.add_camera("Camera", eye, Some(target), fov),
+            };
+            if let Some(cam) = app.scene.objects.iter_mut().find(|o| o.id == cid) {
+                cam.transform.position = eye;
+                cam.transform.rotation_deg = look_at_euler_deg(eye, target);
+                cam.camera_fov_deg = fov;
+            }
+            app.scene.select_single(cid);
+            app.auto_key_selected_if_enabled();
+            Ok("Aligned Active Camera to View".into())
+        }
+
+        // Studio Lighting Controls (Real Movable & Animatable Light Objects)
         "add_light_sun" => {
-            let _ = app.scene.lighting.add_light(LightKind::Sun);
-            Ok(format!("Added Sun ({}/4 lights)", app.scene.lighting.lights.len()))
+            app.scene.push_undo("Add Sun Light");
+            let id = app.scene.add_light_object("Sun", LightKind::Sun, Vec3::new(3.0, 5.0, 2.5), Color::rgb(1.0, 0.96, 0.90), 2.6);
+            Ok(format!("Added Sun Light (id={})", id))
         }
         "add_light_point" => {
-            let _ = app.scene.lighting.add_light(LightKind::Point);
-            Ok(format!("Added Point ({}/4 lights)", app.scene.lighting.lights.len()))
+            app.scene.push_undo("Add Point Light");
+            let idx = app.scene.lighting.lights.len();
+            let pos = Vec3::new(2.2 - (idx as f32) * 1.1, 2.4, 2.2);
+            let id = app.scene.add_light_object("Point", LightKind::Point, pos, Color::rgb(1.0, 0.88, 0.74), 2.2);
+            Ok(format!("Added Point Light (id={})", id))
         }
         "add_light_spot" => {
-            let _ = app.scene.lighting.add_light(LightKind::Spot);
-            Ok(format!("Added Spot ({}/4 lights)", app.scene.lighting.lights.len()))
+            app.scene.push_undo("Add Spot Light");
+            let id = app.scene.add_light_object("Spot", LightKind::Spot, Vec3::new(-2.4, 3.8, 2.4), Color::rgb(0.85, 0.93, 1.0), 2.4);
+            Ok(format!("Added Spot Light (id={})", id))
         }
         "add_light_area" => {
-            let _ = app.scene.lighting.add_light(LightKind::Area);
-            Ok(format!("Added Area ({}/4 lights)", app.scene.lighting.lights.len()))
+            app.scene.push_undo("Add Area Light");
+            let id = app.scene.add_light_object("Area", LightKind::Area, Vec3::new(0.0, 4.2, 1.8), Color::rgb(0.96, 0.98, 1.0), 2.0);
+            Ok(format!("Added Area Light (id={})", id))
         }
         "light_env_studio" => { app.scene.lighting.env_preset = 0; Ok("HDRI: Studio".into()) }
         "light_env_sunset" => { app.scene.lighting.env_preset = 1; Ok("HDRI: Sunset".into()) }
@@ -2522,7 +2659,19 @@ pub unsafe extern "C" fn forgemesh_dispatch_action(action_id: *const c_char) -> 
             Ok(format!("Sun Azimuth: {:.0}°", app.scene.lighting.sun_azimuth_deg))
         }
         "light_reset" => {
+            app.scene.push_undo("Reset Studio Lights");
+            let prev_sel = app.scene.selected_id;
+            app.scene.objects.retain(|o| !matches!(o.kind, ObjectKind::Light(_)));
             app.scene.lighting = SceneLighting::default();
+            app.scene.add_light_object("Key Sun", LightKind::Sun, Vec3::new(3.2, 4.6, 3.0), Color::rgb(1.0, 0.96, 0.91), 2.85);
+            app.scene.add_light_object("Fill Point", LightKind::Point, Vec3::new(-4.2, 2.4, -2.5), Color::rgb(0.76, 0.86, 1.0), 1.35);
+            app.scene.add_light_object("Rim Spot", LightKind::Spot, Vec3::new(-1.2, 3.2, -4.5), Color::rgb(0.88, 0.94, 1.0), 1.45);
+            if let Some(ps) = prev_sel {
+                if app.scene.objects.iter().any(|o| o.id == ps) {
+                    app.scene.select_single(ps);
+                }
+            }
+            app.scene.sync_lights_from_objects();
             Ok("Reset 3-Point Studio Rig".into())
         }
 
@@ -2559,9 +2708,11 @@ pub unsafe extern "C" fn forgemesh_dispatch_action(action_id: *const c_char) -> 
                 transparent_bg: rs.transparent_bg,
                 ..RenderOptions::default()
             };
-            let fb = render::render_scene(&app.scene, app.camera, w, h, opts);
+            app.scene.sync_lights_from_objects();
+            let fb = render::render_scene_active_camera(&app.scene, app.camera, w, h, opts);
             app.last_export_buf = render::encode_png(&fb);
-            Ok(format!("Rendered {} ({} KB)", rs.res_label(), app.last_export_buf.len().max(1024) / 1024))
+            let cam_lbl = app.scene.active_camera_object().map(|c| c.name.as_str()).unwrap_or("Viewport");
+            Ok(format!("Rendered {} via {} ({} KB)", rs.res_label(), cam_lbl, app.last_export_buf.len().max(1024) / 1024))
         }
         "render_quad" => {
             let fb = render::render_quad_view(&app.scene, 360, 270);
@@ -3145,8 +3296,8 @@ pub extern "C" fn forgemesh_dock_tools_json() -> *mut c_char {
             ("retopo_remesh", "Remesh"), ("retopo_relax", "Relax"), ("retopo_weld", "Weld"),
         ],
         "render" => &[
-            ("render_snap", "Render"), ("render_quad", "4-View"),
-            ("render_res_cycle", "Res"), ("render_bg_toggle", "Alpha"),
+            ("render_snap", "Render"), ("cam_pov", "Cam POV"), ("cam_align_view", "AlignCam"),
+            ("render_quad", "4-View"), ("render_res_cycle", "Res"), ("render_bg_toggle", "Alpha"),
             ("render_clay_toggle", "Clay"), ("light_env_cycle", "HDRI"),
             ("export_glb", "GLB"), ("export_fbx", "FBX"), ("export_usda", "USD"),
         ],
@@ -3170,7 +3321,8 @@ pub extern "C" fn forgemesh_dock_tools_json() -> *mut c_char {
                 || (*id == "anim_onion" && app.scene.timeline.onion_skin)
                 || (*id == "render_bg_toggle" && app.scene.render_settings.transparent_bg)
                 || (*id == "render_clay_toggle" && app.scene.render_settings.clay_pass)
-                || (*id == "uv_checker" && app.uv_checker);
+                || (*id == "uv_checker" && app.uv_checker)
+                || (*id == "cam_pov" && app.camera_pov_mode);
             format!(r#"{{"id":"{}","label":"{}","active":{}}}"#, id, label, is_act)
         })
         .collect();
@@ -3259,8 +3411,8 @@ pub extern "C" fn forgemesh_wgpu_render_frame(dt_sec: f32) -> i32 {
             app.evaluate_timeline_frame(next_frame);
             app.rebuild_buffers();
         }
-        let vp_m = app.camera.view_proj(aspect).m;
-        let eye_v = app.camera.eye();
+        let (vp_mat, eye_v, _, _, _) = app.effective_view_proj(aspect);
+        let vp_m = vp_mat.m;
         let l = &app.scene.lighting;
         let env_p = [l.exposure, l.ibl_strength, l.ao_strength, app.anim_time];
         let mut l_pos = [[0.0f32; 4]; 4];
@@ -3535,5 +3687,44 @@ mod gauntlet_tests {
         assert!(r_uv3.contains(r#""ok":true"#), "uv3={}", r_uv3);
         let r_uv4 = native_exec::execute_json_command(&format!(r#"{{"cmd":"paint_uv","id":{},"op":"checker","cells":8,"color":[0.9,0.9,0.9],"color_b":[0.1,0.1,0.1],"opacity":0.25}}"#, id_sdf));
         assert!(r_uv4.contains(r#""ok":true"#), "uv4={}", r_uv4);
+
+        // 14. v4.6.0 Movable & Animatable Camera + Light Objects + Camera POV Render
+        let r_newcam = native_exec::execute_json_command(r#"{"cmd":"add_camera","name":"HeroCam","position":[0,2,6],"look_at":[0,0,0],"fov_deg":40,"set_active":true}"#);
+        assert!(r_newcam.contains(r#""ok":true"#) && r_newcam.contains(r#""name":"HeroCam""#), "newcam={}", r_newcam);
+        let id_cam = extract_id(&r_newcam);
+
+        // Keyframe Camera movement from frame 1 to frame 30
+        assert!(run_action("anim_key_insert").contains("Key"));
+        forgemesh_set_frame(30.0);
+        forgemesh_set_transform(id_cam, 4.0, 3.0, 5.0, -20.0, 38.0, 0.0, 1.0, 1.0, 1.0);
+        assert!(run_action("anim_key_insert").contains("Key"));
+
+        // Add movable Light object & animate it
+        let r_newlight = native_exec::execute_json_command(r#"{"cmd":"add_light","name":"HeroLight","kind":"point","position":[2,4,2],"color":[1.0,0.8,0.6],"intensity":3.2}"#);
+        assert!(r_newlight.contains(r#""ok":true"#) && r_newlight.contains(r#""kind":"light_point""#), "newlight={}", r_newlight);
+        let id_light = extract_id(&r_newlight);
+        forgemesh_set_frame(1.0);
+        assert!(run_action("anim_key_insert").contains("Key"));
+        forgemesh_set_frame(30.0);
+        forgemesh_set_transform(id_light, -3.0, 5.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+        assert!(run_action("anim_key_insert").contains("Key"));
+
+        // Scrub to frame 15 and confirm Camera & Light interpolated and synced to scene.lighting
+        forgemesh_set_frame(15.0);
+        {
+            let st_guard = state().lock().unwrap();
+            let cam_obj = st_guard.scene.objects.iter().find(|o| o.id == id_cam).unwrap();
+            assert!(cam_obj.transform.position.x > 1.0 && cam_obj.transform.position.x < 3.0, "cam interp x={}", cam_obj.transform.position.x);
+            let li_obj = st_guard.scene.objects.iter().find(|o| o.id == id_light).unwrap();
+            assert!(li_obj.transform.position.x < 1.0 && li_obj.transform.position.x > -2.0, "light interp x={}", li_obj.transform.position.x);
+        }
+
+        // Toggle Camera POV mode & render from active Camera POV
+        let r_pov = native_exec::execute_json_command(&format!(r#"{{"cmd":"set_camera_pov","enabled":true,"camera_id":{}}}"#, id_cam));
+        assert!(r_pov.contains(r#""ok":true"#) && r_pov.contains(r#""camera_pov":true"#), "pov={}", r_pov);
+        let snap_msg = run_action("render_snap");
+        assert!(snap_msg.contains("HeroCam"), "snap should render via HeroCam: {}", snap_msg);
+        let r_pov_off = native_exec::execute_json_command(r#"{"cmd":"set_camera_pov","enabled":false}"#);
+        assert!(r_pov_off.contains(r#""camera_pov":false"#), "pov_off={}", r_pov_off);
     }
 }
