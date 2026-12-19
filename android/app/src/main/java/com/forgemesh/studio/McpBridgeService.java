@@ -51,7 +51,7 @@ public final class McpBridgeService {
 
     public static final String DEFAULT_WORKER_BASE = "https://forgemesh-studio.od8684688.workers.dev";
     public static final int LOCAL_MCP_PORT = 8765;
-    public static final String APP_VERSION = "4.6.0";
+    public static final String APP_VERSION = "4.7.0";
     private static final String[] PROTOCOL_VERSIONS = { "2025-06-18", "2025-03-26", "2024-11-05" };
     private static final long CLIENT_IDLE_MS = 10L * 60L * 1000L;
     private static final long REGISTER_REFRESH_MS = 15L * 60L * 1000L;
@@ -834,6 +834,9 @@ public final class McpBridgeService {
             case "set_camera_pov": {
                 return execNativeJson("set_camera_pov", args);
             }
+            case "set_texture_image": {
+                return execNativeJson("set_texture_image", args);
+            }
 
             // ---------- 3. OBJECT & POLY EDITING ----------
             case "edit_object": {
@@ -1491,6 +1494,14 @@ public final class McpBridgeService {
                 .put("color", prop("array", "Light RGB color [r,g,b] in 0..1"))
                 .put("intensity", prop("number", "Light intensity 0..20 (default 2.4)"))
                 .put("parent_id", prop("integer", "Optional parent object ID"))));
+        tools.put(toolDef("set_texture_image",
+            "Upload a custom 2D RGB image texture (base64 RGB8, up to 512x512) onto an object's UV map, or clear it with clear=true.",
+            new JSONObject()
+                .put("id", prop("integer", "Target object ID (default: selected)"))
+                .put("width", prop("integer", "Image width in pixels (1..512)"))
+                .put("height", prop("integer", "Image height in pixels (1..512)"))
+                .put("rgb_b64", prop("string", "Base64-encoded RGB8 pixel bytes (width * height * 3)"))
+                .put("clear", prop("boolean", "Set true to clear custom texture from object"))));
         tools.put(toolDef("set_camera_pov",
             "Toggle Blender-style Camera POV viewport mode (Numpad 0), switch active Camera object by camera_id, or align the active Camera object to the current viewport view.",
             new JSONObject()
