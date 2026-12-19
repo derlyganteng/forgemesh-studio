@@ -179,6 +179,139 @@ impl TextureCanvas {
             }
         }
     }
+
+    /// Resize the UV TextureCanvas (up to 512x512) using bilinear resampling.
+    pub fn resize(&mut self, new_w: usize, new_h: usize) {
+        let nw = new_w.clamp(16, 512);
+        let nh = new_h.clamp(16, 512);
+        if nw == self.width && nh == self.height {
+            return;
+        }
+        let mut next = vec![Color::WHITE; nw * nh];
+        for y in 0..nh {
+            let v = (y as f32 + 0.5) / (nh as f32);
+            for x in 0..nw {
+                let u = (x as f32 + 0.5) / (nw as f32);
+                next[y * nw + x] = self.sample(Vec2::new(u, v));
+            }
+        }
+        self.width = nw;
+        self.height = nh;
+        self.pixels = next;
+    }
+
+    /// Paint a smooth anti-aliased line segment in UV space.
+    pub fn paint_uv_line(&mut self, p0: Vec2, p1: Vec2, radius_uv: f32, color: Color, opacity: f32) {
+        let w = self.width as f32;
+        let h = self.height as f32;
+        let a = Vec2::new(p0.x * w, p0.y * h);
+        let b = Vec2::new(p1.x * w, p1.y * h);
+        let ab = Vec2::new(b.x - a.x, b.y - a.y);
+        let ab_len2 = (ab.x * ab.x + ab.y * ab.y).max(1e-6);
+        let r_px = (radius_uv * w.max(h)).max(1.0);
+        let x0 = ((a.x.min(b.x) - r_px).floor() as isize).max(0) as usize;
+        let x1 = ((a.x.max(b.x) + r_px).ceil() as isize).min(self.width as isize - 1) as usize;
+        let y0 = ((a.y.min(b.y) - r_px).floor() as isize).max(0) as usize;
+        let y1 = ((a.y.max(b.y) + r_px).ceil() as isize).min(self.height as isize - 1) as usize;
+
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let apx = x as f32 - a.x;
+                let apy = y as f32 - a.y;
+                let t = ((apx * ab.x + apy * ab.y) / ab_len2).clamp(0.0, 1.0);
+                let dx = apx - ab.x * t;
+                let dy = apy - ab.y * t;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist <= r_px {
+                    let falloff = 1.0 - (dist / r_px);
+                    let alpha = (falloff * opacity).clamp(0.0, 1.0);
+                    let idx = y * self.width + x;
+                    self.pixels[idx] = self.pixels[idx].lerp(color, alpha);
+                }
+            }
+        }
+    }
+
+    /// Paint a filled axis-aligned rectangle in UV space.
+    pub fn paint_uv_rect(&mut self, uv_min: Vec2, uv_max: Vec2, color: Color, opacity: f32) {
+        let x0 = ((uv_min.x.min(uv_max.x) * self.width as f32).floor() as isize).clamp(0, self.width as isize - 1) as usize;
+        let x1 = ((uv_min.x.max(uv_max.x) * self.width as f32).ceil() as isize).clamp(0, self.width as isize - 1) as usize;
+        let y0 = ((uv_min.y.min(uv_max.y) * self.height as f32).floor() as isize).clamp(0, self.height as isize - 1) as usize;
+        let y1 = ((uv_min.y.max(uv_max.y) * self.height as f32).ceil() as isize).clamp(0, self.height as isize - 1) as usize;
+        let a = opacity.clamp(0.0, 1.0);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let idx = y * self.width + x;
+                self.pixels[idx] = self.pixels[idx].lerp(color, a);
+            }
+        }
+    }
+
+    /// Fill the UV canvas with a smooth linear gradient (vertical or horizontal).
+    pub fn paint_uv_gradient(&mut self, c0: Color, c1: Color, vertical: bool, opacity: f32) {
+        let a = opacity.clamp(0.0, 1.0);
+        for y in 0..self.height {
+            let ty = (y as f32) / (self.height.max(2) - 1) as f32;
+            for x in 0..self.width {
+                let tx = (x as f32) / (self.width.max(2) - 1) as f32;
+                let t = if vertical { ty } else { tx };
+                let g = c0.lerp(c1, t);
+                let idx = y * self.width + x;
+                self.pixels[idx] = self.pixels[idx].lerp(g, a);
+            }
+        }
+    }
+
+    /// Procedural multi-octave value noise (weathering, patina, fabric grain, camo) on the UV canvas.
+    pub fn paint_uv_noise(&mut self, scale: f32, color_a: Color, color_b: Color, opacity: f32) {
+        let sc = scale.clamp(1.0, 64.0);
+        let a = opacity.clamp(0.0, 1.0);
+        let hash = |ix: i32, iy: i32| -> f32 {
+            let n = (ix.wrapping_mul(374761393).wrapping_add(iy.wrapping_mul(668265263))) as u32;
+            let m = (n ^ (n >> 13)).wrapping_mul(1274126177);
+            ((m ^ (m >> 16)) & 0xFFFF) as f32 / 65535.0
+        };
+        let vnoise = |fx: f32, fy: f32| -> f32 {
+            let ix = fx.floor() as i32;
+            let iy = fy.floor() as i32;
+            let tx = fx - ix as f32;
+            let ty = fy - iy as f32;
+            let ux = tx * tx * (3.0 - 2.0 * tx);
+            let uy = ty * ty * (3.0 - 2.0 * ty);
+            let a00 = hash(ix, iy);
+            let a10 = hash(ix + 1, iy);
+            let a01 = hash(ix, iy + 1);
+            let a11 = hash(ix + 1, iy + 1);
+            let nx0 = a00 + (a10 - a00) * ux;
+            let nx1 = a01 + (a11 - a01) * ux;
+            nx0 + (nx1 - nx0) * uy
+        };
+        for y in 0..self.height {
+            let v = (y as f32) / (self.height as f32) * sc;
+            for x in 0..self.width {
+                let u = (x as f32) / (self.width as f32) * sc;
+                let fbm = 0.55 * vnoise(u, v) + 0.30 * vnoise(u * 2.03, v * 2.03) + 0.15 * vnoise(u * 4.07, v * 4.07);
+                let col = color_a.lerp(color_b, fbm.clamp(0.0, 1.0));
+                let idx = y * self.width + x;
+                self.pixels[idx] = self.pixels[idx].lerp(col, a);
+            }
+        }
+    }
+
+    /// Procedural crisp checkerboard pattern on the UV canvas.
+    pub fn paint_uv_checker(&mut self, cells: usize, color_a: Color, color_b: Color, opacity: f32) {
+        let c = cells.clamp(2, 64);
+        let a = opacity.clamp(0.0, 1.0);
+        for y in 0..self.height {
+            let cy = (y * c) / self.height;
+            for x in 0..self.width {
+                let cx = (x * c) / self.width;
+                let col = if ((cx + cy) & 1) == 0 { color_a } else { color_b };
+                let idx = y * self.width + x;
+                self.pixels[idx] = self.pixels[idx].lerp(col, a);
+            }
+        }
+    }
 }
 
 /// Paints vertex colors directly in 3D space with spherical brush falloff.
