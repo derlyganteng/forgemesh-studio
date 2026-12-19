@@ -10,7 +10,7 @@ use forgemesh_core::material::ProceduralShader;
 use forgemesh_core::math::{Color, Vec2, Vec3};
 use forgemesh_core::mesh::Mesh;
 use forgemesh_core::poly_ops::{self, Axis};
-use forgemesh_core::scene::{ModifierEntry, ModifierKind};
+use forgemesh_core::scene::{look_at_euler_deg, LightKind, ModifierEntry, ModifierKind, ObjectKind};
 use forgemesh_core::sculpt::{self, SculptBrush, SculptBrushKind};
 use std::collections::HashSet;
 use std::ffi::{CStr, CString};
@@ -78,6 +78,16 @@ fn apply_common_props(obj: &mut forgemesh_core::scene::SceneObject, req: &JsonVa
     }
     if let Some(sm) = req.get_bool("smooth_shaded") {
         obj.smooth_shaded = sm;
+    }
+    if let Some(la) = req.get_vec3("look_at") {
+        let target = Vec3::new(la[0], la[1], la[2]);
+        obj.transform.rotation_deg = look_at_euler_deg(obj.transform.position, target);
+    }
+    if let Some(fov) = req.get_f32("fov_deg") {
+        obj.camera_fov_deg = fov.clamp(15.0, 120.0);
+    }
+    if let Some(inten) = req.get_f32("intensity") {
+        obj.light_intensity = inten.clamp(0.0, 20.0);
     }
 }
 
@@ -1083,6 +1093,113 @@ fn cmd_set_parent(st: &mut AppState, req: &JsonVal) -> String {
     ))
 }
 
+fn cmd_add_camera(st: &mut AppState, req: &JsonVal) -> String {
+    let name = req.get_str("name").unwrap_or("Camera");
+    let pos_v = req.get_vec3("position").unwrap_or([4.2, 2.8, 4.4]);
+    let pos = Vec3::new(pos_v[0], pos_v[1], pos_v[2]);
+    let look_at = req.get_vec3("look_at").map(|t| Vec3::new(t[0], t[1], t[2]));
+    let fov_deg = req.get_f32("fov_deg").unwrap_or(45.0).clamp(15.0, 120.0);
+    let set_active = req.get_bool("set_active").unwrap_or(true);
+
+    st.scene.push_undo("Add Camera");
+    let prev_active = st.scene.active_camera_id;
+    let id = st.scene.add_camera(name, pos, look_at, fov_deg);
+    if !set_active && prev_active.is_some() {
+        st.scene.active_camera_id = prev_active;
+    }
+    if let Some(obj) = st.scene.objects.iter_mut().find(|o| o.id == id) {
+        apply_common_props(obj, req);
+    }
+    if let Some(pid) = req.get_u64("parent_id") {
+        if pid > 0 {
+            let _ = st.scene.set_parent(id, Some(pid));
+        }
+    }
+    let final_name = st.scene.objects.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_else(|| name.to_string());
+    st.rebuild_buffers();
+    ok_json(format!(
+        "\"id\":{},\"name\":\"{}\",\"kind\":\"camera\",\"active\":{},\"fov_deg\":{:.1}",
+        id, escape_json(&final_name), st.scene.active_camera_id == Some(id), fov_deg
+    ))
+}
+
+fn cmd_add_light(st: &mut AppState, req: &JsonVal) -> String {
+    let kind_str = req.get_str("kind").unwrap_or("point").to_ascii_lowercase();
+    let kind = match kind_str.as_str() {
+        "sun" | "directional" => LightKind::Sun,
+        "spot" => LightKind::Spot,
+        "area" => LightKind::Area,
+        _ => LightKind::Point,
+    };
+    let default_name = match kind {
+        LightKind::Sun => "Sun",
+        LightKind::Point => "Point",
+        LightKind::Spot => "Spot",
+        LightKind::Area => "Area",
+    };
+    let name = req.get_str("name").unwrap_or(default_name);
+    let pos_v = req.get_vec3("position").unwrap_or([2.5, 3.8, 2.5]);
+    let pos = Vec3::new(pos_v[0], pos_v[1], pos_v[2]);
+    let col_v = req.get_vec3("color").unwrap_or([1.0, 0.96, 0.90]);
+    let color = Color::rgb(col_v[0].clamp(0.0, 1.0), col_v[1].clamp(0.0, 1.0), col_v[2].clamp(0.0, 1.0));
+    let intensity = req.get_f32("intensity").unwrap_or(2.4).clamp(0.0, 20.0);
+
+    st.scene.push_undo("Add Light");
+    let id = st.scene.add_light_object(name, kind, pos, color, intensity);
+    if let Some(obj) = st.scene.objects.iter_mut().find(|o| o.id == id) {
+        apply_common_props(obj, req);
+    }
+    if let Some(pid) = req.get_u64("parent_id") {
+        if pid > 0 {
+            let _ = st.scene.set_parent(id, Some(pid));
+        }
+    }
+    let final_name = st.scene.objects.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_else(|| name.to_string());
+    st.scene.sync_lights_from_objects();
+    st.rebuild_buffers();
+    ok_json(format!(
+        "\"id\":{},\"name\":\"{}\",\"kind\":\"{}\",\"intensity\":{:.2}",
+        id, escape_json(&final_name), ObjectKind::Light(kind).as_str(), intensity
+    ))
+}
+
+fn cmd_set_camera_pov(st: &mut AppState, req: &JsonVal) -> String {
+    if let Some(cid) = req.get_u64("camera_id").filter(|&v| v > 0) {
+        if let Err(e) = st.scene.set_active_camera(cid) {
+            return err_json(&e);
+        }
+    }
+    if req.get_bool("align_to_view").unwrap_or(false) {
+        let eye = st.camera.eye();
+        let target = st.camera.target;
+        let fov = st.camera.fov_deg;
+        let cid = match st.scene.active_camera_object() {
+            Some(c) => c.id,
+            None => st.scene.add_camera("Camera", eye, Some(target), fov),
+        };
+        if let Some(cam) = st.scene.objects.iter_mut().find(|o| o.id == cid) {
+            cam.transform.position = eye;
+            cam.transform.rotation_deg = look_at_euler_deg(eye, target);
+            cam.camera_fov_deg = fov;
+        }
+    }
+    if let Some(en) = req.get_bool("enabled") {
+        if en && st.scene.active_camera_object().is_none() {
+            let eye = st.camera.eye();
+            let target = st.camera.target;
+            let fov = st.camera.fov_deg;
+            st.scene.add_camera("Camera", eye, Some(target), fov);
+        }
+        st.camera_pov_mode = en;
+    }
+    st.rebuild_buffers();
+    let active_id = st.scene.active_camera_object().map(|c| c.id.to_string()).unwrap_or_else(|| "null".into());
+    ok_json(format!(
+        "\"camera_pov\":{},\"active_camera_id\":{}",
+        st.camera_pov_mode, active_id
+    ))
+}
+
 pub fn execute_json_command(raw: &str) -> String {
     let req = match JsonVal::parse(raw) {
         Ok(v) => v,
@@ -1112,6 +1229,9 @@ pub fn execute_json_command(raw: &str) -> String {
         "inspect_bounds" => cmd_inspect_bounds(&st, &req),
         "frame_scene" => cmd_frame_scene(&mut st, &req),
         "set_parent" => cmd_set_parent(&mut st, &req),
+        "add_camera" => cmd_add_camera(&mut st, &req),
+        "add_light" => cmd_add_light(&mut st, &req),
+        "set_camera_pov" => cmd_set_camera_pov(&mut st, &req),
         other => err_json(&format!("Unknown native cmd '{}'", other)),
     }
 }
