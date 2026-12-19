@@ -170,6 +170,7 @@ pub struct SceneObject {
     pub shape_keys: Vec<ShapeKey>,
     pub visible: bool,
     pub smooth_shaded: bool,
+    pub parent_id: Option<u64>,
 }
 
 impl SceneObject {
@@ -188,6 +189,7 @@ impl SceneObject {
             shape_keys: Vec::new(),
             visible: true,
             smooth_shaded: false, // Blender Default Cube starts Crisp Flat-Shaded!
+            parent_id: None,
         };
         obj.mesh.ensure_attributes();
         obj
@@ -215,7 +217,7 @@ impl SceneObject {
         m
     }
 
-    pub fn world_mesh(&self, anim_time_sec: Option<f32>) -> Mesh {
+    pub fn world_mesh_with_matrix(&self, anim_time_sec: Option<f32>, world_mat: Mat4) -> Mesh {
         let eval = self.evaluated_mesh();
         let posed = if let (Some(t), Some(clip)) = (anim_time_sec, &self.clip) {
             if !self.skeleton.bones.is_empty() && eval.vertices.len() == self.mesh.vertices.len() {
@@ -229,7 +231,11 @@ impl SceneObject {
         } else {
             eval
         };
-        posed.transformed(self.transform.matrix())
+        posed.transformed(world_mat)
+    }
+
+    pub fn world_mesh(&self, anim_time_sec: Option<f32>) -> Mesh {
+        self.world_mesh_with_matrix(anim_time_sec, self.transform.matrix())
     }
 }
 
@@ -553,6 +559,107 @@ impl Scene {
         self.objects.iter_mut().find(|o| o.id == id)
     }
 
+    /// Computes accumulated world transform matrix by walking parent_id chain (cycle-safe).
+    pub fn world_matrix_of(&self, id: u64) -> Mat4 {
+        let mut chain: Vec<Mat4> = Vec::with_capacity(8);
+        let mut cur = Some(id);
+        let mut steps = 0usize;
+        while let Some(cid) = cur {
+            if steps >= 32 {
+                break;
+            }
+            steps += 1;
+            if let Some(obj) = self.objects.iter().find(|o| o.id == cid) {
+                chain.push(obj.transform.matrix());
+                cur = obj.parent_id;
+            } else {
+                break;
+            }
+        }
+        let mut acc = Mat4::IDENTITY;
+        for m in chain.into_iter().rev() {
+            acc = acc.mul_mat4(m);
+        }
+        acc
+    }
+
+    /// Evaluates an object's mesh in full scene world space (including parent hierarchy).
+    pub fn object_world_mesh(&self, obj: &SceneObject, anim_time_sec: Option<f32>) -> Mesh {
+        obj.world_mesh_with_matrix(anim_time_sec, self.world_matrix_of(obj.id))
+    }
+
+    /// Sets or clears an object's parent with cycle detection.
+    pub fn set_parent(&mut self, child_id: u64, parent_id: Option<u64>) -> Result<(), String> {
+        if !self.objects.iter().any(|o| o.id == child_id) {
+            return Err(format!("Object {} not found", child_id));
+        }
+        if let Some(pid) = parent_id {
+            if pid == child_id {
+                return Err("Cannot parent an object to itself".to_string());
+            }
+            if !self.objects.iter().any(|o| o.id == pid) {
+                return Err(format!("Parent object {} not found", pid));
+            }
+            let mut cur = Some(pid);
+            let mut steps = 0usize;
+            while let Some(cid) = cur {
+                if cid == child_id {
+                    return Err("Cycle detected in parent-child hierarchy".to_string());
+                }
+                if steps >= 64 {
+                    break;
+                }
+                steps += 1;
+                cur = self.objects.iter().find(|o| o.id == cid).and_then(|o| o.parent_id);
+            }
+        }
+        if let Some(obj) = self.objects.iter_mut().find(|o| o.id == child_id) {
+            obj.parent_id = parent_id;
+        }
+        Ok(())
+    }
+
+    pub fn children_of(&self, parent_id: u64) -> Vec<u64> {
+        self.objects
+            .iter()
+            .filter(|o| o.parent_id == Some(parent_id))
+            .map(|o| o.id)
+            .collect()
+    }
+
+    /// Computes exact world-space AABB (min, max) for a single object.
+    pub fn object_world_bounds(&self, obj: &SceneObject, anim_time_sec: Option<f32>) -> Option<(Vec3, Vec3)> {
+        let wm = self.object_world_mesh(obj, anim_time_sec);
+        if wm.vertices.is_empty() {
+            return None;
+        }
+        let mut mn = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
+        let mut mx = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for &v in &wm.vertices {
+            mn = Vec3::new(mn.x.min(v.x), mn.y.min(v.y), mn.z.min(v.z));
+            mx = Vec3::new(mx.x.max(v.x), mx.y.max(v.y), mx.z.max(v.z));
+        }
+        Some((mn, mx))
+    }
+
+    /// Computes exact world-space AABB (min, max) across all visible objects in the scene.
+    pub fn scene_world_bounds(&self, anim_time_sec: Option<f32>) -> Option<(Vec3, Vec3)> {
+        let mut mn = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
+        let mut mx = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        let mut any = false;
+        for obj in &self.objects {
+            if !obj.visible {
+                continue;
+            }
+            if let Some((omn, omx)) = self.object_world_bounds(obj, anim_time_sec) {
+                mn = Vec3::new(mn.x.min(omn.x), mn.y.min(omn.y), mn.z.min(omn.z));
+                mx = Vec3::new(mx.x.max(omx.x), mx.y.max(omx.y), mx.z.max(omx.z));
+                any = true;
+            }
+        }
+        if any { Some((mn, mx)) } else { None }
+    }
+
     pub fn evaluate_frame(&mut self, frame: f32) {
         self.timeline.current_frame = frame;
         for obj in &mut self.objects {
@@ -571,7 +678,7 @@ impl Scene {
         let mut out = Vec::new();
         for obj in &self.objects {
             if !obj.visible { continue; }
-            let wm = obj.world_mesh(anim_time_sec);
+            let wm = self.object_world_mesh(obj, anim_time_sec);
             let smooth_normals = if obj.smooth_shaded { Some(wm.compute_vertex_normals()) } else { None };
             let tris = wm.triangulate();
             let base = obj.material.base_color;
@@ -612,7 +719,7 @@ impl Scene {
         let mut out = Vec::new();
         for obj in &self.objects {
             if !obj.visible { continue; }
-            let wm = obj.world_mesh(anim_time_sec);
+            let wm = self.object_world_mesh(obj, anim_time_sec);
             let smooth_normals = if obj.smooth_shaded { Some(wm.compute_vertex_normals()) } else { None };
             let base = obj.material.base_color;
             let met = obj.material.metallic.clamp(0.0, 1.0);
