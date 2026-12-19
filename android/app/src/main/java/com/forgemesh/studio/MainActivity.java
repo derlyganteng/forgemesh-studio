@@ -1925,6 +1925,7 @@ public class MainActivity extends Activity {
                 final String name = o.getString("name");
                 final boolean sel = o.optBoolean("selected", false);
                 final boolean vis = o.optBoolean("visible", true);
+                final String kind = o.optString("kind", "mesh");
                 final int vCount = o.optInt("verts", 0);
                 final int fCount = o.optInt("faces", 0);
                 final int kCount = o.optInt("keys", 0);
@@ -1954,11 +1955,20 @@ public class MainActivity extends Activity {
                 }
                 ImageView icon = new ImageView(this);
                 icon.setLayoutParams(new LinearLayout.LayoutParams(dp(15), dp(15)));
-                icon.setImageDrawable(new OutlineIconDrawable(this, kCount > 0 ? "anim_key_insert" : "add_cube", sel));
+                String iconKey = "camera".equals(kind) ? "anim_cam_track"
+                    : (kind.startsWith("light_") ? "light_sun" : (kCount > 0 ? "anim_key_insert" : "add_cube"));
+                icon.setImageDrawable(new OutlineIconDrawable(this, iconKey, sel));
                 row.addView(icon);
 
                 TextView lbl = new TextView(this);
-                String meta = kCount > 0 ? (" [" + kCount + "k]") : (" (" + vCount + "v " + fCount + "f)");
+                String meta;
+                if ("camera".equals(kind)) {
+                    meta = kCount > 0 ? (" [CAM " + kCount + "k]") : " [CAM]";
+                } else if (kind.startsWith("light_")) {
+                    meta = kCount > 0 ? (" [LGT " + kCount + "k]") : " [LGT]";
+                } else {
+                    meta = kCount > 0 ? (" [" + kCount + "k]") : (" (" + vCount + "v " + fCount + "f)");
+                }
                 lbl.setText(" " + name + meta);
                 lbl.setTextSize(11f);
                 lbl.setTextColor(vis ? (sel ? Color.WHITE : Color.parseColor("#CCCCCC")) : Color.parseColor("#666666"));
@@ -2505,6 +2515,11 @@ public class MainActivity extends Activity {
                 switchMode("mode_rig");
                 dispatchAndNotify("bone_humanoid");
             }),
+            new MenuEntry("anim_cam_track", "Camera", "POV Object", () -> dispatchAndNotify("add_camera")),
+            new MenuEntry("light_sun", "Sun Light", "Movable", () -> dispatchAndNotify("add_light_sun")),
+            new MenuEntry("light_sun", "Point Light", "Movable", () -> dispatchAndNotify("add_light_point")),
+            new MenuEntry("light_sun", "Spot Light", "Movable", () -> dispatchAndNotify("add_light_spot")),
+            new MenuEntry("light_sun", "Area Light", "Movable", () -> dispatchAndNotify("add_light_area")),
         });
     }
 
@@ -2675,6 +2690,8 @@ public class MainActivity extends Activity {
             new MenuEntry("mode_sculpt", "MatCap", "", () -> { glView.setShadingMode(1); dispatchAndNotify("shade_mode_matcap"); }),
             new MenuEntry("wireframe", "Wireframe", "", () -> { glView.setShadingMode(2); dispatchAndNotify("shade_mode_wire"); }),
             new MenuEntry("select_all", "X-Ray", "", () -> { glView.setShadingMode(3); dispatchAndNotify("shade_mode_xray"); }),
+            new MenuEntry("anim_cam_track", "Camera POV", "0", () -> dispatchAndNotify("cam_pov")),
+            new MenuEntry("anim_cam_track", "Align Cam to View", "Ctrl+0", () -> dispatchAndNotify("cam_align_view")),
             new MenuEntry("anim_cam_track", "Cam Track", "", () -> dispatchAndNotify("anim_cam_track")),
             new MenuEntry("select", "Front", "", () -> dispatchAndNotify("cam_front")),
             new MenuEntry("select", "Right", "", () -> dispatchAndNotify("cam_right")),
