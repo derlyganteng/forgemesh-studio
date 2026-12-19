@@ -148,11 +148,56 @@ impl TextureCanvas {
     }
 
     pub fn sample(&self, uv: Vec2) -> Color {
-        let u = uv.x.clamp(0.0, 0.9999);
-        let v = uv.y.clamp(0.0, 0.9999);
+        let u = uv.x.rem_euclid(1.0).clamp(0.0, 0.9999);
+        let v = uv.y.rem_euclid(1.0).clamp(0.0, 0.9999);
         let x = (u * self.width as f32) as usize;
         let y = (v * self.height as f32) as usize;
         self.pixels[y * self.width + x]
+    }
+
+    pub fn sample_bilinear(&self, uv: Vec2) -> Color {
+        let u = uv.x.rem_euclid(1.0) * (self.width.saturating_sub(1)) as f32;
+        let v = uv.y.rem_euclid(1.0) * (self.height.saturating_sub(1)) as f32;
+        let x0 = (u.floor() as usize).min(self.width - 1);
+        let y0 = (v.floor() as usize).min(self.height - 1);
+        let x1 = (x0 + 1).min(self.width - 1);
+        let y1 = (y0 + 1).min(self.height - 1);
+        let fx = u - x0 as f32;
+        let fy = v - y0 as f32;
+        let c00 = self.pixels[y0 * self.width + x0];
+        let c10 = self.pixels[y0 * self.width + x1];
+        let c01 = self.pixels[y1 * self.width + x0];
+        let c11 = self.pixels[y1 * self.width + x1];
+        let top = c00.lerp(c10, fx);
+        let bot = c01.lerp(c11, fx);
+        top.lerp(bot, fy)
+    }
+
+    pub fn from_rgb_bytes(width: usize, height: usize, rgb: &[u8]) -> Self {
+        let w = width.clamp(1, 512);
+        let h = height.clamp(1, 512);
+        let mut pixels = vec![Color::WHITE; w * h];
+        for i in 0..(w * h) {
+            let off = i * 3;
+            if off + 2 < rgb.len() {
+                pixels[i] = Color::rgb(
+                    rgb[off] as f32 / 255.0,
+                    rgb[off + 1] as f32 / 255.0,
+                    rgb[off + 2] as f32 / 255.0,
+                );
+            }
+        }
+        Self { width: w, height: h, pixels }
+    }
+
+    pub fn to_rgb_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.width * self.height * 3);
+        for c in &self.pixels {
+            out.push((c.r.clamp(0.0, 1.0) * 255.0).round() as u8);
+            out.push((c.g.clamp(0.0, 1.0) * 255.0).round() as u8);
+            out.push((c.b.clamp(0.0, 1.0) * 255.0).round() as u8);
+        }
+        out
     }
 
     /// Paints a soft circular brush dab on the 2D UV canvas.
