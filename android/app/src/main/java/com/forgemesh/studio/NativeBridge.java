@@ -37,6 +37,7 @@ public final class NativeBridge {
     public static native int setMaterial(long id, float r, float g, float b, float metallic, float roughness);
     public static native String dispatchAction(String actionId);
     public static native String importObj(byte[] objBytes);
+    public static native String importModel(String filename, byte[] modelBytes, boolean autoFit);
     public static native float[] getVertexBuffer();
     public static native float[] getWireframeBuffer();
     public static native float[] getSelectionOverlayBuffer();
