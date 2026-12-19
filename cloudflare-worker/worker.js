@@ -1,36 +1,190 @@
 /**
  * ForgeMesh Studio — Remote MCP Tunnel (Cloudflare Worker + Durable Object)
  *
- * Exact MCP endpoint format:
- *   https://forgemesh-studio.workers.dev/<TOKEN>
+ * Zero-setup MCP Streamable HTTP relay (2025-06-18 / 2025-03-26 / 2024-11-05)
+ * modeled on Ro-Studio's remote MCP relay with Durable Object edge bridging.
  *
- * Compatible with:
- *   - Claude Desktop / Claude Code / Cursor / Windsurf / Gemini CLI (MCP Streamable HTTP)
- *   - ForgeMesh Studio Android app (built-in Remote MCP Tunnel bridge)
- *   - Cloudflare Workers Free Tier (uses SQLite-backed Durable Objects)
+ * Public MCP Client Endpoints (all equivalent):
+ *   POST/GET/DELETE /<TOKEN>
+ *   POST/GET/DELETE /mcp/<TOKEN>
+ *   POST/GET/DELETE /api/mcp/<TOKEN>
  *
- * Routes:
- *   GET  /                        -> Landing / health info (never exposes tokens)
- *   POST /<TOKEN>                 -> MCP JSON-RPC 2.0 endpoint (Streamable HTTP)
- *   GET  /<TOKEN>                 -> Live tunnel status & device connectivity check
- *   GET  /bridge/<TOKEN>/poll     -> Android app long-poll for incoming MCP commands
- *   POST /bridge/<TOKEN>/reply    -> Android app posts JSON-RPC response back to client
+ * ChatGPT Custom GPT Actions (OpenAPI 3.1.0):
+ *   GET  /api/gpt/openapi.json  (alias: /openapi.json)
+ *   POST /api/gpt/tools         ({ connectCode })
+ *   POST /api/gpt/call          ({ connectCode, toolName, arguments })
+ *
+ * Health & Discovery:
+ *   GET  /
+ *   GET  /api/health
+ *   GET  /.well-known/oauth-protected-resource*   (404: direct token auth, no OAuth login required)
+ *   GET  /.well-known/oauth-authorization-server  (404: direct token auth, no OAuth login required)
+ *
+ * Internal Android App Bridge:
+ *   POST   /bridge/<TOKEN>/register    -> Device registers live tool catalog
+ *   GET    /bridge/<TOKEN>/poll        -> Device long-poll for incoming MCP commands
+ *   POST   /bridge/<TOKEN>/reply       -> Device posts JSON-RPC response back to client
+ *   DELETE /bridge/<TOKEN>/disconnect  -> Device marks itself offline cleanly
  */
+
+const PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
+const DEFAULT_PROTOCOL_VERSION = PROTOCOL_VERSIONS[0];
+const SERVER_INFO = {
+  name: "forgemesh-studio-mcp",
+  title: "ForgeMesh Studio",
+  version: "3.2.0",
+};
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, Mcp-Session-Id, Accept",
+  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+  "Access-Control-Allow-Headers":
+    "Content-Type, Authorization, Mcp-Session-Id, Last-Event-ID, MCP-Protocol-Version, Accept",
+  "Access-Control-Expose-Headers": "Mcp-Session-Id, MCP-Protocol-Version",
 };
 
-const PROTOCOL_VERSION = "2025-03-26";
-const SERVER_INFO = {
-  name: "forgemesh-studio-mcp",
-  version: "3.1.0",
-};
+const DEFAULT_OFFLINE_TOOLS = [
+  {
+    name: "get_scene_info",
+    description: "Get current 3D scene hierarchy, objects, lighting, and GPU backend.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "get_session_info",
+    description: "Get ForgeMesh Studio app version, active MCP clients, and tunnel status.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "add_primitive",
+    description: "Add a 3D primitive mesh to the scene.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        type: {
+          type: "string",
+          description: "cube, sphere, cylinder, cone, torus, plane, icosphere, monkey, capsule, gear",
+        },
+      },
+    },
+  },
+  {
+    name: "select_object",
+    description: "Select a 3D object by its numeric ID.",
+    inputSchema: {
+      type: "object",
+      properties: { id: { type: "integer", description: "Object ID from get_scene_info" } },
+    },
+  },
+  {
+    name: "delete_object",
+    description: "Delete the currently selected 3D object.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "rename_object",
+    description: "Rename a 3D object by ID.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "integer", description: "Object ID" },
+        name: { type: "string", description: "New object name" },
+      },
+    },
+  },
+  {
+    name: "set_transform",
+    description: "Set world position, Euler rotation (degrees), and scale of an object.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "integer" },
+        px: { type: "number" },
+        py: { type: "number" },
+        pz: { type: "number" },
+        rx: { type: "number" },
+        ry: { type: "number" },
+        rz: { type: "number" },
+        sx: { type: "number" },
+        sy: { type: "number" },
+        sz: { type: "number" },
+      },
+    },
+  },
+  {
+    name: "set_material",
+    description: "Set PBR base color (0..1), metallic, and roughness on an object.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "integer" },
+        r: { type: "number" },
+        g: { type: "number" },
+        b: { type: "number" },
+        metallic: { type: "number" },
+        roughness: { type: "number" },
+      },
+    },
+  },
+  {
+    name: "run_action",
+    description: "Execute any ForgeMesh Studio modeling, knife, UV, retopo, sculpt, modifier, or shading action.",
+    inputSchema: {
+      type: "object",
+      properties: { action: { type: "string", description: "Action ID" } },
+    },
+  },
+  {
+    name: "import_3d_model",
+    description: "Import a 3D model (.obj, .glb, .gltf, .fbx, .stl, .ply, .dae, .off, .usda) from base64.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        filename: { type: "string" },
+        base64_data: { type: "string" },
+        auto_fit: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "export_3d_model",
+    description: "Export the current 3D scene to obj, glb, fbx, stl, or usda.",
+    inputSchema: {
+      type: "object",
+      properties: { format: { type: "string", description: "obj, glb, fbx, stl, usda" } },
+    },
+  },
+  {
+    name: "set_camera",
+    description: "Orbit/zoom viewport camera or jump to a preset (front, side, top, iso, reset).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        preset: { type: "string" },
+        yaw: { type: "number" },
+        pitch: { type: "number" },
+        zoom: { type: "number" },
+      },
+    },
+  },
+  {
+    name: "render_snapshot",
+    description: "Render a studio PNG or 4-view orthographic sheet and return it as an image.",
+    inputSchema: {
+      type: "object",
+      properties: { mode: { type: "string", description: "single or quad (default: quad)" } },
+    },
+  },
+];
 
 function isValidToken(token) {
   return typeof token === "string" && /^[A-Za-z0-9_-]{12,128}$/.test(token);
+}
+
+function negotiateProtocol(requested) {
+  if (typeof requested === "string" && PROTOCOL_VERSIONS.includes(requested)) {
+    return requested;
+  }
+  return DEFAULT_PROTOCOL_VERSION;
 }
 
 function jsonResponse(body, status = 200, extraHeaders = {}) {
@@ -38,16 +192,140 @@ function jsonResponse(body, status = 200, extraHeaders = {}) {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
       ...CORS_HEADERS,
       ...extraHeaders,
     },
   });
 }
 
+function rpcOk(id, result) {
+  return { jsonrpc: "2.0", id: id ?? null, result };
+}
+
 function rpcError(id, code, message, data = undefined) {
   const err = { code, message };
   if (data !== undefined) err.data = data;
   return { jsonrpc: "2.0", id: id ?? null, error: err };
+}
+
+function extractMcpToken(segments) {
+  if (segments.length === 1) {
+    return segments[0];
+  }
+  if (segments.length === 2 && segments[0] === "mcp") {
+    return segments[1];
+  }
+  if (segments.length === 3 && segments[0] === "api" && segments[1] === "mcp") {
+    return segments[2];
+  }
+  return null;
+}
+
+function buildOpenApiSchema(origin) {
+  return {
+    openapi: "3.1.0",
+    info: {
+      title: "ForgeMesh Studio Remote MCP Bridge",
+      version: SERVER_INFO.version,
+      description:
+        "Control ForgeMesh Studio 3D scenes on Android remotely from ChatGPT Custom GPT Actions using your Connect Code (MCP token).",
+    },
+    servers: [{ url: origin }],
+    paths: {
+      "/api/gpt/tools": {
+        post: {
+          operationId: "listTools",
+          summary: "List all available ForgeMesh Studio 3D tools for a connected device.",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["connectCode"],
+                  properties: {
+                    connectCode: {
+                      type: "string",
+                      description: "Your ForgeMesh Studio MCP token from Settings -> MCP Tunnel.",
+                    },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            "200": {
+              description: "Tool list returned successfully.",
+              content: { "application/json": { schema: { type: "object" } } },
+            },
+          },
+        },
+      },
+      "/api/gpt/call": {
+        post: {
+          operationId: "callTool",
+          summary: "Execute a ForgeMesh Studio 3D MCP tool on the connected Android device.",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["connectCode", "toolName"],
+                  properties: {
+                    connectCode: {
+                      type: "string",
+                      description: "Your ForgeMesh Studio MCP token from Settings -> MCP Tunnel.",
+                    },
+                    toolName: {
+                      type: "string",
+                      description: "Exact tool name from listTools (e.g. get_scene_info, add_primitive, set_material).",
+                    },
+                    arguments: {
+                      type: "object",
+                      description: "JSON arguments matching the tool's inputSchema.",
+                      additionalProperties: true,
+                    },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            "200": {
+              description: "Tool execution result.",
+              content: { "application/json": { schema: { type: "object" } } },
+            },
+          },
+        },
+      },
+    },
+  };
+}
+
+function summarizeToolResult(rpcResponse) {
+  if (!rpcResponse) return { ok: false, error: "Empty response from ForgeMesh Studio" };
+  if (rpcResponse.error) {
+    return {
+      ok: false,
+      error: rpcResponse.error.message || "MCP RPC error",
+      code: rpcResponse.error.code,
+    };
+  }
+  const result = rpcResponse.result || {};
+  const content = Array.isArray(result.content) ? result.content : [];
+  const textParts = content
+    .filter((c) => c && c.type === "text" && typeof c.text === "string")
+    .map((c) => c.text);
+  const hasImage = content.some((c) => c && c.type === "image");
+  return {
+    ok: !result.isError,
+    isError: Boolean(result.isError),
+    text: textParts.join("\n"),
+    hasImage,
+    content,
+  };
 }
 
 export default {
@@ -57,38 +335,146 @@ export default {
     }
 
     const url = new URL(request.url);
-    const segments = url.pathname.split("/").filter(Boolean);
+    const pathname = url.pathname;
+    const segments = pathname.split("/").filter(Boolean);
 
-    // Root landing page
+    // 1. Root landing page
     if (segments.length === 0) {
       return new Response(
         `<!doctype html>
-<html><head><meta charset="utf-8"><title>ForgeMesh Studio MCP Tunnel</title>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ForgeMesh Studio MCP Relay</title>
 <style>
-  body{margin:0;background:#181818;color:#e6e6e6;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;display:grid;place-items:center;min-height:100vh}
-  .card{background:#222;border:1px solid #4a4a4a;border-radius:10px;padding:28px 32px;max-width:540px}
+  body{margin:0;background:#141414;color:#e6e6e6;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;display:grid;place-items:center;min-height:100vh;padding:16px}
+  .card{background:#1e1e1e;border:1px solid #3f3f3f;border-radius:10px;padding:28px 32px;max-width:560px;width:100%}
+  .pill{display:inline-block;padding:3px 9px;border-radius:999px;font-size:11px;background:#2a2a2a;border:1px solid #555;color:#f0f0f0;margin-bottom:12px}
   h1{margin:0 0 10px;font-size:16px;letter-spacing:.08em;text-transform:uppercase}
-  p{color:#a8a8a8;font-size:12.5px;line-height:1.6}
-  code{background:#151515;border:1px solid #3a3a3a;border-radius:5px;padding:2px 6px;color:#fff}
+  p{color:#a8a8a8;font-size:12.5px;line-height:1.6;margin:8px 0}
+  code{background:#111;border:1px solid #383838;border-radius:5px;padding:2px 6px;color:#fff;word-break:break-all}
 </style></head>
 <body><div class="card">
-  <h1>ForgeMesh Studio • Remote MCP Tunnel</h1>
-  <p>Connect any MCP client to your Android device using your private token URL:</p>
+  <span class="pill">ONLINE • MCP ${DEFAULT_PROTOCOL_VERSION}</span>
+  <h1>ForgeMesh Studio • Remote MCP Relay</h1>
+  <p>Connect Claude, Gemini CLI, Cursor, Windsurf, or any Streamable HTTP MCP client directly using your built-in private token URL:</p>
   <p><code>${url.origin}/&lt;YOUR_TOKEN&gt;</code></p>
-  <p>Generate or copy your token inside <b>ForgeMesh Studio → Settings → MCP Tunnel</b>.</p>
+  <p>Also supported: <code>${url.origin}/api/mcp/&lt;YOUR_TOKEN&gt;</code> and ChatGPT Custom GPT Actions at <code>${url.origin}/api/gpt/openapi.json</code>.</p>
+  <p>Open <b>ForgeMesh Studio → Settings → MCP Tunnel</b> on Android to copy your token URL.</p>
 </div></body></html>`,
         { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", ...CORS_HEADERS } }
       );
     }
 
-    // Internal Android App Bridge: /bridge/<TOKEN>/poll or /bridge/<TOKEN>/reply
+    // 2. OAuth discovery routes -> explicit 404 so MCP clients skip OAuth login and use token-in-URL
+    if (
+      pathname === "/.well-known/oauth-authorization-server" ||
+      pathname.startsWith("/.well-known/oauth-protected-resource")
+    ) {
+      return jsonResponse(
+        {
+          error: "not_found",
+          message: "OAuth is not required; authenticate directly with your ForgeMesh token URL.",
+        },
+        404
+      );
+    }
+
+    // 3. Health endpoint
+    if (pathname === "/api/health" || pathname === "/health") {
+      return jsonResponse({
+        ok: true,
+        service: SERVER_INFO.name,
+        version: SERVER_INFO.version,
+        runtime: "cloudflare-workers",
+        transport: "durable-object-streamable-http",
+        protocolVersions: PROTOCOL_VERSIONS,
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    // 4. ChatGPT Custom GPT OpenAPI schema
+    if (pathname === "/api/gpt/openapi.json" || pathname === "/openapi.json") {
+      return jsonResponse(buildOpenApiSchema(url.origin));
+    }
+
+    // 5. ChatGPT Custom GPT REST-to-MCP endpoints
+    if (
+      (pathname === "/api/gpt/tools" || pathname === "/api/gpt/call") &&
+      request.method === "POST"
+    ) {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return jsonResponse({ ok: false, error: "Invalid JSON body" }, 400);
+      }
+      const connectCode = String(body?.connectCode || body?.token || "").trim();
+      if (!isValidToken(connectCode)) {
+        return jsonResponse(
+          { ok: false, error: "Missing or invalid connectCode (ForgeMesh MCP token)." },
+          401
+        );
+      }
+
+      const id = env.MCP_TUNNEL.idFromName(connectCode);
+      const stub = env.MCP_TUNNEL.get(id);
+
+      const rpcPayload =
+        pathname === "/api/gpt/tools"
+          ? { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }
+          : {
+              jsonrpc: "2.0",
+              id: 1,
+              method: "tools/call",
+              params: {
+                name: String(body?.toolName || body?.name || ""),
+                arguments:
+                  body?.arguments && typeof body.arguments === "object" ? body.arguments : {},
+              },
+            };
+
+      const doResp = await stub.fetch(
+        new Request("https://tunnel.internal/mcp", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "MCP-Protocol-Version": DEFAULT_PROTOCOL_VERSION,
+            "X-ForgeMesh-Client": "chatgpt-action",
+          },
+          body: JSON.stringify(rpcPayload),
+        })
+      );
+
+      let rpcJson;
+      try {
+        rpcJson = await doResp.json();
+      } catch {
+        return jsonResponse({ ok: false, error: "Invalid MCP response" }, 502);
+      }
+
+      if (pathname === "/api/gpt/tools") {
+        const tools = rpcJson?.result?.tools || [];
+        return jsonResponse({
+          ok: true,
+          count: tools.length,
+          tools,
+        });
+      }
+      return jsonResponse(summarizeToolResult(rpcJson));
+    }
+
+    // 6. Internal Android App Bridge: /bridge/<TOKEN>/(register|poll|reply|disconnect)
     if (segments[0] === "bridge" && segments.length === 3) {
       const token = segments[1];
       const action = segments[2];
       if (!isValidToken(token)) {
         return jsonResponse({ error: "Invalid token format" }, 401);
       }
-      if (action !== "poll" && action !== "reply") {
+      if (
+        action !== "register" &&
+        action !== "poll" &&
+        action !== "reply" &&
+        action !== "disconnect"
+      ) {
         return jsonResponse({ error: "Unknown bridge action" }, 404);
       }
       const id = env.MCP_TUNNEL.idFromName(token);
@@ -102,9 +488,9 @@ export default {
       );
     }
 
-    // Public MCP Client Endpoint: /<TOKEN>
-    if (segments.length === 1) {
-      const token = segments[0];
+    // 7. Public MCP Client Endpoints: /<TOKEN>, /mcp/<TOKEN>, /api/mcp/<TOKEN>
+    const token = extractMcpToken(segments);
+    if (token !== null) {
       if (!isValidToken(token)) {
         return jsonResponse(
           rpcError(null, -32000, "Unauthorized: invalid MCP tunnel token"),
@@ -116,9 +502,29 @@ export default {
       const stub = env.MCP_TUNNEL.get(id);
 
       if (request.method === "GET") {
+        // Spec-compliant 405 if an MCP client probes GET for SSE stream
+        const accept = (request.headers.get("accept") || "").toLowerCase();
+        if (accept.includes("text/event-stream")) {
+          return new Response(null, {
+            status: 405,
+            headers: { Allow: "POST, DELETE, OPTIONS", ...CORS_HEADERS },
+          });
+        }
         return stub.fetch(
-          new Request(`https://tunnel.internal/status?origin=${encodeURIComponent(url.origin)}&prefix=${encodeURIComponent(token.slice(0, 6))}`, {
-            method: "GET",
+          new Request(
+            `https://tunnel.internal/status?origin=${encodeURIComponent(
+              url.origin
+            )}&prefix=${encodeURIComponent(token.slice(0, 6))}`,
+            { method: "GET" }
+          )
+        );
+      }
+
+      if (request.method === "DELETE") {
+        return stub.fetch(
+          new Request("https://tunnel.internal/mcp", {
+            method: "DELETE",
+            headers: request.headers,
           })
         );
       }
@@ -127,13 +533,15 @@ export default {
         return stub.fetch(
           new Request("https://tunnel.internal/mcp", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: request.headers,
             body: request.body,
           })
         );
       }
 
-      return jsonResponse({ error: "Method not allowed" }, 405);
+      return jsonResponse({ error: "Method not allowed" }, 405, {
+        Allow: "GET, POST, DELETE, OPTIONS",
+      });
     }
 
     return jsonResponse({ error: "Not found" }, 404);
@@ -142,20 +550,40 @@ export default {
 
 /**
  * Durable Object isolating a single token's MCP Tunnel session.
- * Bridges incoming MCP JSON-RPC requests to the connected ForgeMesh Studio Android app.
+ * Bridges incoming MCP Streamable HTTP JSON-RPC requests to the connected
+ * ForgeMesh Studio Android app, with Ro-Studio-style offline MCP fallback.
  */
 export class McpTunnelSession {
   constructor(state, env) {
     this.state = state;
     this.env = env;
     this.lastDeviceSeen = 0;
+    this.deviceDisconnected = false;
+    this.cachedTools = null;
+    this.deviceVersion = SERVER_INFO.version;
+    this.sessions = new Map(); // sessionId -> { clientName, lastSeen }
     this.pendingQueue = []; // [{ request_id, payload }]
-    this.waiters = new Map(); // request_id -> { resolve, timer }
+    this.waiters = new Map(); // request_id -> { resolve, timer, protoVersion, sessionId }
     this.pollWaiter = null; // { resolve, timer }
   }
 
   isDeviceOnline() {
+    if (this.deviceDisconnected) return false;
     return this.pollWaiter !== null || Date.now() - this.lastDeviceSeen < 35000;
+  }
+
+  pruneSessions() {
+    const cutoff = Date.now() - 10 * 60 * 1000;
+    for (const [sid, info] of this.sessions.entries()) {
+      if (info.lastSeen < cutoff) this.sessions.delete(sid);
+    }
+  }
+
+  getToolsCatalog() {
+    if (Array.isArray(this.cachedTools) && this.cachedTools.length > 0) {
+      return this.cachedTools;
+    }
+    return DEFAULT_OFFLINE_TOOLS;
   }
 
   async fetch(request) {
@@ -163,38 +591,93 @@ export class McpTunnelSession {
 
     // 1. Status check: GET /<TOKEN>
     if (url.pathname === "/status") {
+      this.pruneSessions();
       const origin = url.searchParams.get("origin") || "";
       const prefix = url.searchParams.get("prefix") || "";
       return jsonResponse({
         ok: true,
         server: SERVER_INFO.name,
-        version: SERVER_INFO.version,
-        protocol: PROTOCOL_VERSION,
+        version: this.deviceVersion,
+        protocol: DEFAULT_PROTOCOL_VERSION,
+        protocolVersions: PROTOCOL_VERSIONS,
         device_connected: this.isDeviceOnline(),
+        active_sessions: this.sessions.size,
         last_seen_ms_ago: this.lastDeviceSeen ? Date.now() - this.lastDeviceSeen : null,
         token_prefix: prefix ? `${prefix}...` : null,
-        mcp_url_format: `${origin}/<TOKEN>`,
+        endpoints: {
+          mcp_short: `${origin}/<TOKEN>`,
+          mcp_api: `${origin}/api/mcp/<TOKEN>`,
+          gpt_openapi: `${origin}/api/gpt/openapi.json`,
+        },
       });
     }
 
-    // 2. Android App Long-Poll: GET /bridge/<TOKEN>/poll
+    // 2. Device Register: POST /bridge/<TOKEN>/register
+    if (url.pathname === "/bridge/register") {
+      this.deviceDisconnected = false;
+      this.lastDeviceSeen = Date.now();
+      try {
+        const body = await request.json();
+        if (Array.isArray(body?.tools) && body.tools.length > 0) {
+          this.cachedTools = body.tools;
+        }
+        if (typeof body?.version === "string" && body.version.trim()) {
+          this.deviceVersion = body.version.trim();
+        }
+      } catch {
+        // Ignore malformed register payload
+      }
+      return jsonResponse({ ok: true, cached_tools: this.getToolsCatalog().length });
+    }
+
+    // 3. Device Disconnect: DELETE/POST /bridge/<TOKEN>/disconnect
+    if (url.pathname === "/bridge/disconnect") {
+      this.deviceDisconnected = true;
+      if (this.pollWaiter) {
+        clearTimeout(this.pollWaiter.timer);
+        this.pollWaiter.resolve(jsonResponse({ has_job: false, disconnected: true }));
+        this.pollWaiter = null;
+      }
+      // Fail any in-flight MCP calls cleanly with an offline MCP tool result
+      for (const [reqId, waiter] of this.waiters.entries()) {
+        clearTimeout(waiter.timer);
+        waiter.resolve(
+          jsonResponse(
+            rpcOk(waiter.rpcId, {
+              content: [
+                {
+                  type: "text",
+                  text: "ForgeMesh Studio disconnected while running this command. Re-open ForgeMesh Studio and retry.",
+                },
+              ],
+              isError: true,
+            }),
+            200,
+            { "MCP-Protocol-Version": waiter.protoVersion || DEFAULT_PROTOCOL_VERSION }
+          )
+        );
+        this.waiters.delete(reqId);
+      }
+      this.pendingQueue = [];
+      return jsonResponse({ ok: true, disconnected: true });
+    }
+
+    // 4. Android App Long-Poll: GET /bridge/<TOKEN>/poll
     if (url.pathname === "/bridge/poll") {
+      this.deviceDisconnected = false;
       this.lastDeviceSeen = Date.now();
 
-      // If a command is already queued, dispatch immediately
       if (this.pendingQueue.length > 0) {
         const next = this.pendingQueue.shift();
         return jsonResponse({ has_job: true, ...next });
       }
 
-      // Cancel any stale prior poll from the same device
       if (this.pollWaiter) {
         clearTimeout(this.pollWaiter.timer);
         this.pollWaiter.resolve(jsonResponse({ has_job: false, replaced: true }));
         this.pollWaiter = null;
       }
 
-      // Wait up to 22 seconds for an incoming MCP command
       return new Promise((resolve) => {
         const timer = setTimeout(() => {
           this.pollWaiter = null;
@@ -205,8 +688,9 @@ export class McpTunnelSession {
       });
     }
 
-    // 3. Android App Reply: POST /bridge/<TOKEN>/reply
+    // 5. Android App Reply: POST /bridge/<TOKEN>/reply
     if (url.pathname === "/bridge/reply") {
+      this.deviceDisconnected = false;
       this.lastDeviceSeen = Date.now();
       let body;
       try {
@@ -219,13 +703,28 @@ export class McpTunnelSession {
       if (waiter) {
         clearTimeout(waiter.timer);
         this.waiters.delete(request_id);
-        waiter.resolve(jsonResponse(response));
+        // Cache live tools/list if returned
+        if (Array.isArray(response?.result?.tools) && response.result.tools.length > 0) {
+          this.cachedTools = response.result.tools;
+        }
+        const headers = {
+          "MCP-Protocol-Version": waiter.protoVersion || DEFAULT_PROTOCOL_VERSION,
+        };
+        if (waiter.sessionId) headers["Mcp-Session-Id"] = waiter.sessionId;
+        waiter.resolve(jsonResponse(response, 200, headers));
       }
       return jsonResponse({ ok: true });
     }
 
-    // 4. MCP Client JSON-RPC 2.0: POST /<TOKEN>
-    if (url.pathname === "/mcp") {
+    // 6. MCP Streamable HTTP: DELETE /mcp
+    if (url.pathname === "/mcp" && request.method === "DELETE") {
+      const sid = request.headers.get("mcp-session-id");
+      if (sid) this.sessions.delete(sid);
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    // 7. MCP Streamable HTTP: POST /mcp
+    if (url.pathname === "/mcp" && request.method === "POST") {
       let rpc;
       try {
         rpc = await request.json();
@@ -233,57 +732,154 @@ export class McpTunnelSession {
         return jsonResponse(rpcError(null, -32700, "Parse error: invalid JSON"), 400);
       }
 
-      const id = rpc?.id ?? null;
-      const method = rpc?.method || "";
+      const id = rpc?.id;
+      const method = typeof rpc?.method === "string" ? rpc.method : "";
+      const params = rpc?.params && typeof rpc.params === "object" ? rpc.params : {};
+      const reqProto = request.headers.get("mcp-protocol-version");
+      const reqSession = request.headers.get("mcp-session-id");
 
-      // Handle protocol handshake & lightweight notifications directly at the edge
-      if (method === "initialize") {
-        return jsonResponse({
-          jsonrpc: "2.0",
-          id,
-          result: {
-            protocolVersion: PROTOCOL_VERSION,
-            capabilities: {
-              tools: { listChanged: false },
-              resources: { subscribe: false, listChanged: false },
-            },
-            serverInfo: SERVER_INFO,
+      if (reqSession && this.sessions.has(reqSession)) {
+        this.sessions.get(reqSession).lastSeen = Date.now();
+      }
+
+      // JSON-RPC notifications (no id, or notifications/*) always return 202 Accepted
+      if (id === undefined || method.startsWith("notifications/")) {
+        return new Response(null, {
+          status: 202,
+          headers: {
+            ...CORS_HEADERS,
+            "MCP-Protocol-Version": negotiateProtocol(reqProto),
           },
         });
       }
-      if (method === "notifications/initialized" || method === "notifications/cancelled") {
-        return new Response(null, { status: 202, headers: CORS_HEADERS });
-      }
-      if (method === "ping") {
-        return jsonResponse({ jsonrpc: "2.0", id, result: {} });
+
+      // Edge-handled initialize (works online AND offline, Ro-Studio style)
+      if (method === "initialize") {
+        const negotiated = negotiateProtocol(params.protocolVersion || reqProto);
+        const clientName =
+          params?.clientInfo?.name
+            ? params?.clientInfo?.version
+              ? `${params.clientInfo.name} ${params.clientInfo.version}`
+              : String(params.clientInfo.name)
+            : request.headers.get("x-forgemesh-client") || "mcp-client";
+        const online = this.isDeviceOnline();
+        const sessionId = `${online ? "fm" : "offline"}-${crypto.randomUUID().slice(0, 12)}`;
+        this.sessions.set(sessionId, { clientName, lastSeen: Date.now() });
+
+        const instructions = online
+          ? "Connected live to ForgeMesh Studio on Android. Tools mutate the active 3D scene in real time (primitives, transforms, PBR materials, universal 3D model import/export, knife/UV/retopo/sculpt actions, camera, and PNG snapshots)."
+          : "ForgeMesh Studio on Android is currently offline. Open ForgeMesh Studio and turn ON Settings -> MCP Tunnel so tool calls can reach your 3D scene.";
+
+        return jsonResponse(
+          rpcOk(id, {
+            protocolVersion: negotiated,
+            capabilities: {
+              tools: { listChanged: false },
+              resources: { subscribe: false, listChanged: false },
+              prompts: { listChanged: false },
+            },
+            serverInfo: { ...SERVER_INFO, version: this.deviceVersion },
+            instructions,
+          }),
+          200,
+          {
+            "Mcp-Session-Id": sessionId,
+            "MCP-Protocol-Version": negotiated,
+          }
+        );
       }
 
-      // Forward tools/list, tools/call, resources/* to the connected ForgeMesh Studio app
+      const protoHeader = negotiateProtocol(reqProto);
+      const baseHeaders = { "MCP-Protocol-Version": protoHeader };
+      if (reqSession) baseHeaders["Mcp-Session-Id"] = reqSession;
+
+      if (method === "ping") {
+        return jsonResponse(rpcOk(id, {}), 200, baseHeaders);
+      }
+      if (method === "prompts/list") {
+        return jsonResponse(rpcOk(id, { prompts: [] }), 200, baseHeaders);
+      }
+
+      // Offline MCP Fallback (never hard-crashes Claude/Cursor/Gemini when phone is closed)
       if (!this.isDeviceOnline()) {
+        if (method === "tools/list") {
+          return jsonResponse(rpcOk(id, { tools: this.getToolsCatalog() }), 200, baseHeaders);
+        }
+        if (method === "resources/list") {
+          return jsonResponse(
+            rpcOk(id, {
+              resources: [
+                {
+                  uri: "forgemesh://scene/hierarchy",
+                  name: "Current 3D Scene Hierarchy (device offline)",
+                  mimeType: "application/json",
+                },
+              ],
+            }),
+            200,
+            baseHeaders
+          );
+        }
+        if (method === "tools/call") {
+          return jsonResponse(
+            rpcOk(id, {
+              content: [
+                {
+                  type: "text",
+                  text: "ForgeMesh Studio is currently offline. Open ForgeMesh Studio on Android and make sure Settings -> MCP Tunnel is enabled, then try again.",
+                },
+              ],
+              isError: true,
+            }),
+            200,
+            baseHeaders
+          );
+        }
         return jsonResponse(
           rpcError(
             id,
             -32001,
             "ForgeMesh Studio device is offline. Open ForgeMesh Studio on Android and enable Settings -> MCP Tunnel."
           ),
-          503
+          503,
+          baseHeaders
         );
       }
 
+      // Forward live MCP request to the connected Android device
       const request_id = crypto.randomUUID();
-      const job = { request_id, payload: rpc };
+      const clientLabel =
+        (reqSession && this.sessions.get(reqSession)?.clientName) ||
+        request.headers.get("x-forgemesh-client") ||
+        "mcp-client";
+      const job = { request_id, client: clientLabel, payload: rpc };
 
       const responsePromise = new Promise((resolve) => {
         const timer = setTimeout(() => {
           this.waiters.delete(request_id);
           resolve(
             jsonResponse(
-              rpcError(id, -32002, "ForgeMesh Studio timed out executing MCP command (25s)"),
-              504
+              rpcOk(id, {
+                content: [
+                  {
+                    type: "text",
+                    text: "ForgeMesh Studio timed out executing the MCP command (50s). Make sure the app is in the foreground and retry.",
+                  },
+                ],
+                isError: true,
+              }),
+              200,
+              baseHeaders
             )
           );
-        }, 25000);
-        this.waiters.set(request_id, { resolve, timer });
+        }, 50000);
+        this.waiters.set(request_id, {
+          resolve,
+          timer,
+          rpcId: id,
+          protoVersion: protoHeader,
+          sessionId: reqSession,
+        });
       });
 
       if (this.pollWaiter) {

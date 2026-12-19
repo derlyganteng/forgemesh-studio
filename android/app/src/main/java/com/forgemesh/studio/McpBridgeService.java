@@ -20,8 +20,11 @@ import java.security.SecureRandom;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -29,9 +32,15 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * Pure-Java Local + Remote MCP Bridge for ForgeMesh Studio (zero external dependencies).
  *
- * - Remote Tunnel: connects to Cloudflare Workers at <workerBaseUrl>/bridge/<TOKEN>/poll & /reply
- *   so external MCP clients can connect via https://forgemesh-studio.workers.dev/<TOKEN>
- * - Local MCP Server: optional 127.0.0.1:8765/<TOKEN> Streamable HTTP JSON-RPC 2.0 server
+ * Implements Ro-Studio-style Streamable HTTP MCP (2025-06-18 / 2025-03-26 / 2024-11-05):
+ * - Remote Tunnel: connects to built-in Cloudflare Worker at
+ *   https://forgemesh-studio.od8684688.workers.dev/bridge/<TOKEN>/(register|poll|reply|disconnect)
+ *   so external clients connect via:
+ *     - https://forgemesh-studio.od8684688.workers.dev/<TOKEN>
+ *     - https://forgemesh-studio.od8684688.workers.dev/api/mcp/<TOKEN>
+ *     - ChatGPT Custom GPT OpenAPI: https://forgemesh-studio.od8684688.workers.dev/api/gpt/openapi.json
+ * - Local MCP Server: optional 127.0.0.1:8765 Streamable HTTP server with Mcp-Session-Id,
+ *   MCP-Protocol-Version, DELETE session teardown, and Bearer / path token auth.
  */
 public final class McpBridgeService {
 
@@ -43,11 +52,24 @@ public final class McpBridgeService {
 
     public static final String DEFAULT_WORKER_BASE = "https://forgemesh-studio.od8684688.workers.dev";
     public static final int LOCAL_MCP_PORT = 8765;
-    private static final String PROTOCOL_VERSION = "2025-03-26";
+    public static final String APP_VERSION = "3.2.0";
+    private static final String[] PROTOCOL_VERSIONS = { "2025-06-18", "2025-03-26", "2024-11-05" };
+    private static final long CLIENT_IDLE_MS = 10L * 60L * 1000L;
+    private static final long REGISTER_REFRESH_MS = 15L * 60L * 1000L;
+
+    private static final class ClientSession {
+        final String name;
+        long lastSeenMs;
+        ClientSession(String name, long lastSeenMs) {
+            this.name = name;
+            this.lastSeenMs = lastSeenMs;
+        }
+    }
 
     private final HostCallback host;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final List<String> recentLogs = new ArrayList<>();
+    private final Map<String, ClientSession> activeClients = new LinkedHashMap<>();
 
     private volatile boolean remoteEnabled = false;
     private volatile boolean localEnabled = false;
@@ -73,6 +95,16 @@ public final class McpBridgeService {
         return sb.toString();
     }
 
+    private static String generateSessionId() {
+        byte[] bytes = new byte[10];
+        new SecureRandom().nextBytes(bytes);
+        StringBuilder sb = new StringBuilder("fms_");
+        for (byte b : bytes) {
+            sb.append(String.format(Locale.US, "%02x", b & 0xFF));
+        }
+        return sb.toString();
+    }
+
     public static String normalizeBaseUrl(String raw) {
         if (raw == null) return DEFAULT_WORKER_BASE;
         String s = raw.trim();
@@ -84,8 +116,27 @@ public final class McpBridgeService {
         return s;
     }
 
+    private static String negotiateProtocol(String requested) {
+        if (requested != null) {
+            for (String v : PROTOCOL_VERSIONS) {
+                if (v.equals(requested)) return v;
+            }
+        }
+        return PROTOCOL_VERSIONS[0];
+    }
+
+    public String getToken() { return token; }
+
     public String getPublicMcpUrl() {
         return normalizeBaseUrl(workerBaseUrl) + "/" + token;
+    }
+
+    public String getApiMcpUrl() {
+        return normalizeBaseUrl(workerBaseUrl) + "/api/mcp/" + token;
+    }
+
+    public String getOpenApiUrl() {
+        return normalizeBaseUrl(workerBaseUrl) + "/api/gpt/openapi.json";
     }
 
     public String getLocalMcpUrl() {
@@ -96,19 +147,56 @@ public final class McpBridgeService {
     public boolean isRemoteEnabled() { return remoteEnabled; }
     public boolean isLocalEnabled() { return localEnabled; }
 
+    public synchronized int getActiveClientCount() {
+        pruneClientsLocked();
+        return activeClients.size();
+    }
+
     public synchronized List<String> getRecentLogs() {
         return new ArrayList<>(recentLogs);
+    }
+
+    private synchronized void pruneClientsLocked() {
+        long cutoff = System.currentTimeMillis() - CLIENT_IDLE_MS;
+        Iterator<Map.Entry<String, ClientSession>> it = activeClients.entrySet().iterator();
+        while (it.hasNext()) {
+            if (it.next().getValue().lastSeenMs < cutoff) it.remove();
+        }
+    }
+
+    private synchronized void touchClient(String key, String clientName) {
+        pruneClientsLocked();
+        String safeName = (clientName == null || clientName.trim().isEmpty()) ? "mcp-client" : clientName.trim();
+        activeClients.put(key, new ClientSession(safeName, System.currentTimeMillis()));
+    }
+
+    private synchronized void removeClient(String key) {
+        if (key != null) activeClients.remove(key);
     }
 
     private synchronized void pushLog(String entry) {
         String ts = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
         recentLogs.add(0, "[" + ts + "] " + entry);
-        while (recentLogs.size() > 10) recentLogs.remove(recentLogs.size() - 1);
+        while (recentLogs.size() > 12) recentLogs.remove(recentLogs.size() - 1);
     }
 
     public void configure(String baseUrl, String authToken, boolean enableRemote, boolean enableLocal) {
-        this.workerBaseUrl = normalizeBaseUrl(baseUrl);
-        this.token = (authToken == null || authToken.trim().length() < 12) ? generateToken() : authToken.trim();
+        String prevToken = this.token;
+        String prevBase = this.workerBaseUrl;
+        String nextBase = normalizeBaseUrl(baseUrl);
+        String nextToken = (authToken == null || authToken.trim().length() < 12) ? generateToken() : authToken.trim();
+
+        boolean tokenChanged = !prevToken.isEmpty() && !prevToken.equals(nextToken);
+        if (tokenChanged && remoteEnabled) {
+            sendDisconnectAsync(prevBase, prevToken);
+        }
+
+        this.workerBaseUrl = nextBase;
+        this.token = nextToken;
+
+        if (tokenChanged && remoteEnabled) {
+            setRemoteEnabled(false);
+        }
         setRemoteEnabled(enableRemote);
         setLocalEnabled(enableLocal);
         notifyState();
@@ -120,10 +208,14 @@ public final class McpBridgeService {
         }
         this.remoteEnabled = enable;
         if (!enable) {
+            boolean wasConnected = remoteConnected;
             remoteConnected = false;
             if (remoteThread != null) {
                 remoteThread.interrupt();
                 remoteThread = null;
+            }
+            if (wasConnected && !token.isEmpty()) {
+                sendDisconnectAsync(workerBaseUrl, token);
             }
             pushLog("Remote tunnel stopped");
             notifyState();
@@ -172,10 +264,12 @@ public final class McpBridgeService {
     }
 
     private void notifyState() {
+        final int clients = getActiveClientCount();
+        final String suffix = clients > 0 ? (" • " + clients + (clients == 1 ? " client" : " clients")) : "";
         final String lbl;
-        if (remoteEnabled && remoteConnected) lbl = "ONLINE • REMOTE TUNNEL";
+        if (remoteEnabled && remoteConnected) lbl = "ONLINE • REMOTE TUNNEL" + suffix;
         else if (remoteEnabled) lbl = "CONNECTING TUNNEL...";
-        else if (localEnabled) lbl = "LOCAL ONLY (127.0.0.1:" + LOCAL_MCP_PORT + ")";
+        else if (localEnabled) lbl = "LOCAL ONLY (127.0.0.1:" + LOCAL_MCP_PORT + ")" + suffix;
         else lbl = "OFFLINE";
         final boolean rc = remoteConnected;
         final boolean lr = localEnabled;
@@ -186,16 +280,24 @@ public final class McpBridgeService {
 
     private void runRemoteTunnelLoop() {
         int backoffMs = 1000;
+        long lastRegisterMs = 0L;
         while (remoteEnabled && !Thread.currentThread().isInterrupted()) {
             HttpURLConnection conn = null;
             try {
+                long now = System.currentTimeMillis();
+                if (now - lastRegisterMs > REGISTER_REFRESH_MS) {
+                    if (postRemoteRegister()) {
+                        lastRegisterMs = now;
+                    }
+                }
+
                 String pollUrl = normalizeBaseUrl(workerBaseUrl) + "/bridge/" + token + "/poll";
                 conn = (HttpURLConnection) new URL(pollUrl).openConnection();
                 conn.setRequestMethod("GET");
                 conn.setConnectTimeout(10000);
                 conn.setReadTimeout(30000);
                 conn.setRequestProperty("Accept", "application/json");
-                conn.setRequestProperty("User-Agent", "ForgeMeshStudio/3.1");
+                conn.setRequestProperty("User-Agent", "ForgeMeshStudio/" + APP_VERSION);
 
                 int code = conn.getResponseCode();
                 if (code == 200) {
@@ -209,10 +311,15 @@ public final class McpBridgeService {
                     JSONObject msg = new JSONObject(body);
                     if (msg.optBoolean("has_job", false)) {
                         String reqId = msg.optString("request_id", "");
+                        String clientName = msg.optString("client", "remote-client");
                         JSONObject payload = msg.optJSONObject("payload");
                         if (payload != null) {
-                            JSONObject rpcResp = handleJsonRpc(payload);
-                            postRemoteReply(reqId, rpcResp);
+                            touchClient("remote:" + clientName, clientName);
+                            JSONObject rpcResp = handleJsonRpc(payload, clientName);
+                            if (rpcResp != null) {
+                                postRemoteReply(reqId, rpcResp);
+                            }
+                            notifyState();
                         }
                     }
                 } else {
@@ -244,6 +351,53 @@ public final class McpBridgeService {
         }
         remoteConnected = false;
         notifyState();
+    }
+
+    private boolean postRemoteRegister() {
+        HttpURLConnection conn = null;
+        try {
+            String regUrl = normalizeBaseUrl(workerBaseUrl) + "/bridge/" + token + "/register";
+            conn = (HttpURLConnection) new URL(regUrl).openConnection();
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(8000);
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            conn.setRequestProperty("User-Agent", "ForgeMeshStudio/" + APP_VERSION);
+
+            JSONObject body = new JSONObject();
+            body.put("version", APP_VERSION);
+            body.put("tools", buildToolsList());
+            byte[] outBytes = body.toString().getBytes(StandardCharsets.UTF_8);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(outBytes);
+            }
+            return conn.getResponseCode() == 200;
+        } catch (Exception ignored) {
+            return false;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private void sendDisconnectAsync(String base, String tok) {
+        Thread t = new Thread(() -> {
+            HttpURLConnection conn = null;
+            try {
+                String url = normalizeBaseUrl(base) + "/bridge/" + tok + "/disconnect";
+                conn = (HttpURLConnection) new URL(url).openConnection();
+                conn.setRequestMethod("DELETE");
+                conn.setConnectTimeout(4000);
+                conn.setReadTimeout(4000);
+                conn.setRequestProperty("User-Agent", "ForgeMeshStudio/" + APP_VERSION);
+                conn.getResponseCode();
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }, "ForgeMesh-MCP-Disconnect");
+        t.setDaemon(true);
+        t.start();
     }
 
     private void postRemoteReply(String requestId, JSONObject rpcResponse) {
@@ -294,7 +448,7 @@ public final class McpBridgeService {
 
     private void handleLocalHttpClient(Socket sock) {
         try (Socket s = sock) {
-            s.setSoTimeout(10000);
+            s.setSoTimeout(15000);
             InputStream in = s.getInputStream();
             OutputStream out = s.getOutputStream();
 
@@ -303,10 +457,15 @@ public final class McpBridgeService {
             if (requestLine == null) return;
             String[] parts = requestLine.split(" ");
             String method = parts.length > 0 ? parts[0] : "GET";
-            String path = parts.length > 1 ? parts[1] : "/";
+            String rawPath = parts.length > 1 ? parts[1] : "/";
+            int qIdx = rawPath.indexOf('?');
+            String path = qIdx >= 0 ? rawPath.substring(0, qIdx) : rawPath;
 
             int contentLen = 0;
             String authHeader = "";
+            String sessionId = "";
+            String protoHeader = "";
+            String acceptHeader = "";
             String line;
             while ((line = br.readLine()) != null && !line.isEmpty()) {
                 String lower = line.toLowerCase(Locale.US);
@@ -314,26 +473,58 @@ public final class McpBridgeService {
                     contentLen = Integer.parseInt(line.substring(15).trim());
                 } else if (lower.startsWith("authorization:")) {
                     authHeader = line.substring(14).trim();
+                } else if (lower.startsWith("mcp-session-id:")) {
+                    sessionId = line.substring(15).trim();
+                } else if (lower.startsWith("mcp-protocol-version:")) {
+                    protoHeader = line.substring(21).trim();
+                } else if (lower.startsWith("accept:")) {
+                    acceptHeader = line.substring(7).trim().toLowerCase(Locale.US);
                 }
             }
 
             if ("OPTIONS".equals(method)) {
-                writeHttp(out, 204, "");
+                writeHttp(out, 204, "", null, PROTOCOL_VERSIONS[0]);
                 return;
             }
 
-            boolean tokenOk = path.equals("/" + token) || authHeader.equals("Bearer " + token);
-            if (!tokenOk) {
-                writeHttp(out, 401, rpcError(null, -32000, "Unauthorized: invalid token").toString());
+            if (path.startsWith("/.well-known/oauth-")) {
+                writeHttp(out, 404, "{\"error\":\"not_found\",\"message\":\"OAuth not configured\"}", null, PROTOCOL_VERSIONS[0]);
+                return;
+            }
+
+            boolean pathMatchesToken = path.equals("/" + token)
+                || path.equals("/mcp/" + token)
+                || path.equals("/api/mcp/" + token);
+            boolean bearerOk = authHeader.equals("Bearer " + token) || authHeader.equals("bearer " + token);
+            boolean validRoute = pathMatchesToken || path.equals("/") || path.equals("/mcp");
+            if (!validRoute) {
+                writeHttp(out, 404, "{\"error\":\"not_found\"}", null, PROTOCOL_VERSIONS[0]);
+                return;
+            }
+            if (!pathMatchesToken && !bearerOk) {
+                writeHttp(out, 401, rpcError(null, -32000, "Unauthorized: invalid token").toString(), null, PROTOCOL_VERSIONS[0]);
+                return;
+            }
+
+            if ("DELETE".equals(method)) {
+                removeClient(sessionId);
+                writeHttp(out, 204, "", null, negotiateProtocol(protoHeader));
+                notifyState();
                 return;
             }
 
             if ("GET".equals(method)) {
+                if (acceptHeader.contains("text/event-stream")) {
+                    writeHttp(out, 405, "", null, negotiateProtocol(protoHeader));
+                    return;
+                }
                 JSONObject st = new JSONObject();
                 st.put("ok", true);
                 st.put("server", "forgemesh-studio-mcp");
-                st.put("transport", "local-http");
-                writeHttp(out, 200, st.toString());
+                st.put("version", APP_VERSION);
+                st.put("protocol", PROTOCOL_VERSIONS[0]);
+                st.put("transport", "local-streamable-http");
+                writeHttp(out, 200, st.toString(), null, PROTOCOL_VERSIONS[0]);
                 return;
             }
 
@@ -345,48 +536,111 @@ public final class McpBridgeService {
                 read += r;
             }
             JSONObject req = new JSONObject(new String(buf, 0, read));
-            JSONObject resp = handleJsonRpc(req);
-            writeHttp(out, 200, resp.toString());
+            String rpcMethod = req.optString("method", "");
+            String negotiated = negotiateProtocol(protoHeader);
+            String outSession = sessionId.isEmpty() ? null : sessionId;
+
+            if ("initialize".equals(rpcMethod)) {
+                JSONObject params = req.optJSONObject("params");
+                String asked = params != null ? params.optString("protocolVersion", "") : "";
+                negotiated = negotiateProtocol(asked);
+                String cName = "local-client";
+                if (params != null && params.optJSONObject("clientInfo") != null) {
+                    cName = params.optJSONObject("clientInfo").optString("name", "local-client");
+                }
+                outSession = generateSessionId();
+                touchClient(outSession, cName);
+                notifyState();
+            } else if (!sessionId.isEmpty()) {
+                touchClient(sessionId, "local-client");
+            }
+
+            JSONObject resp = handleJsonRpc(req, "local-client");
+            if (resp == null) {
+                writeHttp(out, 202, "", outSession, negotiated);
+            } else {
+                writeHttp(out, 200, resp.toString(), outSession, negotiated);
+            }
         } catch (Exception ignored) {}
     }
 
-    private static void writeHttp(OutputStream out, int code, String body) throws Exception {
+    private static void writeHttp(OutputStream out, int code, String body, String sessionId, String protoVersion) throws Exception {
         byte[] b = body.getBytes(StandardCharsets.UTF_8);
-        String statusText = code == 200 ? "OK" : (code == 204 ? "No Content" : "Unauthorized");
-        String head = "HTTP/1.1 " + code + " " + statusText + "\r\n"
-            + "Content-Type: application/json; charset=utf-8\r\n"
-            + "Access-Control-Allow-Origin: *\r\n"
-            + "Content-Length: " + b.length + "\r\n"
-            + "Connection: close\r\n\r\n";
-        out.write(head.getBytes(StandardCharsets.UTF_8));
+        String statusText;
+        switch (code) {
+            case 200: statusText = "OK"; break;
+            case 202: statusText = "Accepted"; break;
+            case 204: statusText = "No Content"; break;
+            case 401: statusText = "Unauthorized"; break;
+            case 404: statusText = "Not Found"; break;
+            case 405: statusText = "Method Not Allowed"; break;
+            default: statusText = "Error"; break;
+        }
+        StringBuilder head = new StringBuilder();
+        head.append("HTTP/1.1 ").append(code).append(" ").append(statusText).append("\r\n");
+        head.append("Content-Type: application/json; charset=utf-8\r\n");
+        head.append("Cache-Control: no-store\r\n");
+        head.append("Access-Control-Allow-Origin: *\r\n");
+        head.append("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n");
+        head.append("Access-Control-Allow-Headers: Content-Type, Authorization, Mcp-Session-Id, Last-Event-ID, MCP-Protocol-Version, Accept\r\n");
+        head.append("Access-Control-Expose-Headers: Mcp-Session-Id, MCP-Protocol-Version\r\n");
+        if (protoVersion != null && !protoVersion.isEmpty()) {
+            head.append("MCP-Protocol-Version: ").append(protoVersion).append("\r\n");
+        }
+        if (sessionId != null && !sessionId.isEmpty()) {
+            head.append("Mcp-Session-Id: ").append(sessionId).append("\r\n");
+        }
+        if (code == 405) {
+            head.append("Allow: POST, DELETE, OPTIONS\r\n");
+        }
+        head.append("Content-Length: ").append(b.length).append("\r\n");
+        head.append("Connection: close\r\n\r\n");
+        out.write(head.toString().getBytes(StandardCharsets.UTF_8));
         if (b.length > 0) out.write(b);
         out.flush();
     }
 
     // ==================== MCP JSON-RPC 2.0 DISPATCHER ====================
 
-    private JSONObject handleJsonRpc(JSONObject req) {
-        Object id = req.opt("id");
+    private JSONObject handleJsonRpc(JSONObject req, String clientName) {
+        boolean hasId = req.has("id") && !req.isNull("id");
+        Object id = hasId ? req.opt("id") : null;
         String method = req.optString("method", "");
         JSONObject params = req.optJSONObject("params");
         if (params == null) params = new JSONObject();
 
+        // Notifications have no response
+        if (!hasId || method.startsWith("notifications/")) {
+            return null;
+        }
+
         try {
             switch (method) {
                 case "initialize": {
+                    String asked = params.optString("protocolVersion", PROTOCOL_VERSIONS[0]);
                     JSONObject res = new JSONObject();
-                    res.put("protocolVersion", PROTOCOL_VERSION);
+                    res.put("protocolVersion", negotiateProtocol(asked));
                     JSONObject caps = new JSONObject();
                     caps.put("tools", new JSONObject().put("listChanged", false));
                     caps.put("resources", new JSONObject().put("subscribe", false).put("listChanged", false));
+                    caps.put("prompts", new JSONObject().put("listChanged", false));
                     res.put("capabilities", caps);
-                    res.put("serverInfo", new JSONObject().put("name", "forgemesh-studio-mcp").put("version", "3.1.0"));
+                    res.put("serverInfo", new JSONObject()
+                        .put("name", "forgemesh-studio-mcp")
+                        .put("title", "ForgeMesh Studio")
+                        .put("version", APP_VERSION));
+                    res.put("instructions",
+                        "Connected live to ForgeMesh Studio on Android. Use get_scene_info to inspect objects, "
+                        + "add_primitive/set_transform/set_material/run_action to edit the 3D scene, "
+                        + "import_3d_model/export_3d_model for 3D files, and render_snapshot to view the viewport.");
                     return rpcOk(id, res);
                 }
                 case "ping":
                     return rpcOk(id, new JSONObject());
                 case "tools/list":
                     return rpcOk(id, new JSONObject().put("tools", buildToolsList()));
+                case "prompts/list":
+                    return rpcOk(id, new JSONObject().put("prompts", new JSONArray()));
                 case "resources/list": {
                     JSONArray resources = new JSONArray();
                     resources.put(new JSONObject()
@@ -411,7 +665,7 @@ public final class McpBridgeService {
                     String toolName = params.optString("name", "");
                     JSONObject args = params.optJSONObject("arguments");
                     if (args == null) args = new JSONObject();
-                    pushLog("MCP -> " + toolName);
+                    pushLog((clientName != null ? clientName : "MCP") + " -> " + toolName);
                     return rpcOk(id, executeTool(toolName, args));
                 }
                 default:
@@ -437,6 +691,20 @@ public final class McpBridgeService {
                     }
                 });
                 return textToolResult(info != null ? info : "{}", false);
+            }
+            case "get_session_info": {
+                JSONObject out = new JSONObject();
+                out.put("app", "ForgeMesh Studio");
+                out.put("version", APP_VERSION);
+                out.put("protocol", PROTOCOL_VERSIONS[0]);
+                out.put("remote_connected", remoteConnected);
+                out.put("local_enabled", localEnabled);
+                out.put("active_clients", getActiveClientCount());
+                out.put("mcp_url", getPublicMcpUrl());
+                out.put("openapi_url", getOpenApiUrl());
+                String gpu = runOnMain(() -> NativeBridge.wgpuBackendInfo());
+                out.put("gpu_backend", gpu != null ? gpu : "unknown");
+                return textToolResult(out.toString(2), false);
             }
             case "add_primitive": {
                 String prim = args.optString("type", "cube").toLowerCase(Locale.US);
@@ -586,6 +854,7 @@ public final class McpBridgeService {
     private JSONArray buildToolsList() throws Exception {
         JSONArray tools = new JSONArray();
         tools.put(toolDef("get_scene_info", "Get current 3D scene hierarchy, objects, lighting, and GPU backend.", new JSONObject()));
+        tools.put(toolDef("get_session_info", "Get ForgeMesh Studio app version, active MCP clients, and tunnel URLs.", new JSONObject()));
         tools.put(toolDef("add_primitive", "Add a 3D primitive mesh to the scene.",
             new JSONObject().put("type", prop("string", "Primitive type: cube, sphere, cylinder, cone, torus, plane, icosphere, monkey, capsule, gear"))));
         tools.put(toolDef("select_object", "Select a 3D object by its numeric ID.",

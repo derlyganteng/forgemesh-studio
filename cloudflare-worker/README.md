@@ -1,73 +1,24 @@
-# ForgeMesh Studio — Cloudflare Workers Remote MCP Tunnel
+# ForgeMesh Studio — Remote MCP Relay (Cloudflare Worker)
 
-Deploy this single-file Cloudflare Worker to control **ForgeMesh Studio** on Android from any MCP-compatible AI client (Claude Desktop, Cursor, Windsurf, Gemini CLI, etc.) over a private token URL:
+Built-in zero-setup Cloudflare Worker powering ForgeMesh Studio's remote MCP tunnel (`https://forgemesh-studio.od8684688.workers.dev/<TOKEN>`), modeled on Ro-Studio's Streamable HTTP MCP relay with Durable Object edge bridging.
 
-```text
-https://forgemesh-studio.<your-subdomain>.workers.dev/<TOKEN>
-```
+## Features
+- **Zero-config built-in tunnel**: Every ForgeMesh Studio Android install auto-generates a private `fm_<24-hex>` token pointing to `https://forgemesh-studio.od8684688.workers.dev/<TOKEN>`.
+- **Full MCP Streamable HTTP (`2025-06-18`, `2025-03-26`, `2024-11-05`)**: `POST`, `GET`, `DELETE`, `OPTIONS`, `Mcp-Session-Id`, `MCP-Protocol-Version`, `notifications/* -> 202`, `prompts/list`, `resources/list`, `ping`.
+- **Offline MCP Fallback**: When the Android app is closed or backgrounded, `initialize`, `ping`, `tools/list`, `resources/list`, and `prompts/list` still succeed cleanly (returning cached or default 3D tool schemas), and `tools/call` returns an `isError: true` tool result instructing the user to open ForgeMesh Studio.
+- **Route Compatibility**:
+  - `POST /<TOKEN>` (default short URL)
+  - `POST /mcp/<TOKEN>`
+  - `POST /api/mcp/<TOKEN>` (Ro-Studio permanent URL format)
+- **ChatGPT Custom GPT Actions (OpenAPI 3.1.0)**:
+  - `GET /api/gpt/openapi.json` (paste into ChatGPT Custom GPT Actions schema import)
+  - `POST /api/gpt/tools` (`{ "connectCode": "<TOKEN>" }`)
+  - `POST /api/gpt/call` (`{ "connectCode": "<TOKEN>", "toolName": "add_primitive", "arguments": { "type": "sphere" } }`)
+- **Health Check**: `GET /api/health`
 
-Works on the **Cloudflare Workers Free Plan** (uses SQLite-backed Durable Objects).
-
----
-
-## Option A — Deploy via Wrangler CLI (Recommended, 30 seconds)
-
+## Deploy / Update on Cloudflare Workers (Free Tier)
 ```bash
 cd cloudflare-worker
-npx wrangler login
 npx wrangler deploy
 ```
-
-Wrangler prints your live Worker URL (for example `https://forgemesh-studio.workers.dev`).
-
----
-
-## Option B — Paste Directly in Cloudflare Dashboard
-
-1. Open **Cloudflare Dashboard → Workers & Pages → Create → Create Worker** and name it `forgemesh-studio`.
-2. Click **Edit Code**, paste the full contents of `worker.js`, and click **Deploy**.
-3. Go to **Settings → Bindings → Add → Durable Object**:
-   - Variable name: `MCP_TUNNEL`
-   - Class name: `McpTunnelSession`
-   - Click **Save and Deploy**.
-
----
-
-## Connect ForgeMesh Studio Android App
-
-1. Open **ForgeMesh Studio → Settings (⚙) → MCP Tunnel** (or **File → MCP Tunnel**).
-2. Set **Worker URL** to your deployed Worker URL (default: `https://forgemesh-studio.workers.dev`).
-3. Toggle **Remote MCP Tunnel → ON**.
-4. Tap **Copy MCP URL** — this copies `https://forgemesh-studio.workers.dev/<YOUR_TOKEN>`.
-
----
-
-## Connect Your MCP Client
-
-Add the copied token URL as a Streamable HTTP MCP server:
-
-```json
-{
-  "mcpServers": {
-    "forgemesh-studio": {
-      "url": "https://forgemesh-studio.workers.dev/<YOUR_TOKEN>"
-    }
-  }
-}
-```
-
-### Exposed MCP Tools
-| Tool | Description |
-|---|---|
-| `get_scene_info` | Scene hierarchy, object transforms/materials, lighting, and GPU backend |
-| `add_primitive` | Spawn `cube`, `sphere`, `cylinder`, `cone`, `torus`, `plane`, `icosphere`, `monkey`, `capsule`, `gear` |
-| `select_object` | Select an object by numeric ID |
-| `delete_object` | Delete the currently selected object |
-| `rename_object` | Rename an object by ID |
-| `set_transform` | Set position, rotation (deg), and scale of an object |
-| `set_material` | Set PBR base color (RGB 0–1), metallic, and roughness |
-| `run_action` | Run any ForgeMesh modeling, knife, UV, retopo, sculpt, modifier, or shading action |
-| `import_3d_model` | Import `.obj`, `.glb`, `.gltf`, `.fbx`, `.stl`, `.ply`, `.dae`, `.off`, `.usda` from base64 |
-| `export_3d_model` | Export current scene to `.obj`, `.glb`, `.fbx`, `.stl`, or `.usda` |
-| `set_camera` | Orbit/zoom camera or snap to `front`, `side`, `top`, `iso`, `reset` |
-| `render_snapshot` | Render a studio PNG or 4-view sheet and return it as an MCP image |
+Uses SQLite-backed Durable Objects (`McpTunnelSession`) included on the Cloudflare Workers Free Tier—no KV namespace or third-party tunnel service required.
