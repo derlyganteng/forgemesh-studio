@@ -8,6 +8,7 @@ use crate::anim::euler_deg_to_quat;
 use crate::math::Vec3;
 use crate::mesh::Mesh;
 use crate::scene::Scene;
+pub use crate::io_import::{import_model, ImportedModel, ImportedPart, SUPPORTED_EXTENSIONS};
 
 /// Exports the entire visible scene to Wavefront OBJ format.
 pub fn export_obj(scene: &Scene, mtl_filename: Option<&str>) -> String {
