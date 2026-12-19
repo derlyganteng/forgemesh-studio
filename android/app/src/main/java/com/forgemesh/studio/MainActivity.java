@@ -1948,4 +1948,654 @@ public class MainActivity extends Activity {
             final long selId = selectedObj.getLong("id");
             final String selObjName = selectedObj.getString("name");
             final JSONArray pos = selectedObj.getJSONArray("pos");
+            final JSONArray rot = selectedObj.getJSONArray("rot");
+            final JSONArray scl = selectedObj.getJSONArray("scale");
+            final JSONArray col = selectedObj.getJSONArray("color");
+            final float met = (float) selectedObj.optDouble("metallic", 0.1);
+            final float rough = (float) selectedObj.optDouble("roughness", 0.45);
+            final boolean smooth = selectedObj.optBoolean("smooth", false);
+
+            final float px = (float) pos.getDouble(0), py = (float) pos.getDouble(1), pz = (float) pos.getDouble(2);
+            final float rx = (float) rot.getDouble(0), ry = (float) rot.getDouble(1), rz = (float) rot.getDouble(2);
+            final float sx = (float) scl.getDouble(0), sy = (float) scl.getDouble(1), sz = (float) scl.getDouble(2);
+            final float cr = (float) col.getDouble(0), cg = (float) col.getDouble(1), cb = (float) col.getDouble(2);
+
+            LinearLayout actRow = new LinearLayout(this);
+            actRow.setOrientation(LinearLayout.HORIZONTAL);
+            actRow.setGravity(Gravity.CENTER);
+            if (selCount >= 2) {
+                actRow.addView(makeIconMicroBtn("join_all", "Join", () -> dispatchAndNotify("join_all"), null, null));
+            } else {
+                actRow.addView(makeIconMicroBtn("rename", "Name", () -> showRenameModal(selId, selObjName), null, null));
+            }
+            actRow.addView(makeIconMicroBtn("duplicate", "Dup", () -> dispatchAndNotify("duplicate"), null, null));
+            actRow.addView(makeIconMicroBtn("toggle_shade", smooth ? "Smooth" : "Flat", () -> dispatchAndNotify("toggle_shade"), null, null));
+            actRow.addView(makeIconMicroBtn("delete_obj", "Del", () -> dispatchAndNotify("delete_obj"), null, null));
+            LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            alp.bottomMargin = dp(4);
+            inspectorContainer.addView(actRow, alp);
+
+            inspectorContainer.addView(makePropStepper("X", px, 0.25f, val -> applyTransform(selId, val, py, pz, rx, ry, rz, sx, sy, sz)));
+            inspectorContainer.addView(makePropStepper("Y", py, 0.25f, val -> applyTransform(selId, px, val, pz, rx, ry, rz, sx, sy, sz)));
+            inspectorContainer.addView(makePropStepper("Z", pz, 0.25f, val -> applyTransform(selId, px, py, val, rx, ry, rz, sx, sy, sz)));
+            inspectorContainer.addView(makePropStepper("Rot", ry, 15.0f, val -> applyTransform(selId, px, py, pz, rx, val, rz, sx, sy, sz)));
+            inspectorContainer.addView(makePropStepper("Scl", sx, 0.20f, val -> {
+                float s = Math.max(0.1f, val);
+                applyTransform(selId, px, py, pz, rx, ry, rz, s, s, s);
+            }));
+            inspectorContainer.addView(makePropStepper("Met", met, 0.15f, val -> applyMaterial(selId, cr, cg, cb, clamp01(val), rough)));
+            inspectorContainer.addView(makePropStepper("Rgh", rough, 0.15f, val -> applyMaterial(selId, cr, cg, cb, met, Math.max(0.05f, clamp01(val)))));
+
+            LinearLayout swatchRow = new LinearLayout(this);
+            swatchRow.setOrientation(LinearLayout.HORIZONTAL);
+            swatchRow.setPadding(0, dp(4), 0, dp(4));
+            float[][] swatches = {
+                {0.82f, 0.84f, 0.88f}, {0.30f, 0.32f, 0.36f}, {0.90f, 0.28f, 0.30f},
+                {0.24f, 0.72f, 0.44f}, {0.26f, 0.56f, 0.94f}, {0.94f, 0.76f, 0.24f}
+            };
+            for (float[] sw : swatches) {
+                View dot = new View(this);
+                GradientDrawable db = new GradientDrawable();
+                db.setColor(Color.rgb((int)(sw[0]*255), (int)(sw[1]*255), (int)(sw[2]*255)));
+                db.setCornerRadius(dp(6));
+                db.setStroke(dp(1), Color.parseColor("#888888"));
+                dot.setBackground(db);
+                LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(24), dp(20));
+                dlp.rightMargin = dp(6);
+                dot.setOnClickListener(v -> applyMaterial(selId, sw[0], sw[1], sw[2], met, rough));
+                swatchRow.addView(dot, dlp);
+            }
+            inspectorContainer.addView(swatchRow);
+
+            // Bone Outliner & Live Pose Inspector (v2.5.0)
+            JSONObject rigJson = new JSONObject(NativeBridge.getRigJson());
+            JSONArray bonesArr = rigJson.optJSONArray("bones");
+            int bCount = rigJson.optInt("bone_count", 0);
+            int selBone = rigJson.optInt("selected_bone", -1);
+            if ("rig".equals(mode) || bCount > 0) {
+                View bSep = new View(this);
+                bSep.setBackgroundColor(Color.parseColor("#444444"));
+                LinearLayout.LayoutParams bSepLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+                bSepLp.topMargin = dp(6);
+                bSepLp.bottomMargin = dp(6);
+                inspectorContainer.addView(bSep, bSepLp);
+
+                inspectorContainer.addView(makePanelSectionLabel("BONES (" + bCount + ")"));
+
+                LinearLayout bActRow = new LinearLayout(this);
+                bActRow.setOrientation(LinearLayout.HORIZONTAL);
+                bActRow.setGravity(Gravity.CENTER);
+                bActRow.addView(makeIconMicroBtn("bone_add", "+Bone", () -> dispatchAndNotify("bone_add"), null, null));
+                bActRow.addView(makeIconMicroBtn("bone_extrude", "Ext", () -> dispatchAndNotify("bone_extrude"), null, null));
+                bActRow.addView(makeIconMicroBtn("bone_bind", "Bind", () -> dispatchAndNotify("bone_bind"), null, null));
+                bActRow.addView(makeIconMicroBtn("bone_humanoid", "Rig", () -> dispatchAndNotify("bone_humanoid"), null, null));
+                LinearLayout.LayoutParams balp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                balp.bottomMargin = dp(4);
+                inspectorContainer.addView(bActRow, balp);
+
+                JSONObject activeBone = null;
+                if (bonesArr != null) {
+                    for (int bi = 0; bi < bonesArr.length(); bi++) {
+                        JSONObject bo = bonesArr.getJSONObject(bi);
+                        final int bIdx = bo.getInt("index");
+                        String bName = bo.optString("name", "Bone");
+                        int bDepth = bo.optInt("depth", 0);
+                        boolean bSel = (bIdx == selBone);
+                        if (bSel) activeBone = bo;
+
+                        LinearLayout brow = new LinearLayout(this);
+                        brow.setOrientation(LinearLayout.HORIZONTAL);
+                        brow.setGravity(Gravity.CENTER_VERTICAL);
+                        brow.setPadding(dp(6 + Math.min(bDepth, 4) * 10), dp(4), dp(6), dp(4));
+                        GradientDrawable brbg = new GradientDrawable();
+                        brbg.setColor(bSel ? Color.parseColor("#2A3A40") : Color.TRANSPARENT);
+                        brbg.setCornerRadius(dp(6));
+                        if (bSel) brbg.setStroke(dp(1), Color.parseColor("#38E0FF"));
+                        brow.setBackground(brbg);
+
+                        ImageView biv = new ImageView(this);
+                        biv.setImageDrawable(new OutlineIconDrawable(this, "bone_select",
+                            bSel ? Color.parseColor("#38E0FF") : Color.parseColor("#B4BAC4")));
+                        brow.addView(biv, new LinearLayout.LayoutParams(dp(13), dp(13)));
+
+                        TextView btv = new TextView(this);
+                        btv.setText(" " + bName);
+                        btv.setTextSize(10.5f);
+                        btv.setTextColor(bSel ? Color.WHITE : Color.parseColor("#CCCCCC"));
+                        btv.setSingleLine(true);
+                        brow.addView(btv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                        brow.setOnClickListener(v -> {
+                            NativeBridge.selectBone(bIdx);
+                            glView.reloadMesh();
+                            refreshSceneUi();
+                        });
+                        LinearLayout.LayoutParams brlp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                        brlp.bottomMargin = dp(2);
+                        inspectorContainer.addView(brow, brlp);
+                    }
+                }
+
+                if (activeBone != null) {
+                    final int bIdx = activeBone.getInt("index");
+                    JSONArray bRot = activeBone.getJSONArray("rot");
+                    JSONArray bTail = activeBone.getJSONArray("tail");
+                    final float brx = (float) bRot.getDouble(0), bry = (float) bRot.getDouble(1), brz = (float) bRot.getDouble(2);
+                    final float btx = (float) bTail.getDouble(0), bty = (float) bTail.getDouble(1), btz = (float) bTail.getDouble(2);
+
+                    inspectorContainer.addView(makePropStepper("RX", brx, 10.0f, val -> {
+                        NativeBridge.setBonePose(bIdx, val, bry, brz); glView.reloadMesh(); refreshSceneUi();
+                    }));
+                    inspectorContainer.addView(makePropStepper("RY", bry, 10.0f, val -> {
+                        NativeBridge.setBonePose(bIdx, brx, val, brz); glView.reloadMesh(); refreshSceneUi();
+                    }));
+                    inspectorContainer.addView(makePropStepper("RZ", brz, 10.0f, val -> {
+                        NativeBridge.setBonePose(bIdx, brx, bry, val); glView.reloadMesh(); refreshSceneUi();
+                    }));
+                    inspectorContainer.addView(makePropStepper("TX", btx, 0.20f, val -> {
+                        NativeBridge.setBoneTail(bIdx, val, bty, btz); glView.reloadMesh(); refreshSceneUi();
+                    }));
+                    inspectorContainer.addView(makePropStepper("TY", bty, 0.20f, val -> {
+                        NativeBridge.setBoneTail(bIdx, btx, val, btz); glView.reloadMesh(); refreshSceneUi();
+                    }));
+                }
+            }
+
+            // Update F-Curve Graph Editor live
+            if (graphEditorView != null) {
+                int totF = root.optInt("total_frames", 120);
+                graphEditorView.setData(frame, totF, root.optJSONArray("sel_fcurves"));
+            }
+
+            // v3.0.0 Procedural PBR Shader & Emission Inspector Section
+            if (selectedObj != null) {
+                String shName = root.optString("sel_shader", "Solid");
+                double shScale = root.optDouble("sel_shader_scale", 4.0);
+                boolean emOn = root.optBoolean("sel_emissive", false);
+
+                TextView shHdr = new TextView(this);
+                shHdr.setText("SHADER & EMISSION");
+                shHdr.setTextSize(9.5f);
+                shHdr.setTextColor(Color.parseColor("#888888"));
+                shHdr.setPadding(0, dp(8), 0, dp(3));
+                inspectorContainer.addView(shHdr);
+
+                LinearLayout shRow = new LinearLayout(this);
+                shRow.setOrientation(LinearLayout.HORIZONTAL);
+                shRow.addView(makeMiniChip("Map: " + shName, v -> dispatchAndNotify("mat_shader_cycle")));
+                shRow.addView(makeSpacer(dp(4)));
+                shRow.addView(makeMiniChip("S-", v -> dispatchAndNotify("mat_scale_down")));
+                shRow.addView(makeSpacer(dp(3)));
+                shRow.addView(makeMiniChip(String.format(Locale.US, "%.0f", shScale), v -> dispatchAndNotify("mat_scale_up")));
+                shRow.addView(makeSpacer(dp(4)));
+                shRow.addView(makeMiniChip(emOn ? "Glow:ON" : "Glow", v -> dispatchAndNotify("mat_emission_toggle")));
+                inspectorContainer.addView(shRow);
+
+                // v3.0.0 Non-Destructive Modifier Stack Inspector Section
+                TextView modHdr = new TextView(this);
+                modHdr.setText("MODIFIER STACK (LIVE)");
+                modHdr.setTextSize(9.5f);
+                modHdr.setTextColor(Color.parseColor("#888888"));
+                modHdr.setPadding(0, dp(8), 0, dp(3));
+                inspectorContainer.addView(modHdr);
+
+                LinearLayout modAddRow = new LinearLayout(this);
+                modAddRow.setOrientation(LinearLayout.HORIZONTAL);
+                modAddRow.addView(makeMiniChip("+Sub", v -> dispatchAndNotify("mod_stack_add_subsurf")));
+                modAddRow.addView(makeSpacer(dp(3)));
+                modAddRow.addView(makeMiniChip("+Mir", v -> dispatchAndNotify("mod_stack_add_mirror")));
+                modAddRow.addView(makeSpacer(dp(3)));
+                modAddRow.addView(makeMiniChip("+Sol", v -> dispatchAndNotify("mod_stack_add_solidify")));
+                modAddRow.addView(makeSpacer(dp(3)));
+                modAddRow.addView(makeMiniChip("+Arr", v -> dispatchAndNotify("mod_stack_add_array")));
+                modAddRow.addView(makeSpacer(dp(3)));
+                modAddRow.addView(makeMiniChip("+Bev", v -> dispatchAndNotify("mod_stack_add_bevel")));
+                inspectorContainer.addView(modAddRow);
+
+                JSONArray modsArr = root.optJSONArray("sel_modifiers");
+                if (modsArr != null) {
+                    for (int mi = 0; mi < modsArr.length(); mi++) {
+                        JSONObject mo = modsArr.getJSONObject(mi);
+                        final int idx = mi;
+                        String mName = mo.optString("name", "Mod");
+                        boolean mOn = mo.optBoolean("enabled", true);
+                        LinearLayout mRow = new LinearLayout(this);
+                        mRow.setOrientation(LinearLayout.HORIZONTAL);
+                        mRow.setGravity(Gravity.CENTER_VERTICAL);
+                        mRow.setPadding(0, dp(3), 0, dp(2));
+                        TextView mLbl = new TextView(this);
+                        mLbl.setText((mOn ? "● " : "○ ") + mName);
+                        mLbl.setTextSize(10.5f);
+                        mLbl.setTextColor(mOn ? Color.WHITE : 0xFF777B84);
+                        mRow.addView(mLbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                        mRow.addView(makeMiniChip(mOn ? "On" : "Off", v -> dispatchAndNotify("mod_stack_toggle:" + idx)));
+                        mRow.addView(makeSpacer(dp(3)));
+                        mRow.addView(makeMiniChip("↑", v -> dispatchAndNotify("mod_stack_up:" + idx)));
+                        mRow.addView(makeSpacer(dp(3)));
+                        mRow.addView(makeMiniChip("✓", v -> dispatchAndNotify("mod_stack_apply:" + idx)));
+                        mRow.addView(makeSpacer(dp(3)));
+                        mRow.addView(makeMiniChip("✕", v -> dispatchAndNotify("mod_stack_remove:" + idx)));
+                        inspectorContainer.addView(mRow);
+                    }
+                }
+
+                // v3.0.0 Shape Keys (Morph Targets) Inspector Section
+                TextView skHdr = new TextView(this);
+                skHdr.setText("SHAPE KEYS (MORPH)");
+                skHdr.setTextSize(9.5f);
+                skHdr.setTextColor(Color.parseColor("#888888"));
+                skHdr.setPadding(0, dp(8), 0, dp(3));
+                inspectorContainer.addView(skHdr);
+
+                LinearLayout skAddRow = new LinearLayout(this);
+                skAddRow.setOrientation(LinearLayout.HORIZONTAL);
+                skAddRow.addView(makeMiniChip("+Inflate", v -> dispatchAndNotify("shapekey_add_inflate")));
+                skAddRow.addView(makeSpacer(dp(4)));
+                skAddRow.addView(makeMiniChip("+Twist", v -> dispatchAndNotify("shapekey_add_twist")));
+                skAddRow.addView(makeSpacer(dp(4)));
+                skAddRow.addView(makeMiniChip("+Taper", v -> dispatchAndNotify("shapekey_add_taper")));
+                inspectorContainer.addView(skAddRow);
+
+                JSONArray skArr = root.optJSONArray("sel_shapekeys");
+                if (skArr != null) {
+                    for (int si = 0; si < skArr.length(); si++) {
+                        JSONObject so = skArr.getJSONObject(si);
+                        final int sIdx = si;
+                        String sName = so.optString("name", "Key");
+                        final float sw = (float) so.optDouble("weight", 0.0);
+                        LinearLayout sRow = new LinearLayout(this);
+                        sRow.setOrientation(LinearLayout.HORIZONTAL);
+                        sRow.setGravity(Gravity.CENTER_VERTICAL);
+                        sRow.setPadding(0, dp(3), 0, dp(2));
+                        TextView sLbl = new TextView(this);
+                        sLbl.setText(sName + " " + String.format(Locale.US, "%.1f", sw));
+                        sLbl.setTextSize(10.5f);
+                        sLbl.setTextColor(Color.WHITE);
+                        sRow.addView(sLbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                        sRow.addView(makeMiniChip("-", v -> dispatchAndNotify("shapekey_weight:" + sIdx + ":" + clamp01(sw - 0.2f))));
+                        sRow.addView(makeSpacer(dp(3)));
+                        sRow.addView(makeMiniChip("+", v -> dispatchAndNotify("shapekey_weight:" + sIdx + ":" + clamp01(sw + 0.2f))));
+                        sRow.addView(makeSpacer(dp(3)));
+                        sRow.addView(makeMiniChip("✕", v -> dispatchAndNotify("shapekey_remove:" + sIdx)));
+                        inspectorContainer.addView(sRow);
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private interface FloatConsumer { void accept(float v); }
+
+    private LinearLayout makePropStepper(String label, float current, float step, FloatConsumer onChange) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(2), dp(2), dp(2), dp(2));
+
+        TextView tvLbl = new TextView(this);
+        tvLbl.setText(label);
+        tvLbl.setTextSize(10.5f);
+        tvLbl.setTypeface(Typeface.MONOSPACE);
+        tvLbl.setTextColor(Color.parseColor("#B0B0B0"));
+        row.addView(tvLbl, new LinearLayout.LayoutParams(dp(30), ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        row.addView(makeWinIconCtrl("minus", v -> onChange.accept(current - step)));
+
+        TextView valTv = new TextView(this);
+        valTv.setText(String.format(Locale.US, "%.2f", current));
+        valTv.setTextSize(10.5f);
+        valTv.setTypeface(Typeface.MONOSPACE);
+        valTv.setTextColor(Color.WHITE);
+        valTv.setGravity(Gravity.CENTER);
+        valTv.setOnClickListener(v -> showCustomInputModal(label, String.format(Locale.US, "%.2f", current), true, "OK", str -> {
+            try { onChange.accept(Float.parseFloat(str)); } catch (Exception ignored) {}
+        }));
+        row.addView(valTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        row.addView(makeWinIconCtrl("plus", v -> onChange.accept(current + step)));
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(3);
+        row.setLayoutParams(lp);
+        return row;
+    }
+
+    private void showRenameModal(long id, String currentName) {
+        showCustomInputModal("Rename Object", currentName, false, "Rename", name -> {
+            if (!name.isEmpty()) {
+                NativeBridge.renameObject(id, name);
+                refreshSceneUi();
+                showStudioToast("Renamed -> " + name);
+            }
+        });
+    }
+
+    private void applyTransform(long id, float px, float py, float pz, float rx, float ry, float rz, float sx, float sy, float sz) {
+        NativeBridge.setTransform(id, px, py, pz, rx, ry, rz, sx, sy, sz);
+        glView.reloadMesh();
+        refreshSceneUi();
+    }
+
+    private void applyMaterial(long id, float r, float g, float b, float met, float rough) {
+        NativeBridge.setMaterial(id, r, g, b, met, rough);
+        glView.reloadMesh();
+        refreshSceneUi();
+    }
+
+    private float clamp01(float v) { return Math.max(0f, Math.min(1f, v)); }
+
+    private TextView makeMiniChip(String text, View.OnClickListener click) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(10.5f);
+        tv.setTextColor(Color.WHITE);
+        tv.setPadding(dp(7), dp(3), dp(7), dp(3));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor("#343434"));
+        bg.setCornerRadius(dp(6));
+        bg.setStroke(dp(1), Color.parseColor("#5A5A5A"));
+        tv.setBackground(bg);
+        tv.setOnClickListener(click);
+        return tv;
+    }
+
+    // ==================== MAIN MENU ====================
+
+    private LinearLayout buildSplitMainMenu() {
+        LinearLayout split = new LinearLayout(this);
+        split.setOrientation(LinearLayout.HORIZONTAL);
+        split.setBackgroundColor(Color.parseColor("#111111"));
+        split.setClickable(true);
+
+        LinearLayout left = new LinearLayout(this);
+        left.setOrientation(LinearLayout.VERTICAL);
+        left.setPadding(dp(18), dp(22), dp(18), dp(22));
+        split.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.32f));
+
+        LinearLayout newProjBtn = new LinearLayout(this);
+        newProjBtn.setOrientation(LinearLayout.HORIZONTAL);
+        newProjBtn.setGravity(Gravity.CENTER);
+        newProjBtn.setPadding(dp(12), dp(10), dp(14), dp(10));
+        GradientDrawable whitePill = new GradientDrawable();
+        whitePill.setColor(Color.parseColor("#F4F4F4"));
+        whitePill.setCornerRadius(dp(12));
+        whitePill.setStroke(dp(1), Color.parseColor("#CCCCCC"));
+        newProjBtn.setBackground(whitePill);
+
+        TextView plus = new TextView(this);
+        plus.setText("+");
+        plus.setTextSize(18f);
+        plus.setTypeface(Typeface.DEFAULT_BOLD);
+        plus.setTextColor(Color.parseColor("#222222"));
+        newProjBtn.addView(plus);
+
+        TextView newLbl = new TextView(this);
+        newLbl.setText(" new project");
+        newLbl.setTextSize(13f);
+        newLbl.setTypeface(Typeface.DEFAULT_BOLD);
+        newLbl.setTextColor(Color.parseColor("#222222"));
+        newProjBtn.addView(newLbl);
+        newProjBtn.setOnClickListener(v -> createInstantDefaultCubeProject());
+
+        LinearLayout.LayoutParams nLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        nLp.bottomMargin = dp(12);
+        left.addView(newProjBtn, nLp);
+
+        left.addView(makeSidebarGhostBtn("open .obj", this::launchObjPicker));
+        resumeBtn = makeSidebarGhostBtn("resume", this::showEditor);
+        resumeBtn.setVisibility(View.GONE);
+        left.addView(resumeBtn);
+
+        View vLine = new View(this);
+        vLine.setBackground(new GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            new int[]{Color.TRANSPARENT, Color.parseColor("#999999"), Color.parseColor("#999999"), Color.TRANSPARENT}
+        ));
+        LinearLayout.LayoutParams vlLp = new LinearLayout.LayoutParams(dp(1), ViewGroup.LayoutParams.MATCH_PARENT);
+        vlLp.setMargins(0, dp(16), 0, dp(16));
+        split.addView(vLine, vlLp);
+
+        ScrollView rightScroll = new ScrollView(this);
+        rightScroll.setVerticalScrollBarEnabled(false);
+        projectGridContainer = new LinearLayout(this);
+        projectGridContainer.setOrientation(LinearLayout.VERTICAL);
+        projectGridContainer.setPadding(dp(20), dp(22), dp(20), dp(22));
+        rightScroll.addView(projectGridContainer);
+        split.addView(rightScroll, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.68f));
+
+        return split;
+    }
+
+    private void createInstantDefaultCubeProject() {
+        activeProjectName = "Scene_" + (getProjectFiles().length + 1);
+        NativeBridge.dispatchAction("new_default_cube");
+        activeMode = "mode_object";
+        timelineOpen = false;
+        timelinePanel.setVisibility(View.GONE);
+        setTopTabHighlight(animTabIcon, animTabLabel, "mode_animate", false);
+        hasActiveSession = true;
+        updateModeTabLabel();
+        glView.reloadMesh();
+        rebuildBottomDock();
+        refreshSceneUi();
+        saveCurrentProjectSilently();
+        showEditor();
+    }
+
+    // ==================== CUSTOM TOP BAR MENUS ====================
+
+    private void showFileMenu(View anchor) {
+        showCustomMenu(anchor, "File", new MenuEntry[]{
+            new MenuEntry("menu", "Projects", "", () -> { saveCurrentProjectSilently(); showMainMenu(); }),
+            new MenuEntry("add_cube", "New", "", this::createInstantDefaultCubeProject),
+            new MenuEntry("export_obj", "Save", ".obj", () -> saveExport("export_obj", activeProjectName + ".obj")),
+            new MenuEntry("open", "Open", ".obj", this::launchObjPicker),
+            new MenuEntry("export_glb", "Export glTF", ".glb", () -> saveExport("export_glb", activeProjectName + ".glb")),
+            new MenuEntry("export_fbx", "Export FBX", ".fbx", () -> saveExport("export_fbx", activeProjectName + ".fbx")),
+            new MenuEntry("export_usda", "Export USD", ".usda", () -> saveExport("export_usda", activeProjectName + ".usda")),
+            new MenuEntry("export_stl", "Export STL", ".stl", () -> saveExport("export_stl", activeProjectName + ".stl")),
+            new MenuEntry("render_quad", "4-View", ".png", () -> saveExport("render_quad", activeProjectName + "_4view.png")),
+        });
+    }
+
+    private void showEditMenu(View anchor) {
+        showCustomMenu(anchor, "Edit", new MenuEntry[]{
+            new MenuEntry("undo", "Undo", "Ctrl+Z", () -> dispatchAndNotify("undo")),
+            new MenuEntry("redo", "Redo", "Ctrl+Y", () -> dispatchAndNotify("redo")),
+            new MenuEntry("toggle_shade", "Shade Smooth", "", () -> dispatchAndNotify("shade_smooth")),
+            new MenuEntry("add_cube", "Shade Flat", "", () -> dispatchAndNotify("shade_flat")),
+            new MenuEntry("duplicate", "Duplicate", "Shift+D", () -> dispatchAndNotify("duplicate")),
+            new MenuEntry("join_all", "Join All", "Ctrl+J", () -> dispatchAndNotify("join_all")),
+            new MenuEntry("move", "Origin to Geometry", "", () -> dispatchAndNotify("center_origin")),
+            new MenuEntry("extrude", "Drop to Floor", "", () -> dispatchAndNotify("drop_to_floor")),
+            new MenuEntry("delete_obj", "Delete Selected", "X", () -> dispatchAndNotify("delete_obj")),
+        });
+    }
+
+    private void showAddMenu(View anchor) {
+        showCustomMenu(anchor, "Add Mesh", new MenuEntry[]{
+            new MenuEntry("sub_face", "Plane", "4v 1f", () -> dispatchAndNotify("add_plane")),
+            new MenuEntry("add_cube", "Cube", "8v 6f", () -> dispatchAndNotify("add_cube")),
+            new MenuEntry("mode_sculpt", "Circle", "32v", () -> dispatchAndNotify("add_circle")),
+            new MenuEntry("mode_sculpt", "UV Sphere", "482v 512f", () -> dispatchAndNotify("add_uv_sphere")),
+            new MenuEntry("triangulate", "Icosphere", "42v 80f", () -> dispatchAndNotify("add_icosphere")),
+            new MenuEntry("cad_tube", "Cylinder", "32v 32f", () -> dispatchAndNotify("add_cylinder")),
+            new MenuEntry("deform_taper", "Cone", "32v 32f", () -> dispatchAndNotify("add_cone")),
+            new MenuEntry("mode_cad", "Torus", "1152v 576f", () -> dispatchAndNotify("add_torus")),
+            new MenuEntry("wireframe", "Grid", "100v 81f", () -> dispatchAndNotify("add_grid")),
+            new MenuEntry("mode_sculpt", "Monkey (Suzanne)", "507v 500f", () -> dispatchAndNotify("add_monkey")),
+            new MenuEntry("stud_brick", "Stud Brick 2x4", "Voxel", () -> dispatchAndNotify("stud_brick")),
+            new MenuEntry("cad_gear", "CAD Spur Gear", "CAD", () -> dispatchAndNotify("cad_gear")),
+            new MenuEntry("cad_tube", "CAD Hollow Tube", "CAD", () -> dispatchAndNotify("cad_tube")),
+            new MenuEntry("bone_add", "Armature Bone", "Rig", () -> {
+                switchMode("mode_rig");
+                dispatchAndNotify("bone_add");
+            }),
+            new MenuEntry("bone_humanoid", "Humanoid Rig", "11 Bones", () -> {
+                switchMode("mode_rig");
+                dispatchAndNotify("bone_humanoid");
+            }),
+        });
+    }
+
+    private LinearLayout buildKnifeHudPill() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(6), dp(4), dp(6), dp(4));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(cSurface(0xEE));
+        bg.setCornerRadius(dp(16));
+        bg.setStroke(dp(1), cBorder());
+        row.setBackground(bg);
+        row.setElevation(dp(10));
+
+        kfBtnNew = makeKnifeChip("New", () -> dispatchAndNotify("knife_new"));
+        kfBtnMid = makeKnifeChip("Mid", () -> dispatchAndNotify("knife_mid"));
+        kfBtnThru = makeKnifeChip("Thru", () -> dispatchAndNotify("knife_thru"));
+        kfBtnX = makeKnifeChip("X", () -> dispatchAndNotify("knife_axis_x"));
+        kfBtnY = makeKnifeChip("Y", () -> dispatchAndNotify("knife_axis_y"));
+        kfBtnZ = makeKnifeChip("Z", () -> dispatchAndNotify("knife_axis_z"));
+        kfBtnAngle = makeKnifeChip("30°", () -> dispatchAndNotify("knife_angle"));
+        kfBtnCancel = makeKnifeChip("✕", () -> dispatchAndNotify("knife_cancel"));
+
+        for (TextView tv : new TextView[]{kfBtnNew, kfBtnMid, kfBtnThru, kfBtnX, kfBtnY, kfBtnZ, kfBtnAngle, kfBtnCancel}) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.setMargins(dp(2), 0, dp(2), 0);
+            row.addView(tv, lp);
+        }
+        return row;
+    }
+
+    private TextView makeKnifeChip(String text, Runnable onClick) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(11f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setTextColor(0xFFDCE2EC);
+        tv.setGravity(Gravity.CENTER);
+        tv.setMinWidth(dp(34));
+        tv.setPadding(dp(9), dp(5), dp(9), dp(5));
+        tv.setOnClickListener(v -> onClick.run());
+        return tv;
+    }
+
+    private void styleKnifeChip(TextView tv, boolean active, int activeBg, int activeFg, int idleFg) {
+        if (tv == null) return;
+        if (active) {
+            GradientDrawable pill = new GradientDrawable();
+            pill.setColor(activeBg);
+            pill.setCornerRadius(dp(10));
+            tv.setBackground(pill);
+            tv.setTextColor(activeFg);
+        } else {
+            tv.setBackground(null);
+            tv.setTextColor(idleFg);
+        }
+    }
+
+    private void updateKnifeHudUi(boolean active, boolean mid, boolean thru, int axis, boolean angle) {
+        if (knifeHudPill == null) return;
+        knifeHudPill.setVisibility(active ? View.VISIBLE : View.GONE);
+        if (!active) return;
+        knifeHudPill.bringToFront();
+        styleKnifeChip(kfBtnNew, false, 0, 0xFFFFFFFF, 0xFFDCE2EC);
+        styleKnifeChip(kfBtnMid, mid, 0xFFE6B82E, 0xFF121418, 0xFFDCE2EC);
+        styleKnifeChip(kfBtnThru, thru, 0xFF0EA5E9, 0xFFFFFFFF, 0xFF7DD3FC);
+        styleKnifeChip(kfBtnX, axis == 0, 0xFFE5484D, 0xFFFFFFFF, 0xFFF28B82);
+        styleKnifeChip(kfBtnY, axis == 1, 0xFF30A46C, 0xFFFFFFFF, 0xFF81C995);
+        styleKnifeChip(kfBtnZ, axis == 2, 0xFF3B82F6, 0xFFFFFFFF, 0xFF8AB4F8);
+        styleKnifeChip(kfBtnAngle, angle, 0xFFEAF0FA, 0xFF121418, 0xFFDCE2EC);
+        styleKnifeChip(kfBtnCancel, false, 0, 0xFFFFFFFF, 0xFFE07878);
+    }
+
+    private LinearLayout buildUvCanvasPanel() {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(cPanelBg(0xF2));
+        bg.setCornerRadius(dp(12));
+        bg.setStroke(dp(1), cBorder());
+        panel.setBackground(bg);
+        panel.setElevation(dp(10));
+
+        // Header bar (draggable)
+        LinearLayout hdr = new LinearLayout(this);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        hdr.setPadding(dp(10), dp(6), dp(8), dp(6));
+
+        ImageView ico = new ImageView(this);
+        ico.setImageDrawable(new OutlineIconDrawable(this, "mode_uv", true));
+        hdr.addView(ico, new LinearLayout.LayoutParams(dp(15), dp(15)));
+
+        TextView title = new TextView(this);
+        title.setText("  UV Canvas [0..1]");
+        title.setTextColor(0xFFF2F5FA);
+        title.setTextSize(11f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        hdr.addView(title, tLp);
+
+        ImageView closeBtn = new ImageView(this);
+        closeBtn.setImageDrawable(new OutlineIconDrawable(this, "close", false));
+        closeBtn.setPadding(dp(4), dp(4), dp(4), dp(4));
+        closeBtn.setOnClickListener(v -> panel.setVisibility(View.GONE));
+        hdr.addView(closeBtn, new LinearLayout.LayoutParams(dp(22), dp(22)));
+
+        // Drag header to reposition floating UV Canvas anywhere on screen
+        final float[] dragOff = new float[2];
+        hdr.setOnTouchListener((v, ev) -> {
+            switch (ev.getActionMasked()) {
+                case android.view.MotionEvent.ACTION_DOWN:
+                    dragOff[0] = panel.getX() - ev.getRawX();
+                    dragOff[1] = panel.getY() - ev.getRawY();
+                    return true;
+                case android.view.MotionEvent.ACTION_MOVE:
+                    float nx = ev.getRawX() + dragOff[0];
+                    float ny = ev.getRawY() + dragOff[1];
+                    int pw = rootLayout.getWidth();
+                    int ph = rootLayout.getHeight();
+                    if (pw > panel.getWidth()) nx = Math.max(dp(6), Math.min(pw - panel.getWidth() - dp(6), nx));
+                    if (ph > panel.getHeight()) ny = Math.max(dp(46), Math.min(ph - panel.getHeight() - dp(6), ny));
+                    panel.setX(nx);
+                    panel.setY(ny);
+                    return true;
+            }
+            return false;
+        });
+        panel.addView(hdr, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        uvEditorView = new UvEditorView(this);
+        uvEditorView.setAccentColor(cAccent());
+        uvEditorView.setOnUvChangedListener(() -> glView.reloadMesh());
+        LinearLayout.LayoutParams cvLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        cvLp.setMargins(dp(6), 0, dp(6), dp(6));
+        panel.addView(uvEditorView, cvLp);
+        return panel;
+    }
+
+    private void showModifiersMenu(View anchor) {
+        showCustomMenu(anchor, "Modifiers", new MenuEntry[]{
+            new MenuEntry("subdivide", "Subdivision Surface", "Live", () -> dispatchAndNotify("mod_stack_add_subsurf")),
+            new MenuEntry("extrude", "Solidify (Shell)", "Live", () -> dispatchAndNotify("mod_stack_add_solidify")),
+            new MenuEntry("bevel", "Bevel Edges", "Live", () -> dispatchAndNotify("mod_stack_add_bevel")),
+            new MenuEntry("mirror_x", "Mirror X", "Live", () -> dispatchAndNotify("mod_stack_add_mirror")),
+            new MenuEntry("mirror_x", "Mirror Y", "Axis Y", () -> dispatchAndNotify("mod_mirror_y")),
+            new MenuEntry("mirror_x", "Mirror Z", "Axis Z", () -> dispatchAndNotify("mod_mirror_z")),
+            new MenuEntry("duplicate", "Linear Array", "Live 3x", () -> dispatchAndNotify("mod_stack_add_array")),
+            new MenuEntry("rotate", "Radial Array", "6x", () -> dispatchAndNotify("mod_array_radial")),
+            new MenuEntry("cad_union", "Boolean: Union", "CSG", () -> dispatchAndNotify("cad_union")),
+            new MenuEntry("cad_subtract", "Boolean: Difference", "CSG", () -> dispatchAndNotify("cad_subtract")),
+            new MenuEntry("cad_intersect", "Boolean: Intersect", "CSG", () -> dispatchAndNotify("cad_intersect")),
+            new MenuEntry("retopo_decimate", "Decimate 50%", "Retopo", () -> dispatchAndNotify("retopo_decimate")),
+            new MenuEntry("retopo_quad", "Tris -> Quads", "Retopo", () -> dispatchAndNotify("retopo_quad")),
 // __NEXT_CHUNK__
