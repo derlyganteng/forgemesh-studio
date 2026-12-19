@@ -3479,7 +3479,7 @@ public class MainActivity extends Activity {
         boxLp.bottomMargin = dp(8);
         body.addView(urlBox, boxLp);
 
-        // Action chips: Copy MCP Link + New Token
+        // Action chips row 1: Copy MCP Link + New Token
         LinearLayout actRow = new LinearLayout(this);
         actRow.setOrientation(LinearLayout.HORIZONTAL);
 
@@ -3498,8 +3498,27 @@ public class MainActivity extends Activity {
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         rgLp.leftMargin = dp(8);
         actRow.addView(regenBtn, rgLp);
-
         body.addView(actRow);
+
+        // Action chips row 2: Copy Connect Code (Token) + ChatGPT OpenAPI Schema
+        LinearLayout actRow2 = new LinearLayout(this);
+        actRow2.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams r2Lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        r2Lp.topMargin = dp(6);
+
+        TextView copyCodeBtn = makeStudioToggleChip("Copy Token", false, v ->
+            copyTextToClipboard("ForgeMesh Connect Code", mcpToken));
+        actRow2.addView(copyCodeBtn);
+
+        String openApiUrl = McpBridgeService.DEFAULT_WORKER_BASE + "/api/gpt/openapi.json";
+        TextView copyGptBtn = makeStudioToggleChip("ChatGPT OpenAPI", false, v ->
+            copyTextToClipboard("ForgeMesh ChatGPT OpenAPI", openApiUrl));
+        LinearLayout.LayoutParams gLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        gLp.leftMargin = dp(8);
+        actRow2.addView(copyGptBtn, gLp);
+        body.addView(actRow2, r2Lp);
 
         // Recent Activity Log
         body.addView(makeSettingsDivider());
