@@ -1348,4 +1348,704 @@ pub extern "C" fn forgemesh_viewport_touch(
                 "brush_flatten" => SculptBrushKind::Flatten,
                 "brush_crease" => SculptBrushKind::Crease,
                 _ => SculptBrushKind::Clay,
+            };
+            let eye = app.camera.eye();
+            let fwd = (app.camera.target - eye).normalize();
+            let right = fwd.cross(Vec3::Y).normalize();
+            let up = right.cross(fwd).normalize();
+            let drag_world = right * (dx_px * 0.006) + up * (-dy_px * 0.006);
+            let sym = app.symmetry_x;
+            let rad = app.brush_radius;
+
+            if let Some(obj) = app.scene.objects.iter_mut().find(|o| o.id == hit_id) {
+                let local_hit = hit_pt - obj.transform.position;
+                if obj.mesh.vertices.len() < 80 {
+                    obj.mesh = poly_ops::subdivide_catmull_clark(&obj.mesh, 2);
+                    obj.smooth_shaded = true;
+                }
+                sculpt::apply_stroke(
+                    &mut obj.mesh,
+                    local_hit,
+                    drag_world,
+                    SculptBrush {
+                        kind,
+                        radius: rad,
+                        strength: if kind == SculptBrushKind::Grab { 0.85 } else { 0.14 },
+                        symmetry_x: sym,
+                        invert: false,
+                    },
+                );
+                app.rebuild_buffers();
+            }
+            return 1;
+        }
+        return 0;
+    }
+
+    // 5. Live 3D Vertex Paint
+    if mode == "paint" {
+        if let Some((hit_id, _, hit_pt, _)) = app.raycast_scene_face(orig, dir) {
+            if phase == 0 {
+                app.scene.selected_id = Some(hit_id);
+                app.scene.push_undo("Paint Stroke");
+            }
+            let col = app.paint_color;
+            let rad = app.brush_radius;
+            if let Some(obj) = app.scene.objects.iter_mut().find(|o| o.id == hit_id) {
+                let local_hit = hit_pt - obj.transform.position;
+                material::paint_vertices(&mut obj.mesh, local_hit, rad, col, 0.70);
+                app.rebuild_buffers();
+            }
+            return 1;
+        }
+        return 0;
+    }
+
+    // 6. Live Voxel Place / Erase on ground plane
+    if mode == "voxel" && (tool == "voxel_add" || tool == "voxel_remove") && phase == 0 {
+        if dir.y.abs() > 1e-4 {
+            let t = -orig.y / dir.y;
+            if t > 0.0 && t < 30.0 {
+                let p = orig + dir * t;
+                let s = app.scene.voxel_grid.voxel_size;
+                let gx = (p.x / s).floor() as i32;
+                let gz = (p.z / s).floor() as i32;
+                if tool == "voxel_add" {
+                    let col = app.paint_color;
+                    app.scene.voxel_grid.set(gx, 0, gz, col, true);
+                } else {
+                    app.scene.voxel_grid.remove(gx, 0, gz);
+                }
+                let baked = app.scene.voxel_grid.to_mesh();
+                if let Some(obj) = app.scene.objects.iter_mut().find(|o| o.name == "Voxel_Live") {
+                    obj.mesh = baked;
+                } else {
+                    app.scene.add_object("Voxel_Live", baked);
+                }
+                app.rebuild_buffers();
+                return 1;
+            }
+        }
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn forgemesh_get_camera_vp(aspect: f32, out_mat16: *mut f32) {
+    if out_mat16.is_null() { return; }
+    let app = state().lock().unwrap();
+    let vp = app.camera.view_proj(aspect.max(0.1));
+    let out = slice::from_raw_parts_mut(out_mat16, 16);
+    for col in 0..4 {
+        for row in 0..4 {
+            out[col * 4 + row] = vp.m[col][row];
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn forgemesh_get_camera_eye(out_xyz3: *mut f32) {
+    if out_xyz3.is_null() { return; }
+    let app = state().lock().unwrap();
+    let eye = app.camera.eye();
+    let out = slice::from_raw_parts_mut(out_xyz3, 3);
+    out[0] = eye.x;
+    out[1] = eye.y;
+    out[2] = eye.z;
+}
+
+// ========================== EXPLORER / INSPECTOR APIs ==========================
+
+#[no_mangle]
+pub extern "C" fn forgemesh_scene_hierarchy_json() -> *mut c_char {
+    let app = state().lock().unwrap();
+    let mut total_verts = 0usize;
+    let mut total_faces = 0usize;
+    let mut total_tris = 0usize;
+    let mut objs_json = Vec::with_capacity(app.scene.objects.len());
+
+    for obj in &app.scene.objects {
+        let v = obj.mesh.vertices.len();
+        let f = obj.mesh.faces.len();
+        let tr = obj.mesh.triangulate().len();
+        if obj.visible {
+            total_verts += v;
+            total_faces += f;
+            total_tris += tr;
+        }
+        let sel = app.scene.is_selected(obj.id);
+        let p = obj.transform.position;
+        let r = obj.transform.rotation_deg;
+        let s = obj.transform.scale;
+        let c = obj.material.base_color;
+        let kcount = obj.anim_track.keyframes.len();
+        objs_json.push(format!(
+            r#"{{"id":{},"name":"{}","visible":{},"selected":{},"smooth":{},"verts":{},"faces":{},"tris":{},"keys":{},"pos":[{:.3},{:.3},{:.3}],"rot":[{:.2},{:.2},{:.2}],"scale":[{:.3},{:.3},{:.3}],"color":[{:.3},{:.3},{:.3}],"metallic":{:.3},"roughness":{:.3}}}"#,
+            obj.id, escape_json(&obj.name), obj.visible, sel, obj.smooth_shaded,
+            v, f, tr, kcount,
+            p.x, p.y, p.z, r.x, r.y, r.z, s.x, s.y, s.z,
+            c.r, c.g, c.b, obj.material.metallic, obj.material.roughness
+        ));
+    }
+
+    let sel_id = app.scene.selected_id.map(|i| i.to_string()).unwrap_or_else(|| "null".into());
+    let sel_count = app.scene.all_selected_ids().len();
+    let (sel_shader, sel_shader_scale, sel_emissive, mods_json, sk_json, fc_json) =
+        if let Some(o) = app.scene.selected() {
+            let ms: Vec<String> = o.modifiers.iter().map(|m| {
+                format!(r#"{{"name":"{}","enabled":{}}}"#, m.kind.label(), m.enabled)
+            }).collect();
+            let sks: Vec<String> = o.shape_keys.iter().map(|s| {
+                format!(r#"{{"name":"{}","weight":{:.2}}}"#, s.name, s.weight)
+            }).collect();
+            let fcs: Vec<String> = o.anim_track.keyframes.iter().map(|k| {
+                format!(r#"{{"f":{},"x":{:.3},"y":{:.3},"z":{:.3}}}"#, k.frame, k.position.x, k.position.y, k.position.z)
+            }).collect();
+            let em = o.material.emissive.r > 0.01 || o.material.emissive.g > 0.01 || o.material.emissive.b > 0.01;
+            (o.material.shader.as_str(), o.material.shader_scale, em, ms.join(","), sks.join(","), fcs.join(","))
+        } else {
+            ("Solid", 4.0f32, false, String::new(), String::new(), String::new())
+        };
+    let json = format!(
+        r#"{{"selected_id":{},"selected_count":{},"knife_active":{},"knife_mid":{},"knife_axis":{},"knife_angle":{},"knife_thru":{},"mode":"{}","sub_select":"{}","shading_mode":{},"sel_faces":{},"sel_verts":{},"total_verts":{},"total_faces":{},"total_tris":{},"frame":{:.0},"total_frames":{},"fps":{:.0},"playing":{},"sel_shader":"{}","sel_shader_scale":{:.1},"sel_emissive":{},"sel_modifiers":[{}],"sel_shapekeys":[{}],"sel_fcurves":[{}],"objects":[{}]}}"#,
+        sel_id, sel_count,
+        app.active_tool == "knife",
+        app.knife_mid_snap,
+        app.knife_axis_lock.map(|a| a as i32).unwrap_or(-1),
+        app.knife_angle_snap,
+        app.knife_cut_through,
+        app.workspace_mode, app.sub_select_mode, app.shading_mode,
+        app.selected_faces.len(), app.selected_verts.len(),
+        total_verts, total_faces, total_tris,
+        app.scene.timeline.current_frame, app.scene.timeline.end_frame.max(2),
+        app.scene.timeline.fps, app.anim_playing,
+        sel_shader, sel_shader_scale, sel_emissive, mods_json, sk_json, fc_json,
+        objs_json.join(",")
+    );
+    CString::new(json).unwrap().into_raw()
+}
+
+#[no_mangle]
+pub extern "C" fn forgemesh_select_object(id: u64) -> i32 {
+    let mut app = state().lock().unwrap();
+    if app.scene.objects.iter().any(|o| o.id == id) {
+        app.scene.select_single(id);
+        app.clear_sub_selection();
+        app.rebuild_buffers();
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn forgemesh_toggle_select_object(id: u64) -> i32 {
+    let mut app = state().lock().unwrap();
+    let on = app.scene.toggle_select(id);
+    app.clear_sub_selection();
+    app.rebuild_buffers();
+    if on { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn forgemesh_select_all_objects() -> i32 {
+    let mut app = state().lock().unwrap();
+    app.scene.select_all_objects();
+    let n = app.scene.selected_ids.len();
+    app.clear_sub_selection();
+    app.rebuild_buffers();
+    n as i32
+}
+
+#[no_mangle]
+pub extern "C" fn forgemesh_clear_selection() -> i32 {
+    let mut app = state().lock().unwrap();
+    app.scene.clear_selection();
+    app.clear_sub_selection();
+    app.rebuild_buffers();
+    1
+}
+
+#[no_mangle]
+pub extern "C" fn forgemesh_lighting_json() -> *mut c_char {
+    let app = state().lock().unwrap();
+    let l = &app.scene.lighting;
+    let rs = &app.scene.render_settings;
+    let lights_json: Vec<String> = l.lights.iter().map(|li| {
+        format!(
+            r#"{{"id":{},"name":"{}","kind":"{}","enabled":{},"intensity":{:.2},"color":[{:.2},{:.2},{:.2}],"pos":[{:.1},{:.1},{:.1}]}}"#,
+            li.id, escape_json(&li.name), li.kind.as_str(), li.enabled, li.intensity,
+            li.color[0], li.color[1], li.color[2], li.position.x, li.position.y, li.position.z
+        )
+    }).collect();
+    let json = format!(
+        r#"{{"env_preset":{},"env_name":"{}","exposure":{:.2},"ibl":{:.2},"ao":{:.2},"sun_az":{:.0},"res_preset":{},"res_label":"{}","transparent_bg":{},"clay_pass":{},"wireframe_pass":{},"show_grid":{},"lights":[{}]}}"#,
+        l.env_preset, l.env_name(), l.exposure, l.ibl_strength, l.ao_strength, l.sun_azimuth_deg,
+        rs.res_preset, rs.res_label(), rs.transparent_bg, rs.clay_pass, rs.wireframe_pass, rs.show_grid,
+        lights_json.join(",")
+    );
+    CString::new(json).unwrap().into_raw()
+}
+
+#[no_mangle]
+pub extern "C" fn forgemesh_toggle_light(id: u64) -> i32 {
+    let mut app = state().lock().unwrap();
+    if let Some(li) = app.scene.lighting.lights.iter_mut().find(|x| x.id == id) {
+        li.enabled = !li.enabled;
+        let on = li.enabled;
+        app.rebuild_buffers();
+        if on { 1 } else { 0 }
+    } else { -1 }
+}
+
+#[no_mangle]
+pub extern "C" fn forgemesh_cycle_light_color(id: u64) -> i32 {
+    let mut app = state().lock().unwrap();
+    let palette: [[f32; 3]; 6] = [
+        [1.0, 0.96, 0.90], // Warm Daylight
+        [0.68, 0.84, 1.0], // Cool Sky
+        [1.0, 0.62, 0.28], // Golden Sunset
+        [0.28, 0.88, 0.96], // Studio Cyan
+        [0.98, 0.36, 0.56], // Neon Rose
+        [1.0, 1.0, 1.0],   // Pure White
+    ];
+    if let Some(li) = app.scene.lighting.lights.iter_mut().find(|x| x.id == id) {
+        let mut best_i = 0usize;
+        let mut best_d = f32::MAX;
+        for (i, c) in palette.iter().enumerate() {
+            let d = (li.color[0] - c[0]).abs() + (li.color[1] - c[1]).abs() + (li.color[2] - c[2]).abs();
+            if d < best_d { best_d = d; best_i = i; }
+        }
+        li.color = palette[(best_i + 1) % palette.len()];
+        app.rebuild_buffers();
+        1
+    } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn forgemesh_step_light_intensity(id: u64, delta: f32) -> i32 {
+    let mut app = state().lock().unwrap();
+    if let Some(li) = app.scene.lighting.lights.iter_mut().find(|x| x.id == id) {
+        li.intensity = (li.intensity + delta).clamp(0.1, 8.0);
+        app.rebuild_buffers();
+        1
+    } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn forgemesh_rig_json() -> *mut c_char {
+    let app = state().lock().unwrap();
+    if let Some(obj) = app.scene.selected() {
+        let sel_b = app.selected_bone.map(|i| i as i32).unwrap_or(-1);
+        let bones_json: Vec<String> = obj.skeleton.bones.iter().enumerate().map(|(i, b)| {
+            let p_idx = b.parent.map(|p| p as i32).unwrap_or(-1);
+            // Compute hierarchy depth
+            let mut depth = 0i32;
+            let mut cur = b.parent;
+            while let Some(pi) = cur {
+                depth += 1;
+                cur = obj.skeleton.bones.get(pi).and_then(|x| x.parent);
+                if depth > 12 { break; }
+            }
+            format!(
+                r#"{{"index":{},"name":"{}","parent":{},"depth":{},"head":[{:.2},{:.2},{:.2}],"tail":[{:.2},{:.2},{:.2}],"rot":[{:.1},{:.1},{:.1}]}}"#,
+                i, escape_json(&b.name), p_idx, depth,
+                b.rest_head.x, b.rest_head.y, b.rest_head.z,
+                b.rest_tail.x, b.rest_tail.y, b.rest_tail.z,
+                b.local_rotation_deg.x, b.local_rotation_deg.y, b.local_rotation_deg.z
+            )
+        }).collect();
+        let json = format!(
+            r#"{{"object_name":"{}","selected_bone":{},"bone_count":{},"bones":[{}]}}"#,
+            escape_json(&obj.name), sel_b, obj.skeleton.bones.len(), bones_json.join(",")
+        );
+        CString::new(json).unwrap().into_raw()
+    } else {
+        CString::new(r#"{"object_name":"","selected_bone":-1,"bone_count":0,"bones":[]}"#).unwrap().into_raw()
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn forgemesh_select_bone(idx: i32) -> i32 {
+    let mut app = state().lock().unwrap();
+    let count = app.scene.selected().map(|o| o.skeleton.bones.len()).unwrap_or(0);
+    if idx >= 0 && (idx as usize) < count {
+        app.selected_bone = Some(idx as usize);
+        app.rebuild_buffers();
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn forgemesh_set_bone_pose(idx: i32, rx: f32, ry: f32, rz: f32) -> i32 {
+    let mut app = state().lock().unwrap();
+    if idx < 0 { return 0; }
+    let bi = idx as usize;
+    if let Some(obj) = app.scene.selected_mut() {
+        if let Some(b) = obj.skeleton.bones.get_mut(bi) {
+            b.local_rotation_deg = Vec3::new(rx, ry, rz);
+            app.rebuild_buffers();
+            return 1;
+        }
+    }
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn forgemesh_set_bone_tail(idx: i32, tx: f32, ty: f32, tz: f32) -> i32 {
+    let mut app = state().lock().unwrap();
+    if idx < 0 { return 0; }
+    let bi = idx as usize;
+    if let Some(obj) = app.scene.selected_mut() {
+        if let Some(b) = obj.skeleton.bones.get_mut(bi) {
+            b.rest_tail = Vec3::new(tx, ty, tz);
+            obj.skeleton.auto_weight_mesh(&mut obj.mesh);
+            app.rebuild_buffers();
+            return 1;
+        }
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn forgemesh_copy_uv_wireframe(dst: *mut f32, cap: usize) -> usize {
+    let app = state().lock().unwrap();
+    let mut buf: Vec<f32> = Vec::new();
+    if let Some(obj) = app.scene.selected() {
+        for (a, b) in obj.mesh.unique_edges() {
+            if let (Some(&ua), Some(&ub)) = (obj.mesh.uvs.get(a), obj.mesh.uvs.get(b)) {
+                buf.extend_from_slice(&[ua.x, ua.y, ub.x, ub.y]);
+            }
+        }
+    }
+    let n = buf.len().min(cap);
+    if !dst.is_null() && n > 0 {
+        std::ptr::copy_nonoverlapping(buf.as_ptr(), dst, n);
+    }
+    buf.len()
+}
+
+#[no_mangle]
+pub extern "C" fn forgemesh_transform_uv(du: f32, dv: f32, rot_deg: f32, scale: f32) -> i32 {
+    let mut app = state().lock().unwrap();
+    if let Some(obj) = app.scene.selected_mut() {
+        obj.mesh.uv_transform(du, dv, rot_deg, scale);
+        app.rebuild_buffers();
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn forgemesh_toggle_visibility(id: u64) -> i32 {
+    let mut app = state().lock().unwrap();
+    if let Some(o) = app.scene.objects.iter_mut().find(|o| o.id == id) {
+        o.visible = !o.visible;
+        let v = if o.visible { 1 } else { 0 };
+        app.rebuild_buffers();
+        v
+    } else {
+        -1
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn forgemesh_rename_object(id: u64, name: *const c_char) -> i32 {
+    if name.is_null() { return 0; }
+    let s = CStr::from_ptr(name).to_str().unwrap_or("").trim();
+    if s.is_empty() { return 0; }
+    let mut app = state().lock().unwrap();
+    if let Some(o) = app.scene.objects.iter_mut().find(|o| o.id == id) {
+        o.name = s.to_string();
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn forgemesh_set_transform(
+    id: u64, px: f32, py: f32, pz: f32, rx: f32, ry: f32, rz: f32, sx: f32, sy: f32, sz: f32,
+) -> i32 {
+    let mut app = state().lock().unwrap();
+    if app.scene.objects.iter().any(|o| o.id == id) {
+        app.scene.push_undo("Inspector Transform");
+        let auto_key = app.scene.timeline.auto_key;
+        let frame = app.scene.timeline.current_frame.round() as i32;
+        let easing = app.scene.timeline.default_easing;
+        if let Some(o) = app.scene.objects.iter_mut().find(|o| o.id == id) {
+            o.transform.position = Vec3::new(px, py, pz);
+            o.transform.rotation_deg = Vec3::new(rx, ry, rz);
+            o.transform.scale = Vec3::new(sx.max(0.05), sy.max(0.05), sz.max(0.05));
+            if auto_key {
+                let tr = o.transform.clone();
+                o.anim_track.insert_or_update(frame, &tr, easing);
+            }
+        }
+        app.rebuild_buffers();
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn forgemesh_set_material(
+    id: u64, r: f32, g: f32, b: f32, metallic: f32, roughness: f32,
+) -> i32 {
+    let mut app = state().lock().unwrap();
+    if let Some(o) = app.scene.objects.iter_mut().find(|o| o.id == id) {
+        o.material.base_color = Color::rgb(r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0));
+        o.material.metallic = metallic.clamp(0.0, 1.0);
+        o.material.roughness = roughness.clamp(0.05, 1.0);
+        app.rebuild_buffers();
+        1
+    } else {
+        0
+    }
+}
+
+// ========================== UNIFIED ACTION DISPATCH ==========================
+
+#[no_mangle]
+pub unsafe extern "C" fn forgemesh_dispatch_action(action_id: *const c_char) -> *mut c_char {
+    let id = if action_id.is_null() { "" } else { CStr::from_ptr(action_id).to_str().unwrap_or("") };
+    let mut app = state().lock().unwrap();
+    let res: Result<String, String> = match id {
+        // Instant Blender Default Cube
+        "new_default_cube" => { app.reset_to_default_cube(); Ok("New Scene (Default Cube)".into()) }
+
+        // Viewport Shading Modes
+        "shade_mode_solid" => { app.shading_mode = 0; Ok("Shading: Solid Studio PBR".into()) }
+        "shade_mode_matcap" => { app.shading_mode = 1; Ok("Shading: MatCap Clay".into()) }
+        "shade_mode_wire" => { app.shading_mode = 2; Ok("Shading: Wireframe".into()) }
+        "shade_mode_xray" => { app.shading_mode = 3; Ok("Shading: X-Ray".into()) }
+
+        // Camera Views (Blender Numpad 1/3/7/0)
+        "cam_front" => { app.camera.yaw_deg = 0.0; app.camera.pitch_deg = 0.0; Ok("Front View (1)".into()) }
+        "cam_right" => { app.camera.yaw_deg = 90.0; app.camera.pitch_deg = 0.0; Ok("Right View (3)".into()) }
+        "cam_top" => { app.camera.yaw_deg = 0.0; app.camera.pitch_deg = 84.0; Ok("Top View (7)".into()) }
+        "reset_camera" => { app.camera = default_blender_camera(); Ok("Perspective View".into()) }
+
+        // Workspace Mode Switching
+        "mode_object" => { app.workspace_mode = "object".into(); app.active_tool = "select".into(); app.clear_sub_selection(); app.scene.mode = EditMode::Poly; Ok("Object Mode".into()) }
+        "mode_edit" => { app.workspace_mode = "edit".into(); app.active_tool = "select".into(); app.sub_select_mode = "face".into(); app.scene.mode = EditMode::Poly; Ok("Edit Mode (Tap Faces)".into()) }
+        "mode_sculpt" => { app.workspace_mode = "sculpt".into(); app.active_tool = "brush_clay".into(); app.clear_sub_selection(); app.scene.mode = EditMode::Sculpt; Ok("Sculpt Mode".into()) }
+        "mode_voxel" => { app.workspace_mode = "voxel".into(); app.active_tool = "voxel_add".into(); app.clear_sub_selection(); app.scene.mode = EditMode::Voxel; Ok("Voxel Mode".into()) }
+        "mode_paint" => { app.workspace_mode = "paint".into(); app.active_tool = "paint_white".into(); app.clear_sub_selection(); app.scene.mode = EditMode::Paint; Ok("Vertex Paint Mode".into()) }
+        "mode_animate" => { app.workspace_mode = "animate".into(); app.active_tool = "move".into(); app.clear_sub_selection(); app.scene.mode = EditMode::Rig; Ok("Film Animator Mode".into()) }
+        "mode_rig" => {
+            app.workspace_mode = "rig".into();
+            app.active_tool = "bone_select".into();
+            app.clear_sub_selection();
+            app.scene.mode = EditMode::Rig;
+            if app.selected_bone.is_none() {
+                if let Some(o) = app.scene.selected() {
+                    if !o.skeleton.bones.is_empty() { app.selected_bone = Some(0); }
+                }
+            }
+            Ok("Rig & Bone Mode".into())
+        }
+        "mode_render" => { app.workspace_mode = "render".into(); app.active_tool = "render_snap".into(); app.clear_sub_selection(); app.scene.mode = EditMode::Render; Ok("Render Mode".into()) }
+
+        // Film Animator Transport, Keyframing, Camera Track, Onion Skin & Presets
+        "anim_play" => {
+            app.anim_playing = !app.anim_playing;
+            Ok(if app.anim_playing {
+                format!("Playing ({:.0} FPS)", app.scene.timeline.fps)
+            } else {
+                format!("Paused at F{:.0}", app.scene.timeline.current_frame)
+            })
+        }
+        "anim_stop" => {
+            app.anim_playing = false;
+            let start = app.scene.timeline.start_frame as f32;
+            app.evaluate_timeline_frame(start);
+            Ok("Stopped -> Frame 1".into())
+        }
+        "anim_key_insert" => {
+            let frame = app.scene.timeline.current_frame.round() as i32;
+            let easing = app.scene.timeline.default_easing;
+            app.scene.push_undo(format!("Insert Keyframe F{}", frame));
+            if let Some(o) = app.scene.selected_mut() {
+                let tr = o.transform.clone();
+                o.anim_track.insert_or_update(frame, &tr, easing);
+                Ok(format!("Keyframe {} @ F{} ({})", o.name, frame, easing.as_str()))
+            } else {
+                Err("No object selected".into())
+            }
+        }
+        "anim_key_delete" => {
+            let frame = app.scene.timeline.current_frame.round() as i32;
+            app.scene.push_undo(format!("Delete Keyframe F{}", frame));
+            if let Some(o) = app.scene.selected_mut() {
+                if o.anim_track.remove_at(frame) {
+                    Ok(format!("Deleted Keyframe @ F{}", frame))
+                } else {
+                    Err(format!("No keyframe at F{}", frame))
+                }
+            } else {
+                Err("No object selected".into())
+            }
+        }
+        "anim_key_prev" => {
+            let cur = app.scene.timeline.current_frame.round() as i32;
+            let target = app.scene.selected().and_then(|o| o.anim_track.prev_key(cur)).unwrap_or(app.scene.timeline.start_frame);
+            app.anim_playing = false;
+            app.evaluate_timeline_frame(target as f32);
+            Ok(format!("Jumped to F{}", target))
+        }
+        "anim_key_next" => {
+            let cur = app.scene.timeline.current_frame.round() as i32;
+            let target = app.scene.selected().and_then(|o| o.anim_track.next_key(cur)).unwrap_or(app.scene.timeline.end_frame);
+            app.anim_playing = false;
+            app.evaluate_timeline_frame(target as f32);
+            Ok(format!("Jumped to F{}", target))
+        }
+        "anim_auto_key" => {
+            app.scene.timeline.auto_key = !app.scene.timeline.auto_key;
+            Ok(if app.scene.timeline.auto_key { "Auto-Keying: ON (REC)".into() } else { "Auto-Keying: OFF".into() })
+        }
+        "anim_cam_key" => {
+            let frame = app.scene.timeline.current_frame.round() as i32;
+            let easing = app.scene.timeline.default_easing;
+            let cam = app.camera;
+            app.scene.timeline.camera_track.insert_or_update(frame, &cam, easing);
+            Ok(format!("Camera Keyframe @ F{}", frame))
+        }
+        "anim_cam_track" => {
+            app.scene.timeline.cam_track_enabled = !app.scene.timeline.cam_track_enabled;
+            Ok(if app.scene.timeline.cam_track_enabled { "Film Camera Track: ON".into() } else { "Film Camera Track: OFF".into() })
+        }
+        "anim_onion" => {
+            app.scene.timeline.onion_skin = !app.scene.timeline.onion_skin;
+            Ok(if app.scene.timeline.onion_skin { "Onion Skinning: ON".into() } else { "Onion Skinning: OFF".into() })
+        }
+        "anim_cycle_fps" => {
+            let next_fps = if app.scene.timeline.fps < 28.0 {
+                30.0
+            } else if app.scene.timeline.fps < 50.0 {
+                60.0
+            } else {
+                24.0
+            };
+            app.scene.timeline.fps = next_fps;
+            Ok(format!("Film Rate: {:.0} FPS", next_fps))
+        }
+        "anim_cycle_ease" => {
+            app.scene.timeline.default_easing = app.scene.timeline.default_easing.cycle();
+            Ok(format!("Easing Curve: {}", app.scene.timeline.default_easing.as_str()))
+        }
+        "anim_preset_turntable" => {
+            let start = app.scene.timeline.start_frame;
+            let end = app.scene.timeline.end_frame;
+            app.scene.push_undo("Turntable 360 Preset");
+            if let Some(o) = app.scene.selected_mut() {
+                let base = o.transform.clone();
+                o.anim_track.preset_turntable(&base, start, end);
+                app.anim_playing = true;
+                Ok("Applied Turntable 360° (Play)".into())
+            } else { Err("No object selected".into()) }
+        }
+        "anim_preset_bounce" => {
+            let start = app.scene.timeline.start_frame;
+            let end = app.scene.timeline.end_frame;
+            app.scene.push_undo("Bounce Preset");
+            if let Some(o) = app.scene.selected_mut() {
+                let base = o.transform.clone();
+                o.anim_track.preset_bounce(&base, start, end);
+                app.anim_playing = true;
+                Ok("Applied Squash & Bounce (Play)".into())
+            } else { Err("No object selected".into()) }
+        }
+        "anim_preset_float" => {
+            let start = app.scene.timeline.start_frame;
+            let end = app.scene.timeline.end_frame;
+            app.scene.push_undo("Float Preset");
+            if let Some(o) = app.scene.selected_mut() {
+                let base = o.transform.clone();
+                o.anim_track.preset_float(&base, start, end);
+                app.anim_playing = true;
+                Ok("Applied Cinematic Float (Play)".into())
+            } else { Err("No object selected".into()) }
+        }
+
+        // Edit Mode Sub-Selection Toggles (1=Vert, 2=Edge, 3=Face, A=All)
+        "sub_vert" => { app.sub_select_mode = "vert".into(); app.active_tool = "select".into(); app.selected_faces.clear(); Ok("Vertex Select (1)".into()) }
+        "sub_edge" => { app.sub_select_mode = "edge".into(); app.active_tool = "select".into(); app.selected_faces.clear(); Ok("Edge Select (2)".into()) }
+        "sub_face" => { app.sub_select_mode = "face".into(); app.active_tool = "select".into(); app.selected_verts.clear(); Ok("Face Select (3)".into()) }
+        "select_all" => {
+            if let Some(obj) = app.scene.selected() {
+                if app.sub_select_mode == "face" {
+                    if app.selected_faces.len() == obj.mesh.faces.len() {
+                        app.selected_faces.clear();
+                        Ok("Deselected All Faces".into())
+                    } else {
+                        app.selected_faces = (0..obj.mesh.faces.len()).collect();
+                        Ok(format!("Selected All {} Faces", app.selected_faces.len()))
+                    }
+                } else {
+                    if app.selected_verts.len() == obj.mesh.vertices.len() {
+                        app.selected_verts.clear();
+                        Ok("Deselected All Verts".into())
+                    } else {
+                        app.selected_verts = (0..obj.mesh.vertices.len()).collect();
+                        Ok(format!("Selected All {} Verts", app.selected_verts.len()))
+                    }
+                }
+            } else { Err("No object selected".into()) }
+        }
+        "delete_face" => {
+            if app.selected_faces.is_empty() {
+                Err("Tap a face first to delete".into())
+            } else {
+                app.scene.push_undo("Delete Faces");
+                let del: HashSet<usize> = app.selected_faces.drain().collect();
+                if let Some(o) = app.scene.selected_mut() {
+                    let mut keep = Vec::new();
+                    for (fi, f) in o.mesh.faces.iter().enumerate() {
+                        if !del.contains(&fi) { keep.push(f.clone()); }
+                    }
+                    if keep.is_empty() {
+                        Err("Cannot delete all faces".into())
+                    } else {
+                        o.mesh.faces = keep;
+                        Ok(format!("Deleted {} face(s)", del.len()))
+                    }
+                } else { Err("No object selected".into()) }
+            }
+        }
+
+        // Sticky Interactive Tools
+        "select" | "move" | "rotate" | "scale"
+        | "brush_clay" | "brush_inflate" | "brush_grab" | "brush_smooth" | "brush_flatten" | "brush_crease"
+        | "voxel_add" | "voxel_remove" => {
+            app.active_tool = id.to_string(); app.knife_strokes.clear();
+            Ok(format!("Tool: {}", id.replace('_', " ")))
+        }
+        "toggle_sym_x" => { app.symmetry_x = !app.symmetry_x; Ok(if app.symmetry_x { "Symmetry X: ON".into() } else { "Symmetry X: OFF".into() }) }
+        "brush_size_up" => { app.brush_radius = (app.brush_radius + 0.14).min(1.8); Ok(format!("Brush Radius: {:.2}", app.brush_radius)) }
+        "brush_size_down" => { app.brush_radius = (app.brush_radius - 0.14).max(0.15); Ok(format!("Brush Radius: {:.2}", app.brush_radius)) }
+        "sculpt_remesh" => {
+            app.scene.push_undo("Voxel/Catmull Remesh");
+            if let Some(o) = app.scene.selected_mut() {
+                o.mesh = poly_ops::subdivide_catmull_clark(&o.mesh, 1);
+                o.smooth_shaded = true;
+                Ok(format!("Remeshed ({} faces)", o.mesh.faces.len()))
+            } else { Err("No object selected".into()) }
+        }
+
+        // Shift+A Add Primitives (Exact Blender Default Vertex & Face Counts)
+        "add_plane" => { app.scene.push_undo("Add Plane"); app.scene.add_object("Plane", primitives::plane_default()); app.clear_sub_selection(); Ok("Added Plane (4v, 1f)".into()) }
+        "add_cube" => { app.scene.push_undo("Add Cube"); app.scene.add_object("Cube", primitives::cube(1.6)); app.clear_sub_selection(); Ok("Added Cube (8v, 6f)".into()) }
+        "add_circle" => { app.scene.push_undo("Add Circle"); app.scene.add_object("Circle", primitives::circle(1.0, 32)); app.clear_sub_selection(); Ok("Added Circle (32v)".into()) }
+        "add_uv_sphere" => { app.scene.push_undo("Add UV Sphere"); let id = app.scene.add_object("UV_Sphere", primitives::uv_sphere(0.95, 32, 16)); if let Some(o) = app.scene.objects.iter_mut().find(|x| x.id == id) { o.smooth_shaded = true; } app.clear_sub_selection(); Ok("Added UV Sphere (482v, 512f)".into()) }
+        "add_icosphere" => { app.scene.push_undo("Add Icosphere"); app.scene.add_object("Icosphere", primitives::icosphere(0.95, 1)); app.clear_sub_selection(); Ok("Added Icosphere (42v, 80f)".into()) }
+        "add_cylinder" => { app.scene.push_undo("Add Cylinder"); app.scene.add_object("Cylinder", primitives::cylinder_default(0.75, 1.6)); app.clear_sub_selection(); Ok("Added Cylinder (32v, 32f)".into()) }
+        "add_cone" => { app.scene.push_undo("Add Cone"); app.scene.add_object("Cone", primitives::cone_default(0.85, 1.6)); app.clear_sub_selection(); Ok("Added Cone (32v, 32f)".into()) }
+        "add_torus" => { app.scene.push_undo("Add Torus"); let id = app.scene.add_object("Torus", primitives::torus_default(0.95, 0.30)); if let Some(o) = app.scene.objects.iter_mut().find(|x| x.id == id) { o.smooth_shaded = true; } app.clear_sub_selection(); Ok("Added Torus (1152v, 576f)".into()) }
+        "add_grid" => { app.scene.push_undo("Add Grid"); app.scene.add_object("Grid", primitives::grid_default()); app.clear_sub_selection(); Ok("Added Grid (100v, 81f)".into()) }
 // __NEXT_CHUNK__
