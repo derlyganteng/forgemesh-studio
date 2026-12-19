@@ -2048,4 +2048,704 @@ pub unsafe extern "C" fn forgemesh_dispatch_action(action_id: *const c_char) -> 
         "add_cone" => { app.scene.push_undo("Add Cone"); app.scene.add_object("Cone", primitives::cone_default(0.85, 1.6)); app.clear_sub_selection(); Ok("Added Cone (32v, 32f)".into()) }
         "add_torus" => { app.scene.push_undo("Add Torus"); let id = app.scene.add_object("Torus", primitives::torus_default(0.95, 0.30)); if let Some(o) = app.scene.objects.iter_mut().find(|x| x.id == id) { o.smooth_shaded = true; } app.clear_sub_selection(); Ok("Added Torus (1152v, 576f)".into()) }
         "add_grid" => { app.scene.push_undo("Add Grid"); app.scene.add_object("Grid", primitives::grid_default()); app.clear_sub_selection(); Ok("Added Grid (100v, 81f)".into()) }
+        "add_monkey" => { app.scene.push_undo("Add Monkey"); let id = app.scene.add_object("Suzanne", primitives::monkey_head()); if let Some(o) = app.scene.objects.iter_mut().find(|x| x.id == id) { o.smooth_shaded = true; } app.clear_sub_selection(); Ok("Added Suzanne (507v, 500f)".into()) }
+        "stud_brick" => { app.scene.push_undo("Add Stud Brick"); app.scene.add_object("Stud_Brick", primitives::stud_brick(2, 4, 0.6)); app.clear_sub_selection(); Ok("Added Stud Brick".into()) }
+        "cad_gear" => { app.scene.push_undo("Add CAD Gear"); app.scene.add_object("CAD_Gear", cad::parametric_gear(12, 1.0, 0.24, 0.4)); app.clear_sub_selection(); Ok("Added CAD Gear".into()) }
+        "cad_tube" => { app.scene.push_undo("Add CAD Tube"); app.scene.add_object("CAD_Tube", cad::parametric_tube(0.85, 0.55, 1.4, 24)); app.clear_sub_selection(); Ok("Added CAD Tube".into()) }
+
+        // Object Ops & Shading
+        "undo" => { app.clear_sub_selection(); dispatch(&mut app.scene, EditorAction::Undo) }
+        "redo" => { app.clear_sub_selection(); dispatch(&mut app.scene, EditorAction::Redo) }
+        "shade_smooth" => {
+            let ids = app.scene.all_selected_ids();
+            if ids.is_empty() { Err("No object selected".into()) }
+            else {
+                for o in &mut app.scene.objects { if ids.contains(&o.id) { o.smooth_shaded = true; } }
+                Ok(format!("Shade Smooth ({})", ids.len()))
+            }
+        }
+        "shade_flat" => {
+            let ids = app.scene.all_selected_ids();
+            if ids.is_empty() { Err("No object selected".into()) }
+            else {
+                for o in &mut app.scene.objects { if ids.contains(&o.id) { o.smooth_shaded = false; } }
+                Ok(format!("Shade Flat ({})", ids.len()))
+            }
+        }
+        "toggle_shade" => {
+            let ids = app.scene.all_selected_ids();
+            if ids.is_empty() { Err("No object selected".into()) }
+            else {
+                let target_smooth = app.scene.selected().map(|o| !o.smooth_shaded).unwrap_or(true);
+                for o in &mut app.scene.objects { if ids.contains(&o.id) { o.smooth_shaded = target_smooth; } }
+                Ok(if target_smooth { "Shade Smooth".into() } else { "Shade Flat".into() })
+            }
+        }
+        "duplicate" => {
+            let ids = app.scene.all_selected_ids();
+            if ids.is_empty() { Err("No object selected".into()) }
+            else {
+                app.scene.push_undo("Duplicate");
+                let copies: Vec<_> = app.scene.objects.iter().filter(|o| ids.contains(&o.id)).cloned().collect();
+                let mut new_ids = Vec::new();
+                for orig in copies {
+                    let mut copy = orig.clone();
+                    copy.id = app.scene.next_id;
+                    app.scene.next_id += 1;
+                    copy.name = format!("{}_Copy", orig.name);
+                    copy.transform.position.x += 1.8;
+                    new_ids.push(copy.id);
+                    app.scene.objects.push(copy);
+                }
+                app.scene.selected_ids.clear();
+                for &nid in &new_ids { app.scene.selected_ids.insert(nid); }
+                app.scene.selected_id = new_ids.last().copied();
+                app.clear_sub_selection();
+                Ok(format!("Duplicated {} obj", new_ids.len()))
+            }
+        }
+        "join_all" => {
+            let sel_ids = app.scene.all_selected_ids();
+            if sel_ids.len() >= 2 {
+                app.scene.push_undo("Join Selected (Ctrl+J)");
+                let to_join: Vec<_> = app.scene.objects.iter().filter(|o| sel_ids.contains(&o.id)).cloned().collect();
+                let mut acc = to_join[0].world_mesh(None);
+                for o in &to_join[1..] {
+                    acc = poly_ops::merge(&acc, &o.world_mesh(None));
+                }
+                app.scene.objects.retain(|o| !sel_ids.contains(&o.id));
+                app.scene.add_object("Joined_Mesh", acc);
+                app.clear_sub_selection();
+                Ok(format!("Joined {} Selected", to_join.len()))
+            } else if app.scene.objects.len() < 2 {
+                Err("Need 2+ objects to Join".into())
+            } else {
+                app.scene.push_undo("Join All (Ctrl+J)");
+                let mut acc = app.scene.objects[0].world_mesh(None);
+                for o in &app.scene.objects[1..] {
+                    acc = poly_ops::merge(&acc, &o.world_mesh(None));
+                }
+                app.scene.objects.clear();
+                app.scene.add_object("Joined_Mesh", acc);
+                app.clear_sub_selection();
+                Ok("Joined All Objects".into())
+            }
+        }
+        "center_origin" => {
+            app.scene.push_undo("Origin to Geometry");
+            if let Some(o) = app.scene.selected_mut() {
+                poly_ops::center_origin(&mut o.mesh);
+                o.transform.position = Vec3::ZERO;
+                Ok("Centered Origin".into())
+            } else { Err("No object selected".into()) }
+        }
+        "drop_to_floor" => {
+            app.scene.push_undo("Drop to Floor");
+            if let Some(o) = app.scene.selected_mut() {
+                poly_ops::drop_to_floor(&mut o.mesh);
+                o.transform.position.y = 0.0;
+                Ok("Dropped to Floor".into())
+            } else { Err("No object selected".into()) }
+        }
+        "delete_obj" => {
+            let ids = app.scene.all_selected_ids();
+            if !ids.is_empty() {
+                app.scene.push_undo("Delete Selected");
+                app.scene.objects.retain(|o| !ids.contains(&o.id));
+                app.scene.selected_ids.clear();
+                app.scene.selected_id = app.scene.objects.last().map(|o| o.id);
+                if let Some(id) = app.scene.selected_id { app.scene.selected_ids.insert(id); }
+                app.clear_sub_selection();
+                Ok(format!("Deleted {} obj", ids.len()))
+            } else { Err("No object selected".into()) }
+        }
+        "obj_select_all" => {
+            app.scene.select_all_objects();
+            let n = app.scene.selected_ids.len();
+            app.clear_sub_selection();
+            Ok(format!("Selected All ({})", n))
+        }
+        "obj_select_none" => {
+            app.scene.clear_selection();
+            app.clear_sub_selection();
+            Ok("Cleared Selection".into())
+        }
+
+        // Targeted Blender Edit Mode Ops
+        "extrude" => {
+            let faces = app.active_edit_faces();
+            if faces.is_empty() { Err("No object selected".into()) }
+            else {
+                app.scene.push_undo("Extrude Faces");
+                let sel_count = app.selected_faces.len();
+                let target = if sel_count > 0 { faces } else {
+                    if let Some(o) = app.scene.selected() {
+                        let best = (0..o.mesh.faces.len())
+                            .max_by(|&a, &b| o.mesh.face_center(a).y.partial_cmp(&o.mesh.face_center(b).y).unwrap_or(std::cmp::Ordering::Equal))
+                            .unwrap_or(0);
+                        vec![best]
+                    } else { vec![] }
+                };
+                if let Some(o) = app.scene.selected_mut() {
+                    poly_ops::extrude_faces(&mut o.mesh, &target, 0.55);
+                    Ok(format!("Extruded {} face(s)", target.len()))
+                } else { Err("No object selected".into()) }
+            }
+        }
+        "inset" => {
+            let faces = app.active_edit_faces();
+            if faces.is_empty() { Err("No object selected".into()) }
+            else {
+                app.scene.push_undo("Inset Faces");
+                if let Some(o) = app.scene.selected_mut() {
+                    poly_ops::inset_faces(&mut o.mesh, &faces, 0.28);
+                    Ok(format!("Inset {} face(s)", faces.len()))
+                } else { Err("No object selected".into()) }
+            }
+        }
+        "bevel" => {
+            let faces = app.active_edit_faces();
+            if faces.is_empty() { Err("No object selected".into()) }
+            else {
+                app.scene.push_undo("Bevel Faces");
+                if let Some(o) = app.scene.selected_mut() {
+                    poly_ops::bevel_faces(&mut o.mesh, &faces, 0.22);
+                    Ok(format!("Beveled {} face(s)", faces.len()))
+                } else { Err("No object selected".into()) }
+            }
+        }
+        "loop_cut" => {
+            app.scene.push_undo("Loop Cut (Ctrl+R)");
+            app.clear_sub_selection();
+            if let Some(o) = app.scene.selected_mut() {
+                o.mesh = poly_ops::loop_cut_subdivide_edges(&o.mesh);
+                Ok(format!("Loop Cut -> {} faces", o.mesh.faces.len()))
+            } else { Err("No object selected".into()) }
+        }
+        "subdivide" | "mod_subsurf" => {
+            app.clear_sub_selection();
+            let r = dispatch(&mut app.scene, EditorAction::Subdivide(1));
+            if let Some(o) = app.scene.selected_mut() { o.smooth_shaded = true; }
+            r
+        }
+        "poke" => {
+            app.scene.push_undo("Poke Faces");
+            app.clear_sub_selection();
+            if let Some(o) = app.scene.selected_mut() {
+                poly_ops::poke_faces(&mut o.mesh, 0.14);
+                Ok("Poked Faces".into())
+            } else { Err("No object selected".into()) }
+        }
+        "triangulate" => {
+            app.scene.push_undo("Triangulate");
+            app.clear_sub_selection();
+            if let Some(o) = app.scene.selected_mut() {
+                poly_ops::triangulate_mesh(&mut o.mesh);
+                Ok(format!("Triangulated ({} tris)", o.mesh.faces.len()))
+            } else { Err("No object selected".into()) }
+        }
+        "smooth" => dispatch(&mut app.scene, EditorAction::Smooth(2)),
+        "deform_twist" => {
+            app.scene.push_undo("Twist Deform");
+            if let Some(o) = app.scene.selected_mut() {
+                if o.mesh.vertices.len() < 32 { o.mesh = poly_ops::loop_cut_subdivide_edges(&o.mesh); }
+                poly_ops::deform_twist(&mut o.mesh, 45.0);
+                Ok("Twisted 45°".into())
+            } else { Err("No object selected".into()) }
+        }
+        "deform_taper" => {
+            app.scene.push_undo("Taper Deform");
+            if let Some(o) = app.scene.selected_mut() {
+                poly_ops::deform_taper(&mut o.mesh, -0.45);
+                Ok("Tapered Mesh".into())
+            } else { Err("No object selected".into()) }
+        }
+        "deform_bend" => {
+            app.scene.push_undo("Bend Deform");
+            if let Some(o) = app.scene.selected_mut() {
+                if o.mesh.vertices.len() < 32 { o.mesh = poly_ops::loop_cut_subdivide_edges(&o.mesh); }
+                poly_ops::deform_bend(&mut o.mesh, 35.0);
+                Ok("Bent 35°".into())
+            } else { Err("No object selected".into()) }
+        }
+        "flip_normals" => {
+            app.scene.push_undo("Flip Normals");
+            if let Some(o) = app.scene.selected_mut() {
+                poly_ops::flip_normals(&mut o.mesh);
+                Ok("Flipped Normals".into())
+            } else { Err("No object selected".into()) }
+        }
+
+        // Blender Modifiers
+        "mod_mirror_x" | "mirror_x" => { app.clear_sub_selection(); dispatch(&mut app.scene, EditorAction::MirrorX) }
+        "mod_mirror_y" => {
+            app.scene.push_undo("Mirror Y");
+            app.clear_sub_selection();
+            if let Some(o) = app.scene.selected_mut() { o.mesh = poly_ops::mirror_merge(&o.mesh, Axis::Y); Ok("Mirrored Y".into()) }
+            else { Err("No object selected".into()) }
+        }
+        "mod_mirror_z" => {
+            app.scene.push_undo("Mirror Z");
+            app.clear_sub_selection();
+            if let Some(o) = app.scene.selected_mut() { o.mesh = poly_ops::mirror_merge(&o.mesh, Axis::Z); Ok("Mirrored Z".into()) }
+            else { Err("No object selected".into()) }
+        }
+        "mod_solidify" => {
+            app.scene.push_undo("Solidify Modifier");
+            app.clear_sub_selection();
+            if let Some(o) = app.scene.selected_mut() {
+                o.mesh = poly_ops::solidify(&o.mesh, 0.14);
+                Ok("Applied Solidify".into())
+            } else { Err("No object selected".into()) }
+        }
+        "mod_array_linear" => {
+            app.scene.push_undo("Array Linear 3x");
+            app.clear_sub_selection();
+            if let Some(o) = app.scene.selected_mut() {
+                o.mesh = cad::apply_modifiers(&o.mesh, &[Modifier::ArrayLinear { count: 3, offset: Vec3::new(1.9, 0.0, 0.0) }]);
+                Ok("Applied Linear Array (3x)".into())
+            } else { Err("No object selected".into()) }
+        }
+        "mod_array_radial" => {
+            app.scene.push_undo("Array Radial 6x");
+            app.clear_sub_selection();
+            if let Some(o) = app.scene.selected_mut() {
+                o.mesh = cad::apply_modifiers(&o.mesh, &[Modifier::ArrayRadial { count: 6, radius: 1.8 }]);
+                Ok("Applied Radial Array (6x)".into())
+            } else { Err("No object selected".into()) }
+        }
+        "cad_union" => { app.clear_sub_selection(); dispatch(&mut app.scene, EditorAction::BooleanSelectedWithLast(BooleanOp::Union)) }
+        "cad_subtract" => { app.clear_sub_selection(); dispatch(&mut app.scene, EditorAction::BooleanSelectedWithLast(BooleanOp::Subtract)) }
+        "cad_intersect" => { app.clear_sub_selection(); dispatch(&mut app.scene, EditorAction::BooleanSelectedWithLast(BooleanOp::Intersect)) }
+
+        // Paint Swatches
+        "paint_white" => { app.active_tool = id.into(); app.paint_color = Color::rgb(0.95, 0.96, 0.98); Ok("Paint: White".into()) }
+        "paint_silver" => { app.active_tool = id.into(); app.paint_color = Color::rgb(0.68, 0.71, 0.76); Ok("Paint: Silver".into()) }
+        "paint_charcoal" => { app.active_tool = id.into(); app.paint_color = Color::rgb(0.22, 0.24, 0.28); Ok("Paint: Charcoal".into()) }
+        "paint_red" => { app.active_tool = id.into(); app.paint_color = Color::rgb(0.90, 0.28, 0.30); Ok("Paint: Crimson".into()) }
+        "paint_teal" => { app.active_tool = id.into(); app.paint_color = Color::rgb(0.20, 0.76, 0.72); Ok("Paint: Teal".into()) }
+        "paint_gold" => { app.active_tool = id.into(); app.paint_color = Color::rgb(0.94, 0.76, 0.26); Ok("Paint: Gold".into()) }
+        "paint_fill" => { let c = app.paint_color; dispatch(&mut app.scene, EditorAction::SetMaterialColor(c)) }
+
+        // Bone Making, Armature & Skinning (v2.5.0)
+        "bone_select" => { app.active_tool = "bone_select".into(); Ok("Bone Select (Tap Bone)".into()) }
+        "bone_place" => { app.active_tool = "bone_place".into(); Ok("Place Bone (Tap Viewport)".into()) }
+        "bone_add" => {
+            app.scene.push_undo("Add Bone");
+            let cur_b = app.selected_bone;
+            let mut next_b = None;
+            let out = if let Some(o) = app.scene.selected_mut() {
+                let idx = if o.skeleton.bones.is_empty() {
+                    let b = o.mesh.bounds();
+                    let c = b.center();
+                    let h = (b.max.y - b.min.y).max(1.2);
+                    o.skeleton.add_bone("Root", None, Vec3::new(c.x, b.min.y, c.z), Vec3::new(c.x, b.min.y + h * 0.55, c.z))
+                } else {
+                    let last = cur_b.unwrap_or(o.skeleton.bones.len() - 1).min(o.skeleton.bones.len() - 1);
+                    o.skeleton.extrude_bone(last, Vec3::ZERO).unwrap_or(0)
+                };
+                o.skeleton.auto_weight_mesh(&mut o.mesh);
+                next_b = Some(idx);
+                Ok(format!("Added Bone ({} total)", o.skeleton.bones.len()))
+            } else { Err("No object selected".into()) };
+            if next_b.is_some() { app.selected_bone = next_b; }
+            out
+        }
+        "bone_extrude" => {
+            app.scene.push_undo("Extrude Bone");
+            let cur_b = app.selected_bone;
+            let mut next_b = None;
+            let out = if let Some(o) = app.scene.selected_mut() {
+                if o.skeleton.bones.is_empty() {
+                    let b = o.mesh.bounds();
+                    let c = b.center();
+                    let idx = o.skeleton.add_bone("Root", None, Vec3::new(c.x, b.min.y, c.z), Vec3::new(c.x, c.y + 0.5, c.z));
+                    o.skeleton.auto_weight_mesh(&mut o.mesh);
+                    next_b = Some(idx);
+                    Ok("Created Root Bone".into())
+                } else {
+                    let p = cur_b.unwrap_or(o.skeleton.bones.len() - 1).min(o.skeleton.bones.len() - 1);
+                    if let Some(idx) = o.skeleton.extrude_bone(p, Vec3::ZERO) {
+                        o.skeleton.auto_weight_mesh(&mut o.mesh);
+                        next_b = Some(idx);
+                        Ok(format!("Extruded {} ({} bones)", o.skeleton.bones[idx].name, o.skeleton.bones.len()))
+                    } else { Err("Extrude failed".into()) }
+                }
+            } else { Err("No object selected".into()) };
+            if next_b.is_some() { app.selected_bone = next_b; }
+            out
+        }
+        "bone_subdiv" => {
+            app.scene.push_undo("Subdivide Bone");
+            let cur_b = app.selected_bone;
+            let mut next_b = None;
+            let out = if let Some(o) = app.scene.selected_mut() {
+                if o.skeleton.bones.is_empty() { Err("No bones to subdivide".into()) }
+                else {
+                    let bi = cur_b.unwrap_or(0).min(o.skeleton.bones.len() - 1);
+                    if let Some(ni) = o.skeleton.subdivide_bone(bi) {
+                        o.skeleton.auto_weight_mesh(&mut o.mesh);
+                        next_b = Some(ni);
+                        Ok(format!("Subdivided Bone ({} total)", o.skeleton.bones.len()))
+                    } else { Err("Subdivide failed".into()) }
+                }
+            } else { Err("No object selected".into()) };
+            if next_b.is_some() { app.selected_bone = next_b; }
+            out
+        }
+        "bone_mirror" => {
+            app.scene.push_undo("Mirror Bone X");
+            let cur_b = app.selected_bone;
+            let mut next_b = None;
+            let out = if let Some(o) = app.scene.selected_mut() {
+                if o.skeleton.bones.is_empty() { Err("No bone to mirror".into()) }
+                else {
+                    let bi = cur_b.unwrap_or(0).min(o.skeleton.bones.len() - 1);
+                    if let Some(ni) = o.skeleton.mirror_x_bone(bi) {
+                        o.skeleton.auto_weight_mesh(&mut o.mesh);
+                        next_b = Some(ni);
+                        Ok(format!("Mirrored -> {}", o.skeleton.bones[ni].name))
+                    } else { Err("Mirror failed".into()) }
+                }
+            } else { Err("No object selected".into()) };
+            if next_b.is_some() { app.selected_bone = next_b; }
+            out
+        }
+        "bone_bind" => {
+            if let Some(o) = app.scene.selected_mut() {
+                if o.skeleton.bones.is_empty() { Err("Add bones before binding".into()) }
+                else {
+                    o.skeleton.auto_weight_mesh(&mut o.mesh);
+                    Ok(format!("Bound {} verts to {} bones", o.mesh.vertices.len(), o.skeleton.bones.len()))
+                }
+            } else { Err("No object selected".into()) }
+        }
+        "bone_humanoid" => {
+            app.scene.push_undo("Humanoid Rig");
+            let mut set_zero = false;
+            let out = if let Some(o) = app.scene.selected_mut() {
+                let b = o.mesh.bounds();
+                o.skeleton = forgemesh_core::rig::Skeleton::build_humanoid_for_bounds(b.min, b.max);
+                o.skeleton.auto_weight_mesh(&mut o.mesh);
+                set_zero = true;
+                Ok(format!("Built Humanoid Rig ({} bones)", o.skeleton.bones.len()))
+            } else { Err("No object selected".into()) };
+            if set_zero { app.selected_bone = Some(0); }
+            out
+        }
+        "bone_reset_pose" => {
+            if let Some(o) = app.scene.selected_mut() {
+                o.skeleton.reset_pose();
+                Ok("Reset Bone Pose".into())
+            } else { Err("No object selected".into()) }
+        }
+        "bone_delete" => {
+            app.scene.push_undo("Delete Bone");
+            let cur_b = app.selected_bone;
+            let mut next_b: Option<Option<usize>> = None;
+            let out = if let Some(o) = app.scene.selected_mut() {
+                if o.skeleton.bones.is_empty() { Err("No bone to delete".into()) }
+                else {
+                    let bi = cur_b.unwrap_or(o.skeleton.bones.len() - 1).min(o.skeleton.bones.len() - 1);
+                    o.skeleton.delete_bone(bi);
+                    o.skeleton.auto_weight_mesh(&mut o.mesh);
+                    next_b = Some(if o.skeleton.bones.is_empty() { None } else { Some(bi.saturating_sub(1)) });
+                    Ok(format!("Deleted Bone ({} left)", o.skeleton.bones.len()))
+                }
+            } else { Err("No object selected".into()) };
+            if let Some(nb) = next_b { app.selected_bone = nb; }
+            out
+        }
+        "rig_auto" => {
+            let r = dispatch(&mut app.scene, EditorAction::AddAutoRig);
+            let _ = dispatch(&mut app.scene, EditorAction::SetPoseKeyframe { time_sec: 0.0, bone_idx: 1, rot_deg: Vec3::ZERO });
+            let _ = dispatch(&mut app.scene, EditorAction::SetPoseKeyframe { time_sec: 1.0, bone_idx: 1, rot_deg: Vec3::new(0.0, 0.0, 32.0) });
+            let _ = dispatch(&mut app.scene, EditorAction::SetPoseKeyframe { time_sec: 2.0, bone_idx: 1, rot_deg: Vec3::ZERO });
+            app.selected_bone = Some(0);
+            r
+        }
+        "rig_play" => {
+            app.anim_playing = !app.anim_playing;
+            Ok(if app.anim_playing { "Playing Animation".into() } else { "Paused Animation".into() })
+        }
+
+        // Studio Lighting Controls
+        "add_light_sun" => {
+            let _ = app.scene.lighting.add_light(LightKind::Sun);
+            Ok(format!("Added Sun ({}/4 lights)", app.scene.lighting.lights.len()))
+        }
+        "add_light_point" => {
+            let _ = app.scene.lighting.add_light(LightKind::Point);
+            Ok(format!("Added Point ({}/4 lights)", app.scene.lighting.lights.len()))
+        }
+        "add_light_spot" => {
+            let _ = app.scene.lighting.add_light(LightKind::Spot);
+            Ok(format!("Added Spot ({}/4 lights)", app.scene.lighting.lights.len()))
+        }
+        "add_light_area" => {
+            let _ = app.scene.lighting.add_light(LightKind::Area);
+            Ok(format!("Added Area ({}/4 lights)", app.scene.lighting.lights.len()))
+        }
+        "light_env_studio" => { app.scene.lighting.env_preset = 0; Ok("HDRI: Studio".into()) }
+        "light_env_sunset" => { app.scene.lighting.env_preset = 1; Ok("HDRI: Sunset".into()) }
+        "light_env_night" => { app.scene.lighting.env_preset = 2; Ok("HDRI: Night".into()) }
+        "light_env_clay" => { app.scene.lighting.env_preset = 3; Ok("HDRI: Clay".into()) }
+        "light_env_cycle" => {
+            app.scene.lighting.env_preset = (app.scene.lighting.env_preset + 1) % 4;
+            Ok(format!("HDRI: {}", app.scene.lighting.env_name()))
+        }
+        "light_exp_up" => {
+            app.scene.lighting.exposure = (app.scene.lighting.exposure + 0.15).min(2.8);
+            Ok(format!("Exposure: {:.2}", app.scene.lighting.exposure))
+        }
+        "light_exp_down" => {
+            app.scene.lighting.exposure = (app.scene.lighting.exposure - 0.15).max(0.35);
+            Ok(format!("Exposure: {:.2}", app.scene.lighting.exposure))
+        }
+        "light_ibl_up" => {
+            app.scene.lighting.ibl_strength = (app.scene.lighting.ibl_strength + 0.15).min(2.5);
+            Ok(format!("IBL: {:.2}", app.scene.lighting.ibl_strength))
+        }
+        "light_ibl_down" => {
+            app.scene.lighting.ibl_strength = (app.scene.lighting.ibl_strength - 0.15).max(0.0);
+            Ok(format!("IBL: {:.2}", app.scene.lighting.ibl_strength))
+        }
+        "light_ao_toggle" => {
+            app.scene.lighting.ao_strength = if app.scene.lighting.ao_strength > 0.1 { 0.0 } else { 0.86 };
+            Ok(if app.scene.lighting.ao_strength > 0.1 { "Contact AO: ON".into() } else { "Contact AO: OFF".into() })
+        }
+        "light_sun_rot" => {
+            app.scene.lighting.sun_azimuth_deg = (app.scene.lighting.sun_azimuth_deg + 45.0) % 360.0;
+            Ok(format!("Sun Azimuth: {:.0}°", app.scene.lighting.sun_azimuth_deg))
+        }
+        "light_reset" => {
+            app.scene.lighting = SceneLighting::default();
+            Ok("Reset 3-Point Studio Rig".into())
+        }
+
+        // Studio Render Settings & Output
+        "render_res_cycle" => {
+            app.scene.render_settings.res_preset = (app.scene.render_settings.res_preset + 1) % 3;
+            Ok(format!("Render Res: {}", app.scene.render_settings.res_label()))
+        }
+        "render_bg_toggle" => {
+            app.scene.render_settings.transparent_bg = !app.scene.render_settings.transparent_bg;
+            Ok(if app.scene.render_settings.transparent_bg { "Render BG: Transparent PNG".into() } else { "Render BG: Studio HDRI".into() })
+        }
+        "render_clay_toggle" => {
+            app.scene.render_settings.clay_pass = !app.scene.render_settings.clay_pass;
+            Ok(if app.scene.render_settings.clay_pass { "Clay Pass: ON".into() } else { "Clay Pass: OFF".into() })
+        }
+        "render_wire_toggle" => {
+            app.scene.render_settings.wireframe_pass = !app.scene.render_settings.wireframe_pass;
+            Ok(if app.scene.render_settings.wireframe_pass { "Wire Pass: ON".into() } else { "Wire Pass: OFF".into() })
+        }
+        "render_grid_toggle" => {
+            app.scene.render_settings.show_grid = !app.scene.render_settings.show_grid;
+            Ok(if app.scene.render_settings.show_grid { "Floor Grid: ON".into() } else { "Floor Grid: OFF".into() })
+        }
+
+        // Studio Render & Animated Film Exports
+        "render_snap" => {
+            let rs = app.scene.render_settings.clone();
+            let (w, h) = rs.dimensions();
+            let opts = RenderOptions {
+                wireframe: rs.wireframe_pass,
+                clay_matcap: rs.clay_pass,
+                show_grid: rs.show_grid,
+                transparent_bg: rs.transparent_bg,
+                ..RenderOptions::default()
+            };
+            let fb = render::render_scene(&app.scene, app.camera, w, h, opts);
+            app.last_export_buf = render::encode_png(&fb);
+            Ok(format!("Rendered {} ({} KB)", rs.res_label(), app.last_export_buf.len().max(1024) / 1024))
+        }
+        "render_quad" => {
+            let fb = render::render_quad_view(&app.scene, 360, 270);
+            app.last_export_buf = render::encode_png(&fb);
+            Ok(format!("4-View Sheet ({} KB)", app.last_export_buf.len() / 1024))
+        }
+        "export_glb" => {
+            app.last_export_buf = io::export_glb(&app.scene);
+            let tracks = app.scene.objects.iter().filter(|o| !o.anim_track.keyframes.is_empty()).count();
+            Ok(format!("Exported GLB ({} KB, {} anim)", app.last_export_buf.len().max(1024) / 1024, tracks))
+        }
+        "export_fbx" => {
+            app.last_export_buf = io::export_fbx_ascii(&app.scene).into_bytes();
+            let tracks = app.scene.objects.iter().filter(|o| !o.anim_track.keyframes.is_empty()).count();
+            Ok(format!("Exported FBX 7.4 ({} KB, {} anim)", app.last_export_buf.len().max(1024) / 1024, tracks))
+        }
+        "export_usda" => {
+            app.last_export_buf = io::export_usda(&app.scene).into_bytes();
+            let tracks = app.scene.objects.iter().filter(|o| !o.anim_track.keyframes.is_empty()).count();
+            Ok(format!("Exported USD ({} KB, {} anim)", app.last_export_buf.len().max(1024) / 1024, tracks))
+        }
+        "export_stl" => { app.last_export_buf = io::export_stl_binary(&app.scene); Ok(format!("Exported STL ({} KB)", app.last_export_buf.len().max(1024) / 1024)) }
+        "export_obj" => { app.last_export_buf = io::export_obj(&app.scene, None).into_bytes(); Ok(format!("Exported OBJ ({} KB)", app.last_export_buf.len().max(1024) / 1024)) }
+        "mode_uv" => {
+            app.workspace_mode = "uv".into();
+            app.active_tool = "uv_smart".into();
+            app.clear_sub_selection();
+            app.scene.mode = EditMode::Uv;
+            Ok("UV / Retopo Mode".into())
+        }
+
+        // UV Editing Actions (v2.7.0)
+        "uv_smart" => {
+            app.scene.push_undo("Smart UV Unwrap");
+            if let Some(o) = app.scene.selected_mut() {
+                o.mesh.uv_unwrap_smart_box();
+                Ok("Smart Box UV Unwrapped".into())
+            } else { Err("No object selected".into()) }
+        }
+        "uv_planar" => {
+            app.scene.push_undo("Planar UV Project");
+            if let Some(o) = app.scene.selected_mut() {
+                o.mesh.uv_unwrap_planar(2);
+                Ok("Planar UV Projected".into())
+            } else { Err("No object selected".into()) }
+        }
+        "uv_cyl" => {
+            app.scene.push_undo("Cylindrical UV");
+            if let Some(o) = app.scene.selected_mut() {
+                o.mesh.uv_unwrap_cylindrical();
+                Ok("Cylindrical UV Unwrapped".into())
+            } else { Err("No object selected".into()) }
+        }
+        "uv_sphere" => {
+            app.scene.push_undo("Spherical UV");
+            if let Some(o) = app.scene.selected_mut() {
+                o.mesh.uv_unwrap_spherical();
+                Ok("Spherical UV Unwrapped".into())
+            } else { Err("No object selected".into()) }
+        }
+        "uv_rot_90" => {
+            app.scene.push_undo("Rotate UV 90");
+            if let Some(o) = app.scene.selected_mut() {
+                o.mesh.uv_transform(0.0, 0.0, 90.0, 1.0);
+                Ok("Rotated UVs 90°".into())
+            } else { Err("No object selected".into()) }
+        }
+        "uv_flip_u" => {
+            app.scene.push_undo("Flip U");
+            if let Some(o) = app.scene.selected_mut() {
+                o.mesh.uv_flip(true, false);
+                Ok("Flipped UVs (U)".into())
+            } else { Err("No object selected".into()) }
+        }
+        "uv_pack" => {
+            app.scene.push_undo("Pack UVs");
+            if let Some(o) = app.scene.selected_mut() {
+                o.mesh.uv_pack_normalize();
+                Ok("Packed UVs into [0..1]".into())
+            } else { Err("No object selected".into()) }
+        }
+        "uv_checker" => {
+            app.uv_checker = !app.uv_checker;
+            Ok(if app.uv_checker { "UV Checker: ON".into() } else { "UV Checker: OFF".into() })
+        }
+
+        // Retopology Engine Actions (v2.7.0)
+        "retopo_decimate" => {
+            app.scene.push_undo("Decimate 50%");
+            app.clear_sub_selection();
+            if let Some(o) = app.scene.selected_mut() {
+                let before = o.mesh.faces.len();
+                o.mesh = poly_ops::retopo_decimate(&o.mesh, 0.50);
+                Ok(format!("Decimated {} -> {}f", before, o.mesh.faces.len()))
+            } else { Err("No object selected".into()) }
+        }
+        "retopo_quad" => {
+            app.scene.push_undo("Tris to Quads");
+            app.clear_sub_selection();
+            if let Some(o) = app.scene.selected_mut() {
+                let before = o.mesh.faces.len();
+                o.mesh = poly_ops::retopo_tris_to_quads(&o.mesh);
+                Ok(format!("Tris->Quads: {} -> {}f", before, o.mesh.faces.len()))
+            } else { Err("No object selected".into()) }
+        }
+        "retopo_remesh" => {
+            app.scene.push_undo("Quad Remesh");
+            app.clear_sub_selection();
+            if let Some(o) = app.scene.selected_mut() {
+                o.mesh = poly_ops::retopo_quad_remesh(&o.mesh);
+                o.smooth_shaded = true;
+                Ok(format!("Quad Remesh ({}f)", o.mesh.faces.len()))
+            } else { Err("No object selected".into()) }
+        }
+        "retopo_relax" => {
+            app.scene.push_undo("Relax Topology");
+            if let Some(o) = app.scene.selected_mut() {
+                o.mesh = poly_ops::retopo_relax(&o.mesh, 3);
+                Ok("Relaxed Edge Flow".into())
+            } else { Err("No object selected".into()) }
+        }
+        "retopo_weld" => {
+            app.scene.push_undo("Weld Doubles");
+            app.clear_sub_selection();
+            if let Some(o) = app.scene.selected_mut() {
+                let before = o.mesh.vertices.len();
+                o.mesh = poly_ops::retopo_merge_by_distance(&o.mesh, 0.015);
+                Ok(format!("Welded {} -> {}v", before, o.mesh.vertices.len()))
+            } else { Err("No object selected".into()) }
+        }
+        "knife" => {
+            if app.active_tool == "knife" && app.knife_strokes.is_empty() {
+                app.active_tool = "select".into();
+                app.reset_knife_state();
+                Ok("Knife cancelled".into())
+            } else {
+                app.active_tool = "knife".into();
+                app.reset_knife_state();
+                Ok("Knife: Slide & release points, then tap Cut ✓".into())
+            }
+        }
+        "knife_new" => {
+            app.knife_chain_open = false;
+            app.knife_hover_pt = None;
+            app.knife_hover_edge = None;
+            app.knife_hover_snapped = false;
+            Ok("New cut chain — tap/slide next cut".into())
+        }
+        "knife_mid" => {
+            app.knife_mid_snap = !app.knife_mid_snap;
+            Ok(if app.knife_mid_snap { "Knife Midpoint Snap: ON".into() } else { "Knife Midpoint Snap: OFF".into() })
+        }
+        "knife_thru" => {
+            app.knife_cut_through = !app.knife_cut_through;
+            Ok(if app.knife_cut_through { "Knife Cut Through (Z): ON".into() } else { "Knife Cut Through: OFF (Surface)".into() })
+        }
+        "knife_axis_x" => {
+            app.knife_axis_lock = if app.knife_axis_lock == Some(0) { None } else { Some(0) };
+            if app.knife_axis_lock.is_some() { app.knife_angle_snap = false; }
+            Ok(if app.knife_axis_lock == Some(0) { "Knife Lock: X Axis".into() } else { "Knife Axis: Free".into() })
+        }
+        "knife_axis_y" => {
+            app.knife_axis_lock = if app.knife_axis_lock == Some(1) { None } else { Some(1) };
+            if app.knife_axis_lock.is_some() { app.knife_angle_snap = false; }
+            Ok(if app.knife_axis_lock == Some(1) { "Knife Lock: Y Axis".into() } else { "Knife Axis: Free".into() })
+        }
+        "knife_axis_z" => {
+            app.knife_axis_lock = if app.knife_axis_lock == Some(2) { None } else { Some(2) };
+            if app.knife_axis_lock.is_some() { app.knife_angle_snap = false; }
+            Ok(if app.knife_axis_lock == Some(2) { "Knife Lock: Z Axis".into() } else { "Knife Axis: Free".into() })
+        }
+        "knife_angle" => {
+            app.knife_angle_snap = !app.knife_angle_snap;
+            if app.knife_angle_snap { app.knife_axis_lock = None; }
+            Ok(if app.knife_angle_snap { "Knife Viewport 30° Snap: ON".into() } else { "Knife Angle Snap: OFF".into() })
+        }
+        "knife_cancel" => {
+            app.active_tool = "select".into();
+            app.reset_knife_state();
+            Ok("Knife cancelled".into())
+        }
+        "knife_confirm" => {
+            let cut_thru = app.knife_cut_through;
+            let strokes: Vec<(Vec<Vec3>, Vec3)> = app.knife_strokes.iter()
+                .filter(|(pts, _)| pts.len() >= 2)
+                .cloned()
+                .collect();
+            app.active_tool = "select".into();
+            app.reset_knife_state();
 // __NEXT_CHUNK__
