@@ -36,6 +36,7 @@ public final class NativeBridge {
     public static native int setTransform(long id, float px, float py, float pz, float rx, float ry, float rz, float sx, float sy, float sz);
     public static native int setMaterial(long id, float r, float g, float b, float metallic, float roughness);
     public static native String dispatchAction(String actionId);
+    public static native String execJson(String cmdJson);
     public static native String importObj(byte[] objBytes);
     public static native String importModel(String filename, byte[] modelBytes, boolean autoFit);
     public static native float[] getVertexBuffer();
