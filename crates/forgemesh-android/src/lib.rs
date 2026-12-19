@@ -10,6 +10,8 @@
 //! - Full Gauntlet integration test suite covering every command, mode, modifier, animation, and export format.
 
 pub mod wgpu_renderer;
+mod mini_json;
+pub mod native_exec;
 
 use forgemesh_core::cad::{self, BooleanOp, Modifier};
 use forgemesh_core::io;
@@ -29,9 +31,9 @@ use crate::wgpu_renderer::WgpuRendererHost;
 use std::slice;
 use std::sync::{Mutex, OnceLock};
 
-struct AppState {
-    scene: Scene,
-    camera: OrbitCamera,
+pub(crate) struct AppState {
+    pub(crate) scene: Scene,
+    pub(crate) camera: OrbitCamera,
     workspace_mode: String, // "object", "edit", "sculpt", "voxel", "paint", "animate", "rig", "render"
     sub_select_mode: String, // "face", "edge", "vert"
     active_tool: String,
@@ -83,7 +85,7 @@ fn default_blender_camera() -> OrbitCamera {
     }
 }
 
-fn state() -> &'static Mutex<AppState> {
+pub(crate) fn state() -> &'static Mutex<AppState> {
     APP.get_or_init(|| {
         let mut st = AppState {
             scene: Scene::new(),
@@ -126,7 +128,7 @@ fn state() -> &'static Mutex<AppState> {
     })
 }
 
-fn escape_json(s: &str) -> String {
+pub(crate) fn escape_json(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -385,7 +387,7 @@ impl AppState {
         (pt, snapped_edge, snapped)
     }
 
-    fn rebuild_buffers(&mut self) {
+    pub(crate) fn rebuild_buffers(&mut self) {
         self.prune_sub_selection();
         let t = if self.anim_playing { Some(self.anim_time) } else { None };
         let is_edit = self.workspace_mode == "edit";
@@ -3450,5 +3452,50 @@ mod gauntlet_tests {
             };
             assert!(dock.starts_with('[') && dock.ends_with(']') && dock.len() > 10, "dock for {}: {}", mode, dock);
         }
+    }
+
+    #[test]
+    fn test_v4_blender_level_native_exec() {
+        forgemesh_init();
+        let r_lathe = native_exec::execute_json_command(r#"{"cmd":"create_lathe","name":"Vase","profile":[[0.0,0.0],[0.5,0.0],[0.6,0.4],[0.3,0.9],[0.45,1.2]],"segments":20,"shader":"marble","smooth_shaded":true}"#);
+        assert!(r_lathe.contains(r#""ok":true"#) && r_lathe.contains(r#""name":"Vase""#), "lathe={}", r_lathe);
+
+        let r_sweep = native_exec::execute_json_command(r#"{"cmd":"create_sweep","name":"CurvedPipe","path":[[0,0,0],[0.5,0.6,0],[1.2,0.8,0.4],[1.8,0.2,0.8]],"radius":0.12,"profile_segments":10,"smooth_subdivs":4,"scales":[1.0,0.8,0.6,0.4],"twists_deg":[0,30,60,90]}"#);
+        assert!(r_sweep.contains(r#""ok":true"#), "sweep={}", r_sweep);
+
+        let r_ext2d = native_exec::execute_json_command(r#"{"cmd":"create_extrude_2d","name":"Shield","polygon":[[-0.5,-0.5],[0.5,-0.5],[0.6,0.2],[0.0,0.7],[-0.6,0.2]],"depth":0.2,"bevel_size":0.04,"bevel_segments":2}"#);
+        assert!(r_ext2d.contains(r#""ok":true"#), "ext2d={}", r_ext2d);
+
+        let r_mesh = native_exec::execute_json_command(r#"{"cmd":"create_mesh","name":"TriPrism","vertices":[[0,0,0],[1,0,0],[0.5,0,1],[0,1,0],[1,1,0],[0.5,1,1]],"faces":[[0,2,1],[3,4,5],[0,1,4,3],[1,2,5,4],[2,0,3,5]]}"#);
+        assert!(r_mesh.contains(r#""ok":true"#), "mesh={}", r_mesh);
+
+        let r_mod1 = native_exec::execute_json_command(r#"{"cmd":"modifier","action":"add","kind":"array_radial","count":4,"radius":0.8}"#);
+        assert!(r_mod1.contains(r#""ok":true"#), "mod1={}", r_mod1);
+        let r_mod2 = native_exec::execute_json_command(r#"{"cmd":"modifier","action":"add","kind":"twist","angle":45}"#);
+        assert!(r_mod2.contains(r#""ok":true"#), "mod2={}", r_mod2);
+        let r_mod3 = native_exec::execute_json_command(r#"{"cmd":"modifier","action":"apply"}"#);
+        assert!(r_mod3.contains(r#""ok":true"#), "mod3={}", r_mod3);
+
+        let r_el = native_exec::execute_json_command(r#"{"cmd":"edit_elements","select_by":"top","op":"extrude","distance":0.3}"#);
+        assert!(r_el.contains(r#""ok":true"#), "el={}", r_el);
+
+        let r_a = native_exec::execute_json_command(r#"{"cmd":"create_extrude_2d","name":"BlockA","polygon":[[-1,-1],[1,-1],[1,1],[-1,1]],"depth":2.0}"#);
+        let r_b = native_exec::execute_json_command(r#"{"cmd":"create_lathe","name":"HoleB","profile":[[0.5,-1.2],[0.5,1.2]],"segments":12}"#);
+        assert!(r_a.contains(r#""ok":true"#) && r_b.contains(r#""ok":true"#));
+        let extract_id = |j: &str| -> u64 {
+            let p = j.find(r#""id":"#).unwrap() + 5;
+            let rest = &j[p..];
+            let end = rest.find(',').unwrap();
+            rest[..end].parse().unwrap()
+        };
+        let id_a = extract_id(&r_a);
+        let id_b = extract_id(&r_b);
+        let r_bool = native_exec::execute_json_command(&format!(r#"{{"cmd":"boolean_op","target_id":{},"cutter_id":{},"op":"subtract","resolution":14}}"#, id_a, id_b));
+        assert!(r_bool.contains(r#""ok":true"#), "bool={}", r_bool);
+
+        let r_cam = native_exec::execute_json_command(r#"{"cmd":"set_camera_exact","yaw_deg":45,"pitch_deg":20,"distance":5.0,"target":[0,0.5,0]}"#);
+        assert!(r_cam.contains(r#""ok":true"#), "cam={}", r_cam);
+        let r_mat = native_exec::execute_json_command(&format!(r#"{{"cmd":"set_material_ex","id":{},"shader":"carbon","shader_scale":6.0,"metallic":0.8,"roughness":0.25,"smooth_shaded":true}}"#, id_a));
+        assert!(r_mat.contains(r#""ok":true"#), "mat={}", r_mat);
     }
 }
