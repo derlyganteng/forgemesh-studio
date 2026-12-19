@@ -21,7 +21,7 @@ pub fn export_obj(scene: &Scene, mtl_filename: Option<&str>) -> String {
 
     for obj in &scene.objects {
         if !obj.visible { continue; }
-        let wm = obj.world_mesh(None);
+        let wm = scene.object_world_mesh(obj, None);
         let normals = wm.compute_vertex_normals();
         out.push_str(&format!("o {}\n", obj.name.replace(' ', "_")));
         out.push_str(&format!("usemtl {}\n", obj.material.name.replace(' ', "_")));
@@ -105,7 +105,7 @@ pub fn export_stl_binary(scene: &Scene) -> Vec<u8> {
     let mut all_tris: Vec<(Vec3, Vec3, Vec3)> = Vec::new();
     for obj in &scene.objects {
         if !obj.visible { continue; }
-        let wm = obj.world_mesh(None);
+        let wm = scene.object_world_mesh(obj, None);
         for [a, b, c] in wm.triangulate() {
             all_tris.push((wm.vertices[a], wm.vertices[b], wm.vertices[c]));
         }
