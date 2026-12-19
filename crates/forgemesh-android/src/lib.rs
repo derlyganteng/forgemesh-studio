@@ -2748,4 +2748,663 @@ pub unsafe extern "C" fn forgemesh_dispatch_action(action_id: *const c_char) -> 
                 .collect();
             app.active_tool = "select".into();
             app.reset_knife_state();
-// __NEXT_CHUNK__
+            if strokes.is_empty() {
+                Ok("Knife: Draw at least 2 points".into())
+            } else {
+                app.scene.push_undo("Knife Cut");
+                app.clear_sub_selection();
+                if let Some(o) = app.scene.selected_mut() {
+                    let v0 = o.mesh.vertices.len();
+                    let f0 = o.mesh.faces.len();
+                    o.mesh = poly_ops::knife_cut_mesh(&o.mesh, &strokes, cut_thru);
+                    let dv = o.mesh.vertices.len().saturating_sub(v0);
+                    let df = o.mesh.faces.len().saturating_sub(f0);
+                    let new_f_end = o.mesh.faces.len();
+                    if df == 0 {
+                        Ok("Knife: No faces intersected".into())
+                    } else {
+                        if app.workspace_mode == "edit" {
+                            for fi in f0.saturating_sub(1)..new_f_end {
+                                app.selected_faces.insert(fi);
+                            }
+                        }
+                        Ok(format!("Knife Cut: +{}v, +{}f", dv, df))
+                    }
+                } else {
+                    Err("No object selected".into())
+                }
+            }
+        }
+        // Non-Destructive Modifier Stack (v3.0.0)
+        "mod_stack_add_subsurf" => {
+            app.scene.push_undo("Add Subsurf Modifier");
+            if let Some(o) = app.scene.selected_mut() {
+                o.modifiers.push(forgemesh_core::scene::ModifierEntry {
+                    kind: forgemesh_core::scene::ModifierKind::Subsurf(1), enabled: true,
+                });
+                o.smooth_shaded = true;
+                Ok("Added Live Subsurf Modifier".into())
+            } else { Err("No object selected".into()) }
+        }
+        "mod_stack_add_solidify" => {
+            app.scene.push_undo("Add Solidify Modifier");
+            if let Some(o) = app.scene.selected_mut() {
+                o.modifiers.push(forgemesh_core::scene::ModifierEntry {
+                    kind: forgemesh_core::scene::ModifierKind::Solidify(0.14), enabled: true,
+                });
+                Ok("Added Live Solidify Modifier".into())
+            } else { Err("No object selected".into()) }
+        }
+        "mod_stack_add_mirror" => {
+            app.scene.push_undo("Add Mirror Modifier");
+            if let Some(o) = app.scene.selected_mut() {
+                o.modifiers.push(forgemesh_core::scene::ModifierEntry {
+                    kind: forgemesh_core::scene::ModifierKind::Mirror(0), enabled: true,
+                });
+                Ok("Added Live Mirror X Modifier".into())
+            } else { Err("No object selected".into()) }
+        }
+        "mod_stack_add_array" => {
+            app.scene.push_undo("Add Array Modifier");
+            if let Some(o) = app.scene.selected_mut() {
+                o.modifiers.push(forgemesh_core::scene::ModifierEntry {
+                    kind: forgemesh_core::scene::ModifierKind::ArrayLinear(3, 2.2), enabled: true,
+                });
+                Ok("Added Live Array 3x Modifier".into())
+            } else { Err("No object selected".into()) }
+        }
+        "mod_stack_add_bevel" => {
+            app.scene.push_undo("Add Bevel Modifier");
+            if let Some(o) = app.scene.selected_mut() {
+                o.modifiers.push(forgemesh_core::scene::ModifierEntry {
+                    kind: forgemesh_core::scene::ModifierKind::Bevel(0.14), enabled: true,
+                });
+                Ok("Added Live Bevel Modifier".into())
+            } else { Err("No object selected".into()) }
+        }
+
+        // Procedural PBR Shaders & Emission (v3.0.0)
+        "mat_shader_cycle" => {
+            if let Some(o) = app.scene.selected_mut() {
+                o.material.shader = o.material.shader.next();
+                Ok(format!("Shader: {}", o.material.shader.as_str()))
+            } else { Err("No object selected".into()) }
+        }
+        "mat_scale_up" => {
+            if let Some(o) = app.scene.selected_mut() {
+                o.material.shader_scale = (o.material.shader_scale + 1.0).min(20.0);
+                Ok(format!("Shader Scale: {:.1}", o.material.shader_scale))
+            } else { Err("No object selected".into()) }
+        }
+        "mat_scale_down" => {
+            if let Some(o) = app.scene.selected_mut() {
+                o.material.shader_scale = (o.material.shader_scale - 1.0).max(1.0);
+                Ok(format!("Shader Scale: {:.1}", o.material.shader_scale))
+            } else { Err("No object selected".into()) }
+        }
+        "mat_emission_toggle" => {
+            if let Some(o) = app.scene.selected_mut() {
+                let on = o.material.emissive.r > 0.01 || o.material.emissive.g > 0.01 || o.material.emissive.b > 0.01;
+                o.material.emissive = if on { Color::rgb(0.0, 0.0, 0.0) } else { o.material.base_color };
+                Ok(if on { "Emission: OFF".into() } else { "Emission: ON".into() })
+            } else { Err("No object selected".into()) }
+        }
+
+        // Shape Keys / Morph Targets (v3.0.0)
+        "shapekey_add_inflate" => {
+            app.scene.push_undo("Add Inflate Shape Key");
+            if let Some(o) = app.scene.selected_mut() {
+                let normals = o.mesh.compute_vertex_normals();
+                let deltas: Vec<Vec3> = normals.iter().map(|&n| n * 0.35).collect();
+                o.shape_keys.push(forgemesh_core::scene::ShapeKey { name: "Inflate".into(), deltas, weight: 0.6 });
+                Ok("Added Shape Key: Inflate".into())
+            } else { Err("No object selected".into()) }
+        }
+        "shapekey_add_twist" => {
+            app.scene.push_undo("Add Twist Shape Key");
+            if let Some(o) = app.scene.selected_mut() {
+                let deltas: Vec<Vec3> = o.mesh.vertices.iter().map(|&v| {
+                    let a = v.y * 0.75;
+                    let nx = v.x * a.cos() - v.z * a.sin();
+                    let nz = v.x * a.sin() + v.z * a.cos();
+                    Vec3::new(nx - v.x, 0.0, nz - v.z)
+                }).collect();
+                o.shape_keys.push(forgemesh_core::scene::ShapeKey { name: "Twist".into(), deltas, weight: 0.6 });
+                Ok("Added Shape Key: Twist".into())
+            } else { Err("No object selected".into()) }
+        }
+        "shapekey_add_taper" => {
+            app.scene.push_undo("Add Taper Shape Key");
+            if let Some(o) = app.scene.selected_mut() {
+                let deltas: Vec<Vec3> = o.mesh.vertices.iter().map(|&v| {
+                    let s = (1.0 - v.y * 0.35).clamp(0.2, 1.8);
+                    Vec3::new(v.x * s - v.x, 0.0, v.z * s - v.z)
+                }).collect();
+                o.shape_keys.push(forgemesh_core::scene::ShapeKey { name: "Taper".into(), deltas, weight: 0.6 });
+                Ok("Added Shape Key: Taper".into())
+            } else { Err("No object selected".into()) }
+        }
+
+        // Analytical 2-Bone IK Solver (v3.0.0)
+        "bone_ik_reach" => {
+            app.scene.push_undo("2-Bone IK Solve");
+            let cyc = app.ik_cycle % 3;
+            app.ik_cycle = app.ik_cycle.wrapping_add(1);
+            let sel_b = app.selected_bone;
+            if let Some(o) = app.scene.selected_mut() {
+                if o.skeleton.bones.len() < 2 {
+                    Err("Need 2+ bones for IK".into())
+                } else {
+                    let tip = sel_b.filter(|&i| i < o.skeleton.bones.len()).unwrap_or(o.skeleton.bones.len() - 1);
+                    let base_tail = o.skeleton.bones[tip].rest_tail;
+                    let offset = match cyc {
+                        0 => Vec3::new(0.45, -0.25, 0.55),
+                        1 => Vec3::new(-0.45, -0.20, 0.50),
+                        _ => Vec3::new(0.0, -0.35, 0.65),
+                    };
+                    o.skeleton.solve_2bone_ik(tip, base_tail + offset);
+                    Ok(format!("2-Bone IK Solved (Pose {})", cyc + 1))
+                }
+            } else { Err("No object selected".into()) }
+        }
+
+        other if other.starts_with("mod_stack_toggle:") => {
+            if let Ok(idx) = other["mod_stack_toggle:".len()..].parse::<usize>() {
+                if let Some(o) = app.scene.selected_mut() {
+                    if let Some(m) = o.modifiers.get_mut(idx) {
+                        m.enabled = !m.enabled;
+                        Ok(format!("{}: {}", m.kind.label(), if m.enabled { "ON" } else { "OFF" }))
+                    } else { Err("Invalid modifier index".into()) }
+                } else { Err("No object selected".into()) }
+            } else { Err("Bad modifier index".into()) }
+        }
+        other if other.starts_with("mod_stack_up:") => {
+            if let Ok(idx) = other["mod_stack_up:".len()..].parse::<usize>() {
+                if let Some(o) = app.scene.selected_mut() {
+                    if idx > 0 && idx < o.modifiers.len() {
+                        o.modifiers.swap(idx, idx - 1);
+                        Ok("Moved Modifier Up".into())
+                    } else { Ok("Already at top".into()) }
+                } else { Err("No object selected".into()) }
+            } else { Err("Bad modifier index".into()) }
+        }
+        other if other.starts_with("mod_stack_apply:") => {
+            if let Ok(idx) = other["mod_stack_apply:".len()..].parse::<usize>() {
+                app.scene.push_undo("Apply Modifier");
+                if let Some(o) = app.scene.selected_mut() {
+                    if idx < o.modifiers.len() {
+                        let entry = o.modifiers.remove(idx);
+                        o.mesh = entry.kind.apply(&o.mesh);
+                        o.shape_keys.clear();
+                        Ok(format!("Applied {}", entry.kind.label()))
+                    } else { Err("Invalid modifier index".into()) }
+                } else { Err("No object selected".into()) }
+            } else { Err("Bad modifier index".into()) }
+        }
+        other if other.starts_with("mod_stack_remove:") => {
+            if let Ok(idx) = other["mod_stack_remove:".len()..].parse::<usize>() {
+                app.scene.push_undo("Remove Modifier");
+                if let Some(o) = app.scene.selected_mut() {
+                    if idx < o.modifiers.len() {
+                        let entry = o.modifiers.remove(idx);
+                        Ok(format!("Removed {}", entry.kind.label()))
+                    } else { Err("Invalid modifier index".into()) }
+                } else { Err("No object selected".into()) }
+            } else { Err("Bad modifier index".into()) }
+        }
+        other if other.starts_with("shapekey_weight:") => {
+            let parts: Vec<&str> = other["shapekey_weight:".len()..].split(':').collect();
+            if parts.len() == 2 {
+                if let (Ok(idx), Ok(w)) = (parts[0].parse::<usize>(), parts[1].parse::<f32>()) {
+                    if let Some(o) = app.scene.selected_mut() {
+                        if let Some(sk) = o.shape_keys.get_mut(idx) {
+                            sk.weight = w.clamp(0.0, 1.0);
+                            Ok(format!("{}: {:.2}", sk.name, sk.weight))
+                        } else { Err("Invalid shape key".into()) }
+                    } else { Err("No object selected".into()) }
+                } else { Err("Bad shape key args".into()) }
+            } else { Err("Bad shape key format".into()) }
+        }
+        other if other.starts_with("shapekey_remove:") => {
+            if let Ok(idx) = other["shapekey_remove:".len()..].parse::<usize>() {
+                app.scene.push_undo("Remove Shape Key");
+                if let Some(o) = app.scene.selected_mut() {
+                    if idx < o.shape_keys.len() {
+                        let sk = o.shape_keys.remove(idx);
+                        Ok(format!("Removed Shape Key: {}", sk.name))
+                    } else { Err("Invalid shape key".into()) }
+                } else { Err("No object selected".into()) }
+            } else { Err("Bad shape key index".into()) }
+        }
+        _ => Err(format!("Unknown action: {}", id)),
+    };
+
+    app.rebuild_buffers();
+    let msg = match res { Ok(s) => s, Err(e) => format!("ERR: {}", e) };
+    CString::new(msg).unwrap().into_raw()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn forgemesh_import_obj(data: *const u8, len: usize) -> *mut c_char {
+    if data.is_null() || len == 0 { return CString::new("ERR: Empty OBJ").unwrap().into_raw(); }
+    let bytes = slice::from_raw_parts(data, len);
+    let text = String::from_utf8_lossy(bytes);
+    let mut app = state().lock().unwrap();
+    let msg = match io::import_obj(&text) {
+        Ok(mesh) => {
+            let tris = mesh.triangulate().len();
+            app.scene.push_undo("Import OBJ");
+            app.scene.add_object("Imported_OBJ", mesh);
+            app.clear_sub_selection();
+            app.rebuild_buffers();
+            format!("Loaded OBJ ({} tris)", tris)
+        }
+        Err(e) => format!("ERR: {}", e),
+    };
+    CString::new(msg).unwrap().into_raw()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn forgemesh_copy_vertices(dst: *mut f32, cap: usize) -> usize {
+    let app = state().lock().unwrap();
+    let n = app.last_vertex_buf.len().min(cap);
+    if !dst.is_null() && n > 0 { std::ptr::copy_nonoverlapping(app.last_vertex_buf.as_ptr(), dst, n); }
+    app.last_vertex_buf.len()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn forgemesh_copy_wireframe(dst: *mut f32, cap: usize) -> usize {
+    let app = state().lock().unwrap();
+    let n = app.last_wire_buf.len().min(cap);
+    if !dst.is_null() && n > 0 { std::ptr::copy_nonoverlapping(app.last_wire_buf.as_ptr(), dst, n); }
+    app.last_wire_buf.len()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn forgemesh_copy_sel_overlay(dst: *mut f32, cap: usize) -> usize {
+    let app = state().lock().unwrap();
+    let n = app.last_sel_overlay_buf.len().min(cap);
+    if !dst.is_null() && n > 0 { std::ptr::copy_nonoverlapping(app.last_sel_overlay_buf.as_ptr(), dst, n); }
+    app.last_sel_overlay_buf.len()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn forgemesh_copy_edit_points(dst: *mut f32, cap: usize) -> usize {
+    let app = state().lock().unwrap();
+    let n = app.last_edit_points_buf.len().min(cap);
+    if !dst.is_null() && n > 0 { std::ptr::copy_nonoverlapping(app.last_edit_points_buf.as_ptr(), dst, n); }
+    app.last_edit_points_buf.len()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn forgemesh_copy_gizmo(dst: *mut f32, cap: usize) -> usize {
+    let app = state().lock().unwrap();
+    let n = app.last_gizmo_buf.len().min(cap);
+    if !dst.is_null() && n > 0 { std::ptr::copy_nonoverlapping(app.last_gizmo_buf.as_ptr(), dst, n); }
+    app.last_gizmo_buf.len()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn forgemesh_copy_export(dst: *mut u8, cap: usize) -> usize {
+    let app = state().lock().unwrap();
+    let n = app.last_export_buf.len().min(cap);
+    if !dst.is_null() && n > 0 { std::ptr::copy_nonoverlapping(app.last_export_buf.as_ptr(), dst, n); }
+    app.last_export_buf.len()
+}
+
+#[no_mangle]
+pub extern "C" fn forgemesh_dock_tools_json() -> *mut c_char {
+    let app = state().lock().unwrap();
+    let tools: &[(&str, &str)] = match app.workspace_mode.as_str() {
+        "object" => &[
+            ("select", "Select"), ("move", "Move"), ("rotate", "Rotate"), ("scale", "Scale"),
+            ("knife", "Knife"), ("duplicate", "Dup"), ("join_all", "Join"), ("toggle_shade", "Shade"), ("delete_obj", "Delete"),
+        ],
+        "edit" => &[
+            ("sub_vert", "Vert"), ("sub_edge", "Edge"), ("sub_face", "Face"), ("select_all", "All"),
+            ("move", "Move"), ("scale", "Scale"), ("knife", "Knife"),
+            ("extrude", "Extrude"), ("inset", "Inset"), ("bevel", "Bevel"), ("loop_cut", "LoopCut"),
+            ("subdivide", "Subdiv"), ("poke", "Poke"), ("triangulate", "Triang"), ("smooth", "Smooth"),
+            ("deform_twist", "Twist"), ("deform_taper", "Taper"), ("deform_bend", "Bend"),
+            ("flip_normals", "FlipN"), ("delete_face", "DelFace"),
+        ],
+        "sculpt" => &[
+            ("brush_clay", "Clay"), ("brush_inflate", "Inflate"), ("brush_grab", "Grab"),
+            ("brush_smooth", "Smooth"), ("brush_flatten", "Flatten"), ("brush_crease", "Crease"),
+            ("toggle_sym_x", "Sym X"), ("brush_size_down", "Size-"), ("brush_size_up", "Size+"), ("sculpt_remesh", "Remesh"),
+        ],
+        "voxel" => &[
+            ("voxel_add", "Place"), ("voxel_remove", "Erase"), ("stud_brick", "Stud 2x4"),
+        ],
+        "paint" => &[
+            ("paint_white", "White"), ("paint_silver", "Silver"), ("paint_charcoal", "Dark"),
+            ("paint_red", "Crimson"), ("paint_teal", "Teal"), ("paint_gold", "Gold"), ("paint_fill", "Fill"),
+        ],
+        "animate" => &[
+            ("select", "Select"), ("move", "Move"), ("rotate", "Rotate"), ("scale", "Scale"),
+            ("duplicate", "Dup"), ("toggle_shade", "Shade"), ("delete_obj", "Delete"),
+        ],
+        "rig" => &[
+            ("bone_select", "Select"), ("bone_place", "Place"), ("bone_extrude", "Extrude"),
+            ("move", "MoveTip"), ("rotate", "Pose"), ("bone_subdiv", "Subdiv"),
+            ("bone_mirror", "Sym X"), ("bone_ik_reach", "IK"), ("bone_bind", "Bind"), ("bone_humanoid", "Human"),
+            ("bone_reset_pose", "Reset"), ("bone_delete", "Del"),
+        ],
+        "uv" => &[
+            ("uv_smart", "Smart"), ("uv_planar", "Planar"), ("uv_cyl", "Cyl"),
+            ("uv_sphere", "Sphere"), ("uv_rot_90", "Rot90"), ("uv_flip_u", "FlipU"),
+            ("uv_pack", "Pack"), ("uv_checker", "Check"),
+            ("retopo_decimate", "Decim"), ("retopo_quad", "Quads"),
+            ("retopo_remesh", "Remesh"), ("retopo_relax", "Relax"), ("retopo_weld", "Weld"),
+        ],
+        "render" => &[
+            ("render_snap", "Render"), ("render_quad", "4-View"),
+            ("render_res_cycle", "Res"), ("render_bg_toggle", "Alpha"),
+            ("render_clay_toggle", "Clay"), ("light_env_cycle", "HDRI"),
+            ("export_glb", "GLB"), ("export_fbx", "FBX"), ("export_usda", "USD"),
+        ],
+        _ => &[("select", "Select")],
+    };
+    let active = &app.active_tool;
+    let sub = &app.sub_select_mode;
+    let items: Vec<String> = tools
+        .iter()
+        .map(|(id, label)| {
+            if *id == "knife" && active.as_str() == "knife" && app.knife_strokes.iter().any(|(pts, _)| pts.len() >= 2) {
+                return r#"{"id":"knife_confirm","label":"Cut ✓","active":true}"#.to_string();
+            }
+            let is_act = *id == active.as_str()
+                || (*id == "sub_vert" && sub == "vert")
+                || (*id == "sub_edge" && sub == "edge")
+                || (*id == "sub_face" && sub == "face")
+                || (*id == "toggle_sym_x" && app.symmetry_x)
+                || (*id == "rig_play" && app.anim_playing)
+                || (*id == "anim_auto_key" && app.scene.timeline.auto_key)
+                || (*id == "anim_onion" && app.scene.timeline.onion_skin)
+                || (*id == "render_bg_toggle" && app.scene.render_settings.transparent_bg)
+                || (*id == "render_clay_toggle" && app.scene.render_settings.clay_pass)
+                || (*id == "uv_checker" && app.uv_checker);
+            format!(r#"{{"id":"{}","label":"{}","active":{}}}"#, id, label, is_act)
+        })
+        .collect();
+    CString::new(format!("[{}]", items.join(","))).unwrap().into_raw()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn forgemesh_free_string(ptr: *mut c_char) {
+    if !ptr.is_null() { let _ = CString::from_raw(ptr); }
+}
+
+// ========================== GAUNTLET INTEGRATION TESTS ==========================
+
+// ========================== WGPU NATIVE SURFACE C-ABI ==========================
+
+#[no_mangle]
+pub extern "C" fn forgemesh_wgpu_surface_create(native_window: *mut c_void, width: i32, height: i32) -> i32 {
+    if native_window.is_null() { return 0; }
+    let mut slot = renderer_slot().lock().unwrap();
+    // Drop any previous surface cleanly before creating new one
+    *slot = None;
+    match WgpuRendererHost::create(native_window, width.max(1) as u32, height.max(1) as u32) {
+        Ok(host) => {
+            *slot = Some(host);
+            1
+        }
+        Err(_) => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn forgemesh_wgpu_surface_resize(width: i32, height: i32) {
+    let mut slot = renderer_slot().lock().unwrap();
+    if let Some(ref mut host) = *slot {
+        host.resize(width.max(1) as u32, height.max(1) as u32);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn forgemesh_wgpu_surface_destroy() {
+    let mut slot = renderer_slot().lock().unwrap();
+    *slot = None;
+}
+
+#[no_mangle]
+pub extern "C" fn forgemesh_wgpu_set_wireframe(enabled: i32) {
+    let mut app = state().lock().unwrap();
+    app.wireframe_overlay = enabled != 0;
+}
+
+#[no_mangle]
+pub extern "C" fn forgemesh_wgpu_backend_info() -> *mut c_char {
+    let slot = renderer_slot().lock().unwrap();
+    let label = slot
+        .as_ref()
+        .map(|h| h.renderer.backend_label.clone())
+        .unwrap_or_else(|| "wgpu (initializing)".to_string());
+    CString::new(label).unwrap().into_raw()
+}
+
+#[no_mangle]
+pub extern "C" fn forgemesh_wgpu_render_frame(dt_sec: f32) -> i32 {
+    let mut slot = renderer_slot().lock().unwrap();
+    let host = match slot.as_mut() {
+        Some(h) => h,
+        None => return 0,
+    };
+
+    let aspect = host.aspect();
+    let (vp, eye, shading_mode, wire_ov, show_grid, env_preset, env_params, l_pos, l_col, needs_upload, gen, mesh_b, wire_b, sel_b, pts_b, gz_b) = {
+        let mut app = state().lock().unwrap();
+        if app.anim_playing {
+            let dt = dt_sec.clamp(0.0, 0.1);
+            let fps = app.scene.timeline.fps.max(1.0);
+            let start = app.scene.timeline.start_frame as f32;
+            let end = app.scene.timeline.end_frame as f32;
+            let mut next_frame = app.scene.timeline.current_frame + dt * fps;
+            if next_frame > end {
+                if app.scene.timeline.loop_playback {
+                    next_frame = start + (next_frame - end);
+                } else {
+                    next_frame = end;
+                    app.anim_playing = false;
+                }
+            }
+            app.evaluate_timeline_frame(next_frame);
+            app.rebuild_buffers();
+        }
+        let vp_m = app.camera.view_proj(aspect).m;
+        let eye_v = app.camera.eye();
+        let l = &app.scene.lighting;
+        let env_p = [l.exposure, l.ibl_strength, l.ao_strength, app.anim_time];
+        let mut l_pos = [[0.0f32; 4]; 4];
+        let mut l_col = [[0.0f32; 4]; 4];
+        let az = l.sun_azimuth_deg.to_radians();
+        let (sa, ca) = (az.sin(), az.cos());
+        for (i, li) in l.lights.iter().take(4).enumerate() {
+            if !li.enabled { continue; }
+            let mut p = li.position;
+            if li.kind == LightKind::Sun {
+                let rx = p.x * ca - p.z * sa;
+                let rz = p.x * sa + p.z * ca;
+                p = Vec3::new(rx, p.y, rz);
+            }
+            l_pos[i] = [p.x, p.y, p.z, li.kind.as_f32()];
+            l_col[i] = [li.color[0], li.color[1], li.color[2], li.intensity];
+        }
+        let s_grid = app.scene.render_settings.show_grid;
+        let ep = l.env_preset as u32;
+        let needs = host.renderer.last_generation != app.scene_generation;
+        if needs {
+            (
+                vp_m, [eye_v.x, eye_v.y, eye_v.z], app.shading_mode, app.wireframe_overlay,
+                s_grid, ep, env_p, l_pos, l_col, true, app.scene_generation,
+                app.last_vertex_buf.clone(), app.last_wire_buf.clone(),
+                app.last_sel_overlay_buf.clone(), app.last_edit_points_buf.clone(),
+                app.last_gizmo_buf.clone(),
+            )
+        } else {
+            (
+                vp_m, [eye_v.x, eye_v.y, eye_v.z], app.shading_mode, app.wireframe_overlay,
+                s_grid, ep, env_p, l_pos, l_col, false, app.scene_generation,
+                Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+            )
+        }
+    };
+
+    if needs_upload {
+        host.upload_geometry(gen, &mesh_b, &wire_b, &sel_b, &pts_b, &gz_b);
+    }
+    host.render(vp, eye, shading_mode, wire_ov, show_grid, env_preset, env_params, l_pos, l_col)
+}
+
+#[cfg(test)]
+mod gauntlet_tests {
+    use super::*;
+
+    fn run_action(id: &str) -> String {
+        let c = CString::new(id).unwrap();
+        unsafe {
+            let ptr = forgemesh_dispatch_action(c.as_ptr());
+            let s = CStr::from_ptr(ptr).to_str().unwrap().to_string();
+            forgemesh_free_string(ptr);
+            s
+        }
+    }
+
+    fn get_hierarchy() -> String {
+        unsafe {
+            let ptr = forgemesh_scene_hierarchy_json();
+            let s = CStr::from_ptr(ptr).to_str().unwrap().to_string();
+            forgemesh_free_string(ptr);
+            s
+        }
+    }
+
+    fn get_timeline() -> String {
+        unsafe {
+            let ptr = forgemesh_timeline_json();
+            let s = CStr::from_ptr(ptr).to_str().unwrap().to_string();
+            forgemesh_free_string(ptr);
+            s
+        }
+    }
+
+    #[test]
+    fn gauntlet_full_studio_end_to_end() {
+        // 1. Default Cube boot & Explorer JSON
+        assert!(forgemesh_init() >= 1);
+        let msg = run_action("new_default_cube");
+        assert!(msg.contains("Default Cube"), "msg={}", msg);
+        let hier = get_hierarchy();
+        assert!(hier.contains(r#""name":"Cube""#), "hier={}", hier);
+        assert!(hier.contains(r#""verts":8"#), "hier={}", hier);
+        assert!(hier.contains(r#""faces":6"#), "hier={}", hier);
+
+        let vlen = unsafe { forgemesh_copy_vertices(std::ptr::null_mut(), 0) };
+        assert!(vlen >= 36 * 12 && vlen % 12 == 0, "vlen={}", vlen);
+
+        // 2. Explorer select, rename, visibility, transform, material
+        let add_msg = run_action("add_monkey");
+        assert!(!add_msg.starts_with("ERR"), "{}", add_msg);
+        let hier2 = get_hierarchy();
+        assert!(hier2.contains("Suzanne"), "hier2={}", hier2);
+        assert_eq!(forgemesh_select_object(1), 1);
+        let rename_c = CString::new("Hero_Cube").unwrap();
+        assert_eq!(unsafe { forgemesh_rename_object(1, rename_c.as_ptr()) }, 1);
+        assert_eq!(forgemesh_toggle_visibility(1), 0);
+        assert_eq!(forgemesh_toggle_visibility(1), 1);
+        assert_eq!(forgemesh_set_transform(1, 1.5, 0.5, -0.5, 15.0, 30.0, 0.0, 1.2, 1.2, 1.2), 1);
+        assert_eq!(forgemesh_set_material(1, 0.9, 0.4, 0.2, 0.85, 0.22), 1);
+        let hier3 = get_hierarchy();
+        assert!(hier3.contains("Hero_Cube"), "hier3={}", hier3);
+        assert!(hier3.contains("0.850"), "metallic missing in {}", hier3);
+
+        // 3. Edit Mode real per-face selection + targeted Extrude + Inset + Delete Face
+        run_action("new_default_cube");
+        run_action("mode_edit");
+        forgemesh_viewport_touch(0, 0.0, 0.0, 0.0, 0.0, 1.77);
+        let hier_edit = get_hierarchy();
+        assert!(hier_edit.contains(r#""sel_faces":1"#), "face pick failed: {}", hier_edit);
+        let ext = run_action("extrude");
+        assert!(ext.contains("Extruded 1 face"), "ext={}", ext);
+        let ins = run_action("inset");
+        assert!(ins.contains("Inset 1 face"), "ins={}", ins);
+        let del_f = run_action("delete_face");
+        assert!(del_f.contains("Deleted 1 face"), "del_f={}", del_f);
+
+        // 4. Edit Mode Vertex Select + Select All
+        run_action("sub_vert");
+        let sel_all = run_action("select_all");
+        assert!(sel_all.contains("Selected All"), "sel_all={}", sel_all);
+        let pts_len = unsafe { forgemesh_copy_edit_points(std::ptr::null_mut(), 0) };
+        assert!(pts_len > 0 && pts_len % 6 == 0, "edit points len={}", pts_len);
+
+        // 5. Film Animator Editor + Real Animated GLB / FBX / USDA Export
+        run_action("new_default_cube");
+        run_action("mode_animate");
+        assert_eq!(forgemesh_set_frame(1.0), 1);
+        assert!(!run_action("anim_key_insert").starts_with("ERR"));
+        assert!(!run_action("anim_cam_key").starts_with("ERR"));
+        assert_eq!(forgemesh_set_frame(48.0), 48);
+        assert_eq!(forgemesh_set_transform(1, 2.4, 1.5, 0.0, 0.0, 180.0, 0.0, 1.4, 1.4, 1.4), 1);
+        assert!(!run_action("anim_key_insert").starts_with("ERR"));
+        assert!(!run_action("anim_onion").starts_with("ERR"));
+        // Scrub to midpoint F24 -> interpolated position should be near x=1.2
+        assert_eq!(forgemesh_set_frame(24.0), 24);
+        let tl_json = get_timeline();
+        assert!(tl_json.contains(r#""obj_keys":[1,48]"#), "tl={}", tl_json);
+        assert!(tl_json.contains(r#""onion_skin":true"#), "tl={}", tl_json);
+
+        // Verify Animated GLB contains real glTF 2.0 "animations" chunk
+        let glb_msg = run_action("export_glb");
+        assert!(glb_msg.contains("1 anim"), "glb_msg={}", glb_msg);
+        let glb_len = unsafe { forgemesh_copy_export(std::ptr::null_mut(), 0) };
+        let mut glb = vec![0u8; glb_len];
+        unsafe { forgemesh_copy_export(glb.as_mut_ptr(), glb_len); }
+        assert!(glb.len() > 64 && &glb[0..4] == b"glTF", "Invalid GLB header");
+        let glb_str = String::from_utf8_lossy(&glb);
+        assert!(glb_str.contains(r#""animations""#) && glb_str.contains(r#""translation""#), "Missing glTF animations");
+
+        // Verify Animated FBX 7.4 contains AnimationStack + AnimationCurve + KeyValueFloat
+        let fbx_msg = run_action("export_fbx");
+        assert!(fbx_msg.contains("1 anim"), "fbx_msg={}", fbx_msg);
+        let fbx_len = unsafe { forgemesh_copy_export(std::ptr::null_mut(), 0) };
+        let mut fbx = vec![0u8; fbx_len];
+        unsafe { forgemesh_copy_export(fbx.as_mut_ptr(), fbx_len); }
+        let fbx_str = String::from_utf8_lossy(&fbx);
+        assert!(fbx_str.contains("AnimationStack") && fbx_str.contains("AnimationCurve:") && fbx_str.contains("KeyValueFloat"), "Missing FBX animation curves");
+
+        // Verify Animated USD (.usda) contains timeSamples
+        let usd_msg = run_action("export_usda");
+        assert!(usd_msg.contains("1 anim"), "usd_msg={}", usd_msg);
+        let usd_len = unsafe { forgemesh_copy_export(std::ptr::null_mut(), 0) };
+        let mut usd = vec![0u8; usd_len];
+        unsafe { forgemesh_copy_export(usd.as_mut_ptr(), usd_len); }
+        let usd_str = String::from_utf8_lossy(&usd);
+        assert!(usd_str.contains("#usda 1.0") && usd_str.contains("timeSamples"), "Missing USD timeSamples");
+
+        // Verify Quick Film Presets & playback tick
+        assert!(!run_action("anim_preset_bounce").starts_with("ERR"));
+        assert_eq!(forgemesh_tick(0.05), 1);
+        assert!(!run_action("anim_stop").starts_with("ERR"));
+
+        // 6. All 13 Add Primitives + Modifiers + Exports + All 8 Workspace Modes
+        for prim in [
+            "add_plane", "add_cube", "add_circle", "add_uv_sphere", "add_icosphere", "add_cylinder", "add_cone",
+            "add_torus", "add_grid", "add_monkey", "stud_brick", "cad_gear", "cad_tube",
+        ] {
+            let r = run_action(prim);
+            assert!(!r.starts_with("ERR"), "prim {} failed: {}", prim, r);
+        }
+        for mode in ["mode_object", "mode_edit", "mode_sculpt", "mode_voxel", "mode_paint", "mode_animate", "mode_rig", "mode_render", "mode_uv"] {
+            run_action(mode);
+            let dock = unsafe {
+                let p = forgemesh_dock_tools_json();
+                let s = CStr::from_ptr(p).to_str().unwrap().to_string();
+                forgemesh_free_string(p);
+                s
+            };
+            assert!(dock.starts_with('[') && dock.ends_with(']') && dock.len() > 10, "dock for {}: {}", mode, dock);
+        }
+    }
+}
