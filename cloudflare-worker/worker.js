@@ -56,16 +56,59 @@ const DEFAULT_OFFLINE_TOOLS = [
   },
   {
     name: "add_primitive",
-    description: "Add a 3D primitive mesh to the scene.",
+    description: "Add a 3D primitive mesh to the scene with optional inline name, transform, and PBR material.",
     inputSchema: {
       type: "object",
       properties: {
         type: {
           type: "string",
-          description: "cube, sphere, cylinder, cone, torus, plane, icosphere, monkey, capsule, gear",
+          description: "cube, sphere, cylinder, cone, torus, plane, circle, icosphere, grid, monkey, gear, tube, stud_brick",
         },
+        name: { type: "string" },
+        px: { type: "number" }, py: { type: "number" }, pz: { type: "number" },
+        rx: { type: "number" }, ry: { type: "number" }, rz: { type: "number" },
+        sx: { type: "number" }, sy: { type: "number" }, sz: { type: "number" },
+        r: { type: "number" }, g: { type: "number" }, b: { type: "number" },
+        metallic: { type: "number" }, roughness: { type: "number" },
+        smooth: { type: "boolean" },
       },
     },
+  },
+  {
+    name: "create_mesh",
+    description: "Natively construct a custom 3D mesh inside ForgeMesh Studio from JSON vertices and 0-based face indices with optional PBR material.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        vertices: { type: "array", description: "Array of [x, y, z] points" },
+        faces: { type: "array", description: "Array of [i, j, k] 0-based indices" },
+        r: { type: "number" }, g: { type: "number" }, b: { type: "number" },
+        metallic: { type: "number" }, roughness: { type: "number" },
+        smooth: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "create_loft",
+    description: "Natively loft a closed 3D mesh inside ForgeMesh Studio from cross-section rings with optional PBR material.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        rings: { type: "array", description: "Array of cross-section rings of [x, y, z] points" },
+        cap_start: { type: "boolean" },
+        cap_end: { type: "boolean" },
+        r: { type: "number" }, g: { type: "number" }, b: { type: "number" },
+        metallic: { type: "number" }, roughness: { type: "number" },
+        smooth: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "clear_scene",
+    description: "Remove all objects from the current 3D scene.",
+    inputSchema: { type: "object", properties: {} },
   },
   {
     name: "select_object",
