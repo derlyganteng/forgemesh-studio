@@ -51,7 +51,7 @@ public final class McpBridgeService {
 
     public static final String DEFAULT_WORKER_BASE = "https://forgemesh-studio.od8684688.workers.dev";
     public static final int LOCAL_MCP_PORT = 8765;
-    public static final String APP_VERSION = "4.5.0";
+    public static final String APP_VERSION = "4.6.0";
     private static final String[] PROTOCOL_VERSIONS = { "2025-06-18", "2025-03-26", "2024-11-05" };
     private static final long CLIENT_IDLE_MS = 10L * 60L * 1000L;
     private static final long REGISTER_REFRESH_MS = 15L * 60L * 1000L;
@@ -825,6 +825,15 @@ public final class McpBridgeService {
             case "set_parent": {
                 return execNativeJson("set_parent", args);
             }
+            case "add_camera": {
+                return execNativeJson("add_camera", args);
+            }
+            case "add_light": {
+                return execNativeJson("add_light", args);
+            }
+            case "set_camera_pov": {
+                return execNativeJson("set_camera_pov", args);
+            }
 
             // ---------- 3. OBJECT & POLY EDITING ----------
             case "edit_object": {
@@ -1461,6 +1470,33 @@ public final class McpBridgeService {
             new JSONObject()
                 .put("id", prop("integer", "Child object ID (defaults to selected)"))
                 .put("parent_id", prop("integer", "Parent object ID (0 or omit to unparent)"))));
+        tools.put(toolDef("add_camera",
+            "Spawn a real movable, parentable, and keyframe-animatable Camera object in the scene. Rendering (`render_snap` / `screenshot` single mode) renders directly from the active Camera object's POV.",
+            new JSONObject()
+                .put("name", prop("string", "Camera object name (default Camera)"))
+                .put("position", prop("array", "World position [x,y,z]"))
+                .put("rotation", prop("array", "Optional Euler rotation degrees [rx,ry,rz]"))
+                .put("look_at", prop("array", "Optional target point [x,y,z] to aim the camera at"))
+                .put("fov_deg", prop("number", "Vertical field of view in degrees 15..120 (default 45)"))
+                .put("set_active", prop("boolean", "Make this the active render camera (default true)"))
+                .put("parent_id", prop("integer", "Optional parent object ID"))));
+        tools.put(toolDef("add_light",
+            "Spawn a real movable, rotatable, parentable, and keyframe-animatable Light object (sun/point/spot/area) that dynamically drives both wgpu PBR viewport shading and software renders.",
+            new JSONObject()
+                .put("name", prop("string", "Light object name"))
+                .put("kind", prop("string", "sun, point, spot, or area (default point)"))
+                .put("position", prop("array", "World position [x,y,z]"))
+                .put("rotation", prop("array", "Optional Euler rotation degrees [rx,ry,rz]"))
+                .put("look_at", prop("array", "Optional target point [x,y,z]"))
+                .put("color", prop("array", "Light RGB color [r,g,b] in 0..1"))
+                .put("intensity", prop("number", "Light intensity 0..20 (default 2.4)"))
+                .put("parent_id", prop("integer", "Optional parent object ID"))));
+        tools.put(toolDef("set_camera_pov",
+            "Toggle Blender-style Camera POV viewport mode (Numpad 0), switch active Camera object by camera_id, or align the active Camera object to the current viewport view.",
+            new JSONObject()
+                .put("enabled", prop("boolean", "true = view through active Camera object POV; false = free orbit viewport"))
+                .put("camera_id", prop("integer", "Optional Camera object ID to make active"))
+                .put("align_to_view", prop("boolean", "If true, snaps the active Camera object to match the current viewport"))));
         tools.put(toolDef("modifier_stack",
             "Blender-style non-destructive Modifier Stack: add, apply, toggle, remove, clear, or list modifiers on an object.",
             new JSONObject()
