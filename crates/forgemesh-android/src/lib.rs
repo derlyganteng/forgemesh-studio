@@ -3452,11 +3452,8 @@ mod gauntlet_tests {
             };
             assert!(dock.starts_with('[') && dock.ends_with(']') && dock.len() > 10, "dock for {}: {}", mode, dock);
         }
-    }
 
-    #[test]
-    fn test_v4_blender_level_native_exec() {
-        forgemesh_init();
+        // 7. v4.0 Blender-level native_exec (Lathe, Sweep, 2D Extrude, Native Mesh, Modifier Stack, bmesh edit_elements, CSG Boolean, Exact Camera, Shaders)
         let r_lathe = native_exec::execute_json_command(r#"{"cmd":"create_lathe","name":"Vase","profile":[[0.0,0.0],[0.5,0.0],[0.6,0.4],[0.3,0.9],[0.45,1.2]],"segments":20,"shader":"marble","smooth_shaded":true}"#);
         assert!(r_lathe.contains(r#""ok":true"#) && r_lathe.contains(r#""name":"Vase""#), "lathe={}", r_lathe);
 
