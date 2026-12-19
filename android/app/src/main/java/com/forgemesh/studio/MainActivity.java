@@ -648,4 +648,654 @@ public class MainActivity extends Activity {
         // 4. Bottom-Right 2D Corner Resize Grip
         animCornerGrip = new View(this) {
             private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            {
+                p.setColor(Color.parseColor("#8C929C"));
+                p.setStrokeWidth(1.5f * getResources().getDisplayMetrics().density);
+                p.setStrokeCap(Paint.Cap.ROUND);
+            }
+            @Override
+            protected void onDraw(Canvas c) {
+                float w = getWidth();
+                float h = getHeight();
+                float pad = 5f * getResources().getDisplayMetrics().density;
+                for (int i = 0; i < 3; i++) {
+                    float off = (4f + i * 4.2f) * getResources().getDisplayMetrics().density;
+                    c.drawLine(w - pad - off, h - pad, w - pad, h - pad - off, p);
+                }
+            }
+        };
+        attachCornerResizeTouch(animCornerGrip);
+        win.addView(animCornerGrip, new FrameLayout.LayoutParams(
+            dp(26), dp(26), Gravity.BOTTOM | Gravity.END));
+
+        selectAnimatorSubTab(0);
+        return win;
+    }
+
+    private LinearLayout buildAnimatorTimelinePane() {
+        LinearLayout pane = new LinearLayout(this);
+        pane.setOrientation(LinearLayout.VERTICAL);
+
+        // Row 1: Pure Icon-First Transport + Keyframe/Camera/Onion/Curve/FPS Strip (micro-labels)
+        HorizontalScrollView rowScroll = new HorizontalScrollView(this);
+        rowScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+
+        row.addView(makeIconMicroBtn("anim_key_prev", "Prev", () -> dispatchAndNotify("anim_key_prev"), null, null));
+        row.addView(makeIconMicroBtn("anim_play", "Play", () -> dispatchAndNotify("anim_play"),
+            iv -> tlPlayIcon = iv, tv -> tlPlayLbl = tv));
+        row.addView(makeIconMicroBtn("anim_stop", "Stop", () -> dispatchAndNotify("anim_stop"), null, null));
+        row.addView(makeIconMicroBtn("anim_key_next", "Next", () -> dispatchAndNotify("anim_key_next"), null, null));
+        row.addView(makeSpacer(dp(4)));
+
+        tlFrameBadge = new TextView(this);
+        tlFrameBadge.setText("001/120");
+        tlFrameBadge.setTextSize(9.5f);
+        tlFrameBadge.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tlFrameBadge.setTextColor(Color.WHITE);
+        tlFrameBadge.setPadding(dp(7), dp(5), dp(7), dp(5));
+        GradientDrawable fbg = new GradientDrawable();
+        fbg.setColor(Color.parseColor("#141414"));
+        fbg.setCornerRadius(dp(6));
+        fbg.setStroke(dp(1), Color.parseColor("#4A4A4A"));
+        tlFrameBadge.setBackground(fbg);
+        row.addView(tlFrameBadge);
+        row.addView(makeSpacer(dp(4)));
+
+        row.addView(makeIconMicroBtn("anim_auto_key", "Rec", () -> dispatchAndNotify("anim_auto_key"),
+            iv -> tlRecIcon = iv, tv -> tlRecLbl = tv));
+        row.addView(makeIconMicroBtn("anim_key_insert", "+Key", () -> dispatchAndNotify("anim_key_insert"), null, null));
+        row.addView(makeIconMicroBtn("anim_key_delete", "-Key", () -> dispatchAndNotify("anim_key_delete"), null, null));
+        row.addView(makeIconMicroBtn("anim_cam_key", "Cam", () -> dispatchAndNotify("anim_cam_key"), null, null));
+        row.addView(makeIconMicroBtn("anim_cam_track", "Track", () -> dispatchAndNotify("anim_cam_track"),
+            iv -> tlCamTrackIcon = iv, tv -> tlCamTrackLbl = tv));
+        row.addView(makeIconMicroBtn("anim_onion", "Onion", () -> dispatchAndNotify("anim_onion"),
+            iv -> tlOnionIcon = iv, tv -> tlOnionLbl = tv));
+        row.addView(makeIconMicroBtn("anim_cycle_ease", "Bezier", () -> dispatchAndNotify("anim_cycle_ease"),
+            null, tv -> tlEaseLbl = tv));
+        row.addView(makeIconMicroBtn("fps", "24", () -> dispatchAndNotify("anim_cycle_fps"),
+            null, tv -> tlFpsLbl = tv));
+
+        rowScroll.addView(row);
+        pane.addView(rowScroll, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Row 2: Resizable Desktop Dopesheet Scrubber
+        timelineScrubber = new TimelineScrubberView(this);
+        timelineScrubber.setOnScrubListener(frame -> {
+            NativeBridge.setFrame((float) frame);
+            glView.reloadMesh();
+            refreshTimelineUi();
+        });
+        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        sLp.topMargin = dp(5);
+        pane.addView(timelineScrubber, sLp);
+
+        return pane;
+    }
+
+    private View buildAnimatorGraphPane() {
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout legend = new LinearLayout(this);
+        legend.setOrientation(LinearLayout.HORIZONTAL);
+        legend.setGravity(Gravity.CENTER_VERTICAL);
+        legend.setPadding(dp(2), 0, dp(2), dp(4));
+        TextView lbl = new TextView(this);
+        lbl.setText("F-Curves  X(Red)  Y(Green)  Z(Blue)");
+        lbl.setTextSize(10f);
+        lbl.setTextColor(0xFFA8B0BC);
+        legend.addView(lbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        legend.addView(makeMiniChip("+Key (I)", v -> dispatchAndNotify("anim_insert_key")));
+        wrap.addView(legend);
+
+        graphEditorView = new GraphEditorView(this);
+        graphEditorView.setAccentColor(cAccent());
+        graphEditorView.setOnScrubListener(f -> {
+            NativeBridge.setFrame((float) f);
+            glView.reloadMesh();
+            refreshTimelineUi();
+        });
+        wrap.addView(graphEditorView, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        return wrap;
+    }
+
+    private ScrollView buildAnimatorPresetsPane() {
+        ScrollView sv = new ScrollView(this);
+        sv.setVerticalScrollBarEnabled(false);
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+
+        // Motion Presets (Icon + 1-word label only)
+        LinearLayout presetRow = new LinearLayout(this);
+        presetRow.setOrientation(LinearLayout.HORIZONTAL);
+        presetRow.addView(makeIconTile("anim_preset_turntable", "360°",
+            () -> dispatchAndNotify("anim_preset_turntable")),
+            new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        presetRow.addView(makeSpacer(dp(6)));
+        presetRow.addView(makeIconTile("anim_preset_bounce", "Bounce",
+            () -> dispatchAndNotify("anim_preset_bounce")),
+            new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        presetRow.addView(makeSpacer(dp(6)));
+        presetRow.addView(makeIconTile("anim_preset_float", "Float",
+            () -> dispatchAndNotify("anim_preset_float")),
+            new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        col.addView(presetRow, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Animator Tools Row (Icons + micro-labels)
+        HorizontalScrollView toolsScroll = new HorizontalScrollView(this);
+        toolsScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout toolsRow = new LinearLayout(this);
+        toolsRow.setOrientation(LinearLayout.HORIZONTAL);
+        toolsRow.setGravity(Gravity.CENTER_VERTICAL);
+        toolsRow.setPadding(0, dp(6), 0, 0);
+
+        toolsRow.addView(makeIconMicroBtn("anim_key_insert", "+Key", () -> dispatchAndNotify("anim_key_insert"), null, null));
+        toolsRow.addView(makeIconMicroBtn("anim_key_delete", "-Key", () -> dispatchAndNotify("anim_key_delete"), null, null));
+        toolsRow.addView(makeIconMicroBtn("anim_cam_key", "Cam", () -> dispatchAndNotify("anim_cam_key"), null, null));
+        toolsRow.addView(makeIconMicroBtn("anim_auto_key", "Rec", () -> dispatchAndNotify("anim_auto_key"),
+            iv -> presetRecIcon = iv, tv -> presetRecLbl = tv));
+        toolsRow.addView(makeIconMicroBtn("anim_cam_track", "Track", () -> dispatchAndNotify("anim_cam_track"),
+            iv -> presetCamTrackIcon = iv, tv -> presetCamTrackLbl = tv));
+        toolsRow.addView(makeIconMicroBtn("anim_onion", "Onion", () -> dispatchAndNotify("anim_onion"),
+            iv -> presetOnionIcon = iv, tv -> presetOnionLbl = tv));
+        toolsRow.addView(makeIconMicroBtn("anim_cycle_ease", "Bezier", () -> dispatchAndNotify("anim_cycle_ease"),
+            null, tv -> presetEaseLbl = tv));
+        toolsRow.addView(makeIconMicroBtn("fps", "24", () -> dispatchAndNotify("anim_cycle_fps"),
+            null, tv -> presetFpsLbl = tv));
+
+        toolsScroll.addView(toolsRow);
+        col.addView(toolsScroll, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        sv.addView(col);
+        return sv;
+    }
+
+    private ScrollView buildAnimatorExportPane() {
+        ScrollView sv = new ScrollView(this);
+        sv.setVerticalScrollBarEnabled(false);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(0, dp(4), 0, 0);
+
+        row.addView(makeIconTile("export_glb", "GLB",
+            () -> saveExport("export_glb", activeProjectName + ".glb")),
+            new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(makeSpacer(dp(6)));
+        row.addView(makeIconTile("export_fbx", "FBX",
+            () -> saveExport("export_fbx", activeProjectName + ".fbx")),
+            new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(makeSpacer(dp(6)));
+        row.addView(makeIconTile("export_usda", "USD",
+            () -> saveExport("export_usda", activeProjectName + ".usda")),
+            new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(makeSpacer(dp(6)));
+        row.addView(makeIconTile("render_quad", "PNG",
+            () -> saveExport("render_quad", activeProjectName + "_4view.png")),
+            new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        sv.addView(row);
+        return sv;
+    }
+
+    private interface ViewRef<T> { void set(T v); }
+
+    private LinearLayout makeIconTile(String iconKey, String label, Runnable action) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setGravity(Gravity.CENTER);
+        card.setPadding(dp(6), dp(9), dp(6), dp(8));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor("#282A2E"));
+        bg.setCornerRadius(dp(8));
+        bg.setStroke(dp(1), Color.parseColor("#4D5058"));
+        card.setBackground(bg);
+
+        ImageView iv = new ImageView(this);
+        iv.setImageDrawable(new OutlineIconDrawable(this, iconKey, true));
+        card.addView(iv, new LinearLayout.LayoutParams(dp(22), dp(22)));
+
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextSize(9.5f);
+        tv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tv.setTextColor(Color.parseColor("#E6E8EC"));
+        tv.setSingleLine(true);
+        tv.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tLp.topMargin = dp(4);
+        card.addView(tv, tLp);
+
+        card.setOnClickListener(v -> action.run());
+        return card;
+    }
+
+    private LinearLayout makeIconMicroBtn(String iconKey, String label, Runnable action,
+                                          ViewRef<ImageView> iconOut, ViewRef<TextView> labelOut) {
+        LinearLayout ll = new LinearLayout(this);
+        ll.setOrientation(LinearLayout.VERTICAL);
+        ll.setGravity(Gravity.CENTER);
+        ll.setMinimumWidth(dp(34));
+        ll.setPadding(dp(5), dp(3), dp(5), dp(3));
+
+        ImageView iv = new ImageView(this);
+        iv.setImageDrawable(new OutlineIconDrawable(this, iconKey, Color.parseColor("#D4D8E0")));
+        ll.addView(iv, new LinearLayout.LayoutParams(dp(16), dp(16)));
+
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextSize(8f);
+        tv.setTypeface(Typeface.MONOSPACE);
+        tv.setTextColor(Color.parseColor("#A8AEB8"));
+        tv.setSingleLine(true);
+        tv.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tLp.topMargin = dp(1);
+        ll.addView(tv, tLp);
+
+        if (iconOut != null) iconOut.set(iv);
+        if (labelOut != null) labelOut.set(tv);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.rightMargin = dp(2);
+        ll.setLayoutParams(lp);
+        ll.setOnClickListener(v -> action.run());
+        return ll;
+    }
+
+    private LinearLayout makeDesktopSubTab(String iconKey, String label, final int tabIdx) {
+        LinearLayout tab = new LinearLayout(this);
+        tab.setOrientation(LinearLayout.HORIZONTAL);
+        tab.setGravity(Gravity.CENTER_VERTICAL);
+        tab.setPadding(dp(7), dp(3), dp(8), dp(3));
+        tab.setTag(iconKey);
+
+        ImageView iv = new ImageView(this);
+        iv.setImageDrawable(new OutlineIconDrawable(this, iconKey, Color.parseColor("#A4AAB4")));
+        tab.addView(iv, new LinearLayout.LayoutParams(dp(13), dp(13)));
+
+        TextView tv = new TextView(this);
+        tv.setText(" " + label);
+        tv.setTextSize(9.5f);
+        tv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tv.setTextColor(Color.parseColor("#A4AAB4"));
+        tv.setSingleLine(true);
+        tab.addView(tv);
+
+        tab.setOnClickListener(v -> {
+            if (animWinCollapsed) toggleAnimatorCollapsed();
+            selectAnimatorSubTab(tabIdx);
+        });
+        return tab;
+    }
+
+    private void selectAnimatorSubTab(int tabIdx) {
+        animActiveSubTab = tabIdx;
+        animPaneTimeline.setVisibility(tabIdx == 0 ? View.VISIBLE : View.GONE);
+        animPaneGraph.setVisibility(tabIdx == 1 ? View.VISIBLE : View.GONE);
+        animPanePresets.setVisibility(tabIdx == 2 ? View.VISIBLE : View.GONE);
+        animPaneExport.setVisibility(tabIdx == 3 ? View.VISIBLE : View.GONE);
+        styleDesktopSubTab(animSubTabTimeline, tabIdx == 0);
+        styleDesktopSubTab(animSubTabGraph, tabIdx == 1);
+        styleDesktopSubTab(animSubTabPresets, tabIdx == 2);
+        styleDesktopSubTab(animSubTabExport, tabIdx == 3);
+    }
+
+    private void styleDesktopSubTab(LinearLayout tab, boolean active) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(6));
+        int color = active ? Color.parseColor("#FF9A3C") : Color.parseColor("#A4AAB4");
+        if (active) {
+            bg.setColor(Color.parseColor("#1A1A1C"));
+            bg.setStroke(dp(1), color);
+        } else {
+            bg.setColor(Color.TRANSPARENT);
+        }
+        tab.setBackground(bg);
+        String iconKey = (String) tab.getTag();
+        ((ImageView) tab.getChildAt(0)).setImageDrawable(new OutlineIconDrawable(this, iconKey, color));
+        ((TextView) tab.getChildAt(1)).setTextColor(color);
+    }
+
+    private ImageView makeWinIconCtrl(String iconKey, View.OnClickListener l) {
+        ImageView iv = new ImageView(this);
+        int p = dp(4);
+        iv.setPadding(p, p, p, p);
+        iv.setImageDrawable(new OutlineIconDrawable(this, iconKey, Color.parseColor("#CFD4DC")));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor("#35373C"));
+        bg.setCornerRadius(dp(5));
+        iv.setBackground(bg);
+        iv.setLayoutParams(new LinearLayout.LayoutParams(dp(22), dp(22)));
+        iv.setOnClickListener(l);
+        return iv;
+    }
+
+    private void dockAnimatorWindow(boolean notify) {
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        animWinW = Math.min(screenW - dp(20), dp(540));
+        animWinH = Math.min((int) (screenH * 0.40f), dp(172));
+        animWinX = Math.max(dp(10), (screenW - animWinW) / 2);
+        animWinY = Math.max(dp(44), screenH - animWinH - dp(76));
+        animWinCollapsed = false;
+        animWinInitialized = true;
+        applyAnimatorWindowLayout();
+        if (notify) showStudioToast("Docked");
+    }
+
+    private void toggleAnimatorCollapsed() {
+        animWinCollapsed = !animWinCollapsed;
+        applyAnimatorWindowLayout();
+    }
+
+    private void closeAnimatorWindow() {
+        timelineOpen = false;
+        timelinePanel.setVisibility(View.GONE);
+        setTopTabHighlight(animTabIcon, animTabLabel, "mode_animate", false);
+    }
+
+    private void applyAnimatorWindowLayout() {
+        if (timelinePanel == null) return;
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        int minW = dp(264);
+        int maxW = Math.max(minW, screenW - dp(12));
+        int minH = dp(124);
+        int maxH = Math.max(minH, (int) (screenH * 0.74f));
+
+        animWinW = Math.max(minW, Math.min(maxW, animWinW));
+        animWinH = Math.max(minH, Math.min(maxH, animWinH));
+
+        int curH = animWinCollapsed ? dp(42) : animWinH;
+        animWinX = Math.max(dp(4), Math.min(screenW - dp(80), animWinX));
+        animWinY = Math.max(dp(42), Math.min(screenH - dp(44), animWinY));
+
+        if (animWindowBody != null) {
+            animWindowBody.setVisibility(animWinCollapsed ? View.GONE : View.VISIBLE);
+        }
+        if (animCornerGrip != null) {
+            animCornerGrip.setVisibility(animWinCollapsed ? View.GONE : View.VISIBLE);
+        }
+        if (animCollapseBtn != null) {
+            animCollapseBtn.setImageDrawable(new OutlineIconDrawable(
+                this, animWinCollapsed ? "expand" : "collapse", Color.parseColor("#CFD4DC")));
+        }
+
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) timelinePanel.getLayoutParams();
+        if (lp == null) {
+            lp = new FrameLayout.LayoutParams(animWinW, curH, Gravity.TOP | Gravity.START);
+        }
+        lp.gravity = Gravity.TOP | Gravity.START;
+        lp.width = animWinW;
+        lp.height = curH;
+        lp.leftMargin = animWinX;
+        lp.topMargin = animWinY;
+        timelinePanel.setLayoutParams(lp);
+    }
+
+    private void attachWindowDragTouch(View handle) {
+        final float[] startRaw = new float[2];
+        final int[] startPos = new int[2];
+        handle.setOnTouchListener((v, e) -> {
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    startRaw[0] = e.getRawX();
+                    startRaw[1] = e.getRawY();
+                    startPos[0] = animWinX;
+                    startPos[1] = animWinY;
+                    timelinePanel.bringToFront();
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    animWinX = startPos[0] + Math.round(e.getRawX() - startRaw[0]);
+                    animWinY = startPos[1] + Math.round(e.getRawY() - startRaw[1]);
+                    applyAnimatorWindowLayout();
+                    return true;
+                default:
+                    return true;
+            }
+        });
+    }
+
+    private void attachTopResizeTouch(View handle) {
+        final float[] startRawY = new float[1];
+        final int[] startGeo = new int[2];
+        handle.setOnTouchListener((v, e) -> {
+            if (animWinCollapsed) return false;
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    startRawY[0] = e.getRawY();
+                    startGeo[0] = animWinY;
+                    startGeo[1] = animWinH;
+                    timelinePanel.bringToFront();
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    int dy = Math.round(e.getRawY() - startRawY[0]);
+                    int screenH = getResources().getDisplayMetrics().heightPixels;
+                    int minH = dp(124);
+                    int maxH = Math.max(minH, (int) (screenH * 0.74f));
+                    int bottomEdge = startGeo[0] + startGeo[1];
+                    int newY = Math.max(dp(42), Math.min(bottomEdge - minH, startGeo[0] + dy));
+                    int newH = Math.max(minH, Math.min(maxH, bottomEdge - newY));
+                    animWinY = bottomEdge - newH;
+                    animWinH = newH;
+                    applyAnimatorWindowLayout();
+                    return true;
+                default:
+                    return true;
+            }
+        });
+    }
+
+    private void attachCornerResizeTouch(View grip) {
+        final float[] startRaw = new float[2];
+        final int[] startSize = new int[2];
+        grip.setOnTouchListener((v, e) -> {
+            if (animWinCollapsed) return false;
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    startRaw[0] = e.getRawX();
+                    startRaw[1] = e.getRawY();
+                    startSize[0] = animWinW;
+                    startSize[1] = animWinH;
+                    timelinePanel.bringToFront();
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    int dx = Math.round(e.getRawX() - startRaw[0]);
+                    int dy = Math.round(e.getRawY() - startRaw[1]);
+                    animWinW = startSize[0] + dx;
+                    animWinH = startSize[1] + dy;
+                    applyAnimatorWindowLayout();
+                    return true;
+                default:
+                    return true;
+            }
+        });
+    }
+
+    private void toggleTimelinePanel() {
+        timelineOpen = !timelineOpen;
+        if (timelineOpen) {
+            if (!animWinInitialized) dockAnimatorWindow(false);
+            timelinePanel.setVisibility(View.VISIBLE);
+            timelinePanel.bringToFront();
+            setTopTabHighlight(animTabIcon, animTabLabel, "mode_animate", true);
+            if (!"mode_animate".equals(activeMode)) {
+                switchMode("mode_animate");
+            } else {
+                refreshTimelineUi();
+            }
+        } else {
+            closeAnimatorWindow();
+        }
+    }
+
+    private void refreshTimelineUi() {
+        try {
+            JSONObject tl = new JSONObject(NativeBridge.getTimelineJson());
+            float frame = (float) tl.optDouble("frame", 1.0);
+            int start = tl.optInt("start", 1);
+            int end = tl.optInt("end", 120);
+            int fps = tl.optInt("fps", 24);
+            boolean playing = tl.optBoolean("playing", false);
+            boolean autoKey = tl.optBoolean("auto_key", false);
+            boolean onion = tl.optBoolean("onion_skin", false);
+            boolean camTrack = tl.optBoolean("cam_track", false);
+            String easing = tl.optString("easing", "Bezier");
+
+            boolean wasPlaying = animPlaying;
+            animPlaying = playing;
+            if (playing && !wasPlaying) {
+                uiHandler.removeCallbacks(playbackUiTicker);
+                uiHandler.postDelayed(playbackUiTicker, 33);
+            }
+
+            int offIcon = Color.parseColor("#D4D8E0");
+            int offLbl = Color.parseColor("#A8AEB8");
+            int recCol = Color.parseColor("#FF4A4A");
+            int cyanCol = Color.parseColor("#44C8F5");
+
+            if (tlFrameBadge != null) {
+                tlFrameBadge.setText(String.format(Locale.US, "%03d/%d", Math.round(frame), end));
+                tlPlayIcon.setImageDrawable(new OutlineIconDrawable(this, playing ? "anim_pause" : "anim_play", true));
+                tlPlayLbl.setText(playing ? "Pause" : "Play");
+                tlFpsLbl.setText(String.valueOf(fps));
+                tlEaseLbl.setText(easing);
+
+                tlRecIcon.setImageDrawable(new OutlineIconDrawable(this, "anim_auto_key", autoKey ? recCol : offIcon));
+                tlRecLbl.setTextColor(autoKey ? recCol : offLbl);
+                tlOnionIcon.setImageDrawable(new OutlineIconDrawable(this, "anim_onion", onion ? cyanCol : offIcon));
+                tlOnionLbl.setTextColor(onion ? cyanCol : offLbl);
+                tlCamTrackIcon.setImageDrawable(new OutlineIconDrawable(this, "anim_cam_track", camTrack ? cyanCol : offIcon));
+                tlCamTrackLbl.setTextColor(camTrack ? cyanCol : offLbl);
+
+                if (presetRecIcon != null) {
+                    presetRecIcon.setImageDrawable(new OutlineIconDrawable(this, "anim_auto_key", autoKey ? recCol : offIcon));
+                    presetRecLbl.setTextColor(autoKey ? recCol : offLbl);
+                    presetCamTrackIcon.setImageDrawable(new OutlineIconDrawable(this, "anim_cam_track", camTrack ? cyanCol : offIcon));
+                    presetCamTrackLbl.setTextColor(camTrack ? cyanCol : offLbl);
+                    presetOnionIcon.setImageDrawable(new OutlineIconDrawable(this, "anim_onion", onion ? cyanCol : offIcon));
+                    presetOnionLbl.setTextColor(onion ? cyanCol : offLbl);
+                    presetEaseLbl.setText(easing);
+                    presetFpsLbl.setText(String.valueOf(fps));
+                }
+
+                JSONArray okArr = tl.optJSONArray("obj_keys");
+                int[] ok = new int[okArr != null ? okArr.length() : 0];
+                for (int i = 0; i < ok.length; i++) ok[i] = okArr.getInt(i);
+
+                JSONArray ckArr = tl.optJSONArray("cam_keys");
+                int[] ck = new int[ckArr != null ? ckArr.length() : 0];
+                for (int i = 0; i < ck.length; i++) ck[i] = ckArr.getInt(i);
+
+                timelineScrubber.updateState(frame, start, end, ok, ck);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    // ==================== 100% CUSTOM MONOCHROME POPOVERS, MODALS & TOAST ====================
+
+    private void showStudioToast(String msg) {
+        if (msg == null || msg.isEmpty()) return;
+        studioToastPill.setText(msg);
+        studioToastPill.setVisibility(View.VISIBLE);
+        if (hideToastTask != null) uiHandler.removeCallbacks(hideToastTask);
+        hideToastTask = () -> studioToastPill.setVisibility(View.GONE);
+        uiHandler.postDelayed(hideToastTask, 1800);
+    }
+
+    private void dismissPopovers() {
+        popoverOverlay.removeAllViews();
+        popoverOverlay.setVisibility(View.GONE);
+    }
+
+    private void dismissModal() {
+        modalOverlay.removeAllViews();
+        modalOverlay.setVisibility(View.GONE);
+    }
+
+    // ==================== STUDIO LIGHTING & RENDER PANEL (v2.4.0) ====================
+
+    private void showLightingRenderPanel(View anchor) {
+        dismissPopovers();
+        int[] loc = new int[2];
+        anchor.getLocationInWindow(loc);
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        int panelW = Math.min(dp(294), screenW - dp(16));
+        int left = Math.max(dp(8), Math.min(loc[0], screenW - panelW - dp(8)));
+        int top = Math.min(loc[1] + anchor.getHeight() + dp(3), screenH - dp(120));
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setClickable(true);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(cPanelBg(0xF5));
+        bg.setCornerRadius(dp(12));
+        bg.setStroke(dp(1), cBorder());
+        card.setBackground(bg);
+        card.setPadding(dp(10), dp(8), dp(10), dp(10));
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+
+        try {
+            JSONObject st = new JSONObject(NativeBridge.getLightingJson());
+            int envPreset = st.optInt("env_preset", 0);
+            float exp = (float) st.optDouble("exposure", 1.12);
+            float ibl = (float) st.optDouble("ibl", 0.94);
+            float ao = (float) st.optDouble("ao", 0.86);
+            int sunAz = st.optInt("sun_az", 0);
+            String resLbl = st.optString("res_label", "720p");
+            boolean alphaBg = st.optBoolean("transparent_bg", false);
+            boolean clayPass = st.optBoolean("clay_pass", false);
+            boolean showGrid = st.optBoolean("show_grid", true);
+            JSONArray lights = st.optJSONArray("lights");
+
+            // 1. HDRI Environment Row
+            body.addView(makePanelSectionLabel("HDRI"));
+            LinearLayout envRow = new LinearLayout(this);
+            envRow.setOrientation(LinearLayout.HORIZONTAL);
+            String[] envNames = {"Studio", "Sunset", "Night", "Clay"};
+            String[] envActs = {"light_env_studio", "light_env_sunset", "light_env_night", "light_env_clay"};
+            for (int i = 0; i < 4; i++) {
+                final String act = envActs[i];
+                final boolean on = (envPreset == i);
+                TextView chip = makeStudioToggleChip(envNames[i], on, v -> {
+                    dispatchAndNotify(act);
+                    showLightingRenderPanel(anchor);
+                });
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                if (i > 0) lp.leftMargin = dp(4);
+                envRow.addView(chip, lp);
+            }
+            body.addView(envRow);
+
+            // 2. Exposure / IBL / Sun Azimuth / AO Row
+            LinearLayout expRow = new LinearLayout(this);
+            expRow.setOrientation(LinearLayout.HORIZONTAL);
+            expRow.setGravity(Gravity.CENTER_VERTICAL);
+            expRow.setPadding(0, dp(6), 0, dp(2));
+            expRow.addView(makeWinIconCtrl("minus", v -> { dispatchAndNotify("light_exp_down"); showLightingRenderPanel(anchor); }));
+            expRow.addView(makeMiniMetric("Exp " + String.format(Locale.US, "%.2f", exp)));
+            expRow.addView(makeWinIconCtrl("plus", v -> { dispatchAndNotify("light_exp_up"); showLightingRenderPanel(anchor); }));
+            expRow.addView(makeSpacer(dp(6)));
+            expRow.addView(makeWinIconCtrl("minus", v -> { dispatchAndNotify("light_ibl_down"); showLightingRenderPanel(anchor); }));
+            expRow.addView(makeMiniMetric("IBL " + String.format(Locale.US, "%.2f", ibl)));
+            expRow.addView(makeWinIconCtrl("plus", v -> { dispatchAndNotify("light_ibl_up"); showLightingRenderPanel(anchor); }));
+            body.addView(expRow);
+
+            LinearLayout envToggleRow = new LinearLayout(this);
 // __NEXT_CHUNK__
