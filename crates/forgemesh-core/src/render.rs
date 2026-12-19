@@ -180,7 +180,7 @@ pub fn render_scene(scene: &Scene, cam: OrbitCamera, width: usize, height: usize
 
     for obj in &scene.objects {
         if !obj.visible { continue; }
-        let wm = obj.world_mesh(opts.anim_time_sec);
+        let wm = scene.object_world_mesh(obj, opts.anim_time_sec);
         let normals = wm.compute_vertex_normals();
         let tris = wm.triangulate();
         let base_col = if opts.clay_matcap {
