@@ -1,0 +1,652 @@
+//! Multi-object 3D Scene, Editor Modes, Flat/Smooth Shading, PBR Attributes, and Undo/Redo HistoryStack.
+
+use crate::anim::{ObjectAnimTrack, TimelineState};
+use crate::material::{Material, TextureCanvas};
+use crate::math::{Color, Mat4, Vec3};
+use crate::mesh::Mesh;
+use crate::rig::{AnimationClip, Skeleton};
+use crate::voxel::VoxelGrid;
+use std::collections::HashSet;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditMode {
+    Poly,
+    Sculpt,
+    Cad,
+    Voxel,
+    Paint,
+    Rig,
+    Render,
+    Uv,
+}
+
+impl EditMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Poly => "Poly",
+            Self::Sculpt => "Sculpt",
+            Self::Cad => "CAD",
+            Self::Voxel => "Voxel",
+            Self::Paint => "Paint",
+            Self::Rig => "Rig",
+            Self::Render => "Render",
+            Self::Uv => "UV / Retopo",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Transform {
+    pub position: Vec3,
+    pub rotation_deg: Vec3,
+    pub scale: Vec3,
+}
+
+impl Default for Transform {
+    fn default() -> Self {
+        Self { position: Vec3::ZERO, rotation_deg: Vec3::ZERO, scale: Vec3::ONE }
+    }
+}
+
+impl Transform {
+    pub fn matrix(&self) -> Mat4 {
+        Mat4::from_trs(self.position, self.rotation_deg, self.scale)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ModifierKind {
+    Subsurf(u32),
+    Solidify(f32),
+    Mirror(u8),
+    ArrayLinear(usize, f32),
+    Bevel(f32),
+}
+
+impl ModifierKind {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Subsurf(l) => format!("Subsurf L{}", l),
+            Self::Solidify(t) => format!("Solidify {:.2}", t),
+            Self::Mirror(ax) => format!("Mirror {}", match ax { 0 => "X", 1 => "Y", _ => "Z" }),
+            Self::ArrayLinear(n, _) => format!("Array {}x", n),
+            Self::Bevel(w) => format!("Bevel {:.2}", w),
+        }
+    }
+
+    pub fn apply(&self, mesh: &Mesh) -> Mesh {
+        match *self {
+            Self::Subsurf(lvl) => crate::poly_ops::subdivide_catmull_clark(mesh, lvl as usize),
+            Self::Solidify(thick) => crate::poly_ops::solidify(mesh, thick),
+            Self::Mirror(ax) => {
+                let axis = match ax {
+                    0 => crate::poly_ops::Axis::X,
+                    1 => crate::poly_ops::Axis::Y,
+                    _ => crate::poly_ops::Axis::Z,
+                };
+                crate::poly_ops::mirror_merge(mesh, axis)
+            }
+            Self::ArrayLinear(count, step) => {
+                let mut out = mesh.clone();
+                for i in 1..count {
+                    let mut c = mesh.clone();
+                    for v in &mut c.vertices { v.x += step * (i as f32); }
+                    out = crate::poly_ops::merge(&out, &c);
+                }
+                out
+            }
+            Self::Bevel(w) => {
+                let mut m = mesh.clone();
+                let all: Vec<usize> = (0..m.faces.len()).collect();
+                crate::poly_ops::bevel_faces(&mut m, &all, w);
+                m
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ModifierEntry {
+    pub kind: ModifierKind,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ShapeKey {
+    pub name: String,
+    pub deltas: Vec<Vec3>,
+    pub weight: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct SceneObject {
+    pub id: u64,
+    pub name: String,
+    pub mesh: Mesh,
+    pub transform: Transform,
+    pub material: Material,
+    pub texture: TextureCanvas,
+    pub skeleton: Skeleton,
+    pub clip: Option<AnimationClip>,
+    pub anim_track: ObjectAnimTrack,
+    pub modifiers: Vec<ModifierEntry>,
+    pub shape_keys: Vec<ShapeKey>,
+    pub visible: bool,
+    pub smooth_shaded: bool,
+}
+
+impl SceneObject {
+    pub fn new(id: u64, name: impl Into<String>, mesh: Mesh) -> Self {
+        let mut obj = Self {
+            id,
+            name: name.into(),
+            mesh,
+            transform: Transform::default(),
+            material: Material::default(),
+            texture: TextureCanvas::new(64, 64, Color::WHITE),
+            skeleton: Skeleton::new(),
+            clip: None,
+            anim_track: ObjectAnimTrack::default(),
+            modifiers: Vec::new(),
+            shape_keys: Vec::new(),
+            visible: true,
+            smooth_shaded: false, // Blender Default Cube starts Crisp Flat-Shaded!
+        };
+        obj.mesh.ensure_attributes();
+        obj
+    }
+
+    /// Blender-order non-destructive evaluation: Base Mesh -> Shape Keys -> Modifier Stack.
+    pub fn evaluated_mesh(&self) -> Mesh {
+        let mut m = self.mesh.clone();
+        // 1. Apply active Shape Keys (morph targets)
+        for sk in &self.shape_keys {
+            if sk.weight.abs() > 1e-4 {
+                let n = m.vertices.len().min(sk.deltas.len());
+                for i in 0..n {
+                    m.vertices[i] += sk.deltas[i] * sk.weight;
+                }
+            }
+        }
+        // 2. Evaluate enabled non-destructive Modifiers in stack order
+        for entry in &self.modifiers {
+            if entry.enabled {
+                m = entry.kind.apply(&m);
+            }
+        }
+        m.ensure_attributes();
+        m
+    }
+
+    pub fn world_mesh(&self, anim_time_sec: Option<f32>) -> Mesh {
+        let eval = self.evaluated_mesh();
+        let posed = if let (Some(t), Some(clip)) = (anim_time_sec, &self.clip) {
+            if !self.skeleton.bones.is_empty() && eval.vertices.len() == self.mesh.vertices.len() {
+                let rots = clip.sample(t, self.skeleton.bones.len());
+                self.skeleton.deform_mesh(&eval, Some(&rots))
+            } else {
+                eval
+            }
+        } else if !self.skeleton.bones.is_empty() && self.skeleton.has_active_pose() && eval.vertices.len() == self.mesh.vertices.len() {
+            self.skeleton.deform_mesh(&eval, None)
+        } else {
+            eval
+        };
+        posed.transformed(self.transform.matrix())
+    }
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LightKind {
+    Sun = 1,
+    Point = 2,
+    Spot = 3,
+    Area = 4,
+}
+
+impl LightKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sun => "Sun",
+            Self::Point => "Point",
+            Self::Spot => "Spot",
+            Self::Area => "Area",
+        }
+    }
+    pub fn as_f32(self) -> f32 {
+        (self as u32) as f32
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SceneLight {
+    pub id: u64,
+    pub name: String,
+    pub kind: LightKind,
+    pub position: Vec3,
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SceneLighting {
+    pub env_preset: u32,       // 0=Studio, 1=Sunset, 2=Night, 3=Clay
+    pub exposure: f32,         // 0.3 .. 2.5
+    pub ibl_strength: f32,     // 0.0 .. 2.0
+    pub ao_strength: f32,      // 0.0 .. 1.5
+    pub sun_azimuth_deg: f32,  // rotates directional key light
+    pub lights: Vec<SceneLight>,
+    pub next_light_id: u64,
+}
+
+impl Default for SceneLighting {
+    fn default() -> Self {
+        Self {
+            env_preset: 0,
+            exposure: 1.05,
+            ibl_strength: 0.72,
+            ao_strength: 0.65,
+            sun_azimuth_deg: 35.0,
+            lights: vec![
+                SceneLight {
+                    id: 1,
+                    name: "Key Sun".into(),
+                    kind: LightKind::Sun,
+                    position: Vec3::new(3.2, 4.6, 3.0),
+                    color: [1.0, 0.96, 0.91],
+                    intensity: 2.85,
+                    enabled: true,
+                },
+                SceneLight {
+                    id: 2,
+                    name: "Fill Point".into(),
+                    kind: LightKind::Point,
+                    position: Vec3::new(-4.2, 2.4, -2.5),
+                    color: [0.76, 0.86, 1.0],
+                    intensity: 1.35,
+                    enabled: true,
+                },
+                SceneLight {
+                    id: 3,
+                    name: "Rim Spot".into(),
+                    kind: LightKind::Spot,
+                    position: Vec3::new(-1.2, 3.2, -4.5),
+                    color: [0.88, 0.94, 1.0],
+                    intensity: 1.45,
+                    enabled: true,
+                },
+            ],
+            next_light_id: 4,
+        }
+    }
+}
+
+impl SceneLighting {
+    pub fn env_name(&self) -> &'static str {
+        match self.env_preset {
+            1 => "Sunset",
+            2 => "Night",
+            3 => "Clay",
+            _ => "Studio",
+        }
+    }
+
+    pub fn add_light(&mut self, kind: LightKind) -> &SceneLight {
+        let id = self.next_light_id;
+        self.next_light_id += 1;
+        let idx = self.lights.len();
+        let (pos, col, inten) = match kind {
+            LightKind::Sun => (Vec3::new(3.0, 5.0, 2.5), [1.0, 0.96, 0.90], 2.6),
+            LightKind::Point => (Vec3::new(2.2 - (idx as f32) * 1.1, 2.4, 2.2), [1.0, 0.88, 0.74], 2.2),
+            LightKind::Spot => (Vec3::new(-2.4, 3.8, 2.4), [0.85, 0.93, 1.0], 2.4),
+            LightKind::Area => (Vec3::new(0.0, 4.2, 1.8), [0.96, 0.98, 1.0], 2.0),
+        };
+        let name = format!("{} {}", kind.as_str(), id);
+        if self.lights.len() >= 4 {
+            self.lights.remove(0);
+        }
+        self.lights.push(SceneLight {
+            id, name, kind, position: pos, color: col, intensity: inten, enabled: true,
+        });
+        self.lights.last().unwrap()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RenderSettings {
+    pub res_preset: u32, // 0=HD 1280x720, 1=FHD 1920x1080, 2=Square 1024x1024
+    pub transparent_bg: bool,
+    pub clay_pass: bool,
+    pub wireframe_pass: bool,
+    pub show_grid: bool,
+}
+
+impl Default for RenderSettings {
+    fn default() -> Self {
+        Self {
+            res_preset: 0,
+            transparent_bg: false,
+            clay_pass: false,
+            wireframe_pass: false,
+            show_grid: true,
+        }
+    }
+}
+
+impl RenderSettings {
+    pub fn dimensions(&self) -> (usize, usize) {
+        match self.res_preset {
+            1 => (1920, 1080),
+            2 => (1024, 1024),
+            _ => (1280, 720),
+        }
+    }
+    pub fn res_label(&self) -> &'static str {
+        match self.res_preset {
+            1 => "1080p",
+            2 => "1024²",
+            _ => "720p",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HistoryEntry {
+    pub label: String,
+    pub objects: Vec<SceneObject>,
+    pub selected_id: Option<u64>,
+    pub selected_ids: HashSet<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Scene {
+    pub objects: Vec<SceneObject>,
+    pub selected_id: Option<u64>,
+    pub selected_ids: HashSet<u64>,
+    pub mode: EditMode,
+    pub voxel_grid: VoxelGrid,
+    pub next_id: u64,
+    pub timeline: TimelineState,
+    pub lighting: SceneLighting,
+    pub render_settings: RenderSettings,
+    undo_stack: Vec<HistoryEntry>,
+    redo_stack: Vec<HistoryEntry>,
+}
+
+impl Default for Scene {
+    fn default() -> Self { Self::new() }
+}
+
+impl Scene {
+    pub fn new() -> Self {
+        Self {
+            objects: Vec::new(),
+            selected_id: None,
+            selected_ids: HashSet::new(),
+            mode: EditMode::Poly,
+            voxel_grid: VoxelGrid::new(0.4),
+            next_id: 1,
+            timeline: TimelineState::default(),
+            lighting: SceneLighting::default(),
+            render_settings: RenderSettings::default(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
+    pub fn push_undo(&mut self, label: impl Into<String>) {
+        self.undo_stack.push(HistoryEntry {
+            label: label.into(),
+            objects: self.objects.clone(),
+            selected_id: self.selected_id,
+            selected_ids: self.selected_ids.clone(),
+        });
+        if self.undo_stack.len() > 64 { self.undo_stack.remove(0); }
+        self.redo_stack.clear();
+    }
+
+    pub fn undo(&mut self) -> Option<String> {
+        let prev = self.undo_stack.pop()?;
+        self.redo_stack.push(HistoryEntry {
+            label: prev.label.clone(),
+            objects: self.objects.clone(),
+            selected_id: self.selected_id,
+            selected_ids: self.selected_ids.clone(),
+        });
+        self.objects = prev.objects;
+        self.selected_id = prev.selected_id;
+        self.selected_ids = prev.selected_ids;
+        Some(prev.label)
+    }
+
+    pub fn redo(&mut self) -> Option<String> {
+        let next = self.redo_stack.pop()?;
+        self.undo_stack.push(HistoryEntry {
+            label: next.label.clone(),
+            objects: self.objects.clone(),
+            selected_id: self.selected_id,
+            selected_ids: self.selected_ids.clone(),
+        });
+        self.objects = next.objects;
+        self.selected_id = next.selected_id;
+        self.selected_ids = next.selected_ids;
+        Some(next.label)
+    }
+
+    pub fn is_selected(&self, id: u64) -> bool {
+        self.selected_id == Some(id) || self.selected_ids.contains(&id)
+    }
+
+    pub fn select_single(&mut self, id: u64) {
+        self.selected_ids.clear();
+        self.selected_ids.insert(id);
+        self.selected_id = Some(id);
+    }
+
+    pub fn toggle_select(&mut self, id: u64) -> bool {
+        if self.selected_ids.contains(&id) {
+            self.selected_ids.remove(&id);
+            if self.selected_id == Some(id) {
+                self.selected_id = self.selected_ids.iter().copied().next();
+            }
+            false
+        } else {
+            self.selected_ids.insert(id);
+            self.selected_id = Some(id);
+            true
+        }
+    }
+
+    pub fn select_all_objects(&mut self) {
+        self.selected_ids.clear();
+        for o in &self.objects {
+            self.selected_ids.insert(o.id);
+        }
+        if self.selected_id.is_none() {
+            self.selected_id = self.objects.last().map(|o| o.id);
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected_ids.clear();
+        self.selected_id = None;
+    }
+
+    pub fn all_selected_ids(&self) -> Vec<u64> {
+        let mut out: Vec<u64> = self.objects.iter()
+            .filter(|o| self.is_selected(o.id))
+            .map(|o| o.id)
+            .collect();
+        if out.is_empty() {
+            if let Some(id) = self.selected_id { out.push(id); }
+        }
+        out
+    }
+
+    pub fn add_object(&mut self, name: impl Into<String>, mesh: Mesh) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let base_name = name.into();
+        let unique_name = if self.objects.iter().any(|o| o.name == base_name) {
+            let mut idx = 2usize;
+            loop {
+                let cand = format!("{}.{:03}", base_name, idx);
+                if !self.objects.iter().any(|o| o.name == cand) {
+                    break cand;
+                }
+                idx += 1;
+            }
+        } else {
+            base_name
+        };
+        self.objects.push(SceneObject::new(id, unique_name, mesh));
+        self.select_single(id);
+        id
+    }
+
+    pub fn selected(&self) -> Option<&SceneObject> {
+        let id = self.selected_id?;
+        self.objects.iter().find(|o| o.id == id)
+    }
+
+    pub fn selected_mut(&mut self) -> Option<&mut SceneObject> {
+        let id = self.selected_id?;
+        self.objects.iter_mut().find(|o| o.id == id)
+    }
+
+    pub fn evaluate_frame(&mut self, frame: f32) {
+        self.timeline.current_frame = frame;
+        for obj in &mut self.objects {
+            if let Some(tr) = obj.anim_track.sample(frame) {
+                obj.transform = tr;
+            }
+        }
+    }
+
+    pub fn total_triangles(&self) -> usize {
+        self.objects.iter().filter(|o| o.visible).map(|o| o.mesh.triangulate().len()).sum()
+    }
+
+    /// Exports interleaved GPU buffer `(pos.xyz, norm.xyz, color.rgb)` for compatibility.
+    pub fn build_gl_vertex_buffer(&self, anim_time_sec: Option<f32>) -> Vec<f32> {
+        let mut out = Vec::new();
+        for obj in &self.objects {
+            if !obj.visible { continue; }
+            let wm = obj.world_mesh(anim_time_sec);
+            let smooth_normals = if obj.smooth_shaded { Some(wm.compute_vertex_normals()) } else { None };
+            let tris = wm.triangulate();
+            let base = obj.material.base_color;
+            for [a, b, c] in tris {
+                let pa = wm.vertices[a];
+                let pb = wm.vertices[b];
+                let pc = wm.vertices[c];
+                let flat_n = (pb - pa).cross(pc - pa).normalize();
+                for (idx, p) in [(a, pa), (b, pb), (c, pc)] {
+                    let n = match &smooth_normals {
+                        Some(sn) => sn[idx],
+                        None => flat_n,
+                    };
+                    let vc = wm.colors.get(idx).copied().unwrap_or(Color::WHITE);
+                    out.extend_from_slice(&[
+                        p.x, p.y, p.z,
+                        n.x, n.y, n.z,
+                        (base.r * vc.r).clamp(0.0, 1.0),
+                        (base.g * vc.g).clamp(0.0, 1.0),
+                        (base.b * vc.b).clamp(0.0, 1.0),
+                    ]);
+                }
+            }
+        }
+        out
+    }
+
+    /// Exports interleaved PBR GPU buffer (12 floats per vertex):
+    /// `pos.xyz (3), norm.xyz (3), color.rgb (3), metallic (1), roughness (1), highlight_flag (1)`
+    /// `highlight_flag`: 0.0 = normal, 1.0 = selected object rim, 2.0 = selected face in Edit Mode.
+    pub fn build_gl_pbr_vertex_buffer(
+        &self,
+        anim_time_sec: Option<f32>,
+        edit_mode_active: bool,
+        selected_faces: &HashSet<usize>,
+        uv_checker: bool,
+    ) -> Vec<f32> {
+        let mut out = Vec::new();
+        for obj in &self.objects {
+            if !obj.visible { continue; }
+            let wm = obj.world_mesh(anim_time_sec);
+            let smooth_normals = if obj.smooth_shaded { Some(wm.compute_vertex_normals()) } else { None };
+            let base = obj.material.base_color;
+            let met = obj.material.metallic.clamp(0.0, 1.0);
+            let rough = obj.material.roughness.clamp(0.05, 1.0);
+            let is_sel_obj = self.selected_id == Some(obj.id);
+
+            for (fi, face) in wm.faces.iter().enumerate() {
+                if face.len() < 3 { continue; }
+                let hflag = if is_sel_obj && edit_mode_active && selected_faces.contains(&fi) {
+                    2.0f32
+                } else if is_sel_obj && !edit_mode_active {
+                    1.0f32
+                } else {
+                    0.0f32
+                };
+                for k in 1..(face.len() - 1) {
+                    let a = face[0];
+                    let b = face[k];
+                    let c = face[k + 1];
+                    let pa = wm.vertices[a];
+                    let pb = wm.vertices[b];
+                    let pc = wm.vertices[c];
+                    let flat_n = (pb - pa).cross(pc - pa).normalize();
+                    for (idx, p) in [(a, pa), (b, pb), (c, pc)] {
+                        let n = match &smooth_normals {
+                            Some(sn) => sn[idx],
+                            None => flat_n,
+                        };
+                        let vc = wm.colors.get(idx).copied().unwrap_or(Color::WHITE);
+                        let (mut cr, mut cg, mut cb) = (
+                            (base.r * vc.r).clamp(0.0, 1.0),
+                            (base.g * vc.g).clamp(0.0, 1.0),
+                            (base.b * vc.b).clamp(0.0, 1.0),
+                        );
+                        let mut v_met = met;
+                        let mut v_rough = rough;
+                        if uv_checker {
+                            let uv = wm.uvs.get(idx).copied().unwrap_or(crate::math::Vec2::ZERO);
+                            let cu = (uv.x * 8.0).floor() as i32;
+                            let cv = (uv.y * 8.0).floor() as i32;
+                            if ((cu + cv) & 1) == 0 {
+                                cr = 0.90; cg = 0.92; cb = 0.96;
+                            } else {
+                                cr = 0.20; cg = 0.48; cb = 0.88;
+                            }
+                        } else if obj.material.shader != crate::material::ProceduralShader::Solid {
+                            let uv = wm.uvs.get(idx).copied().unwrap_or(crate::math::Vec2::ZERO);
+                            let (scol, sr, sm) = obj.material.shader.sample(
+                                p, uv, obj.material.shader_scale,
+                                Color::rgb(cr, cg, cb), v_rough, v_met,
+                            );
+                            cr = scol.r; cg = scol.g; cb = scol.b;
+                            v_rough = sr; v_met = sm;
+                        }
+                        if obj.material.emissive.r > 0.01 || obj.material.emissive.g > 0.01 || obj.material.emissive.b > 0.01 {
+                            cr = (cr + obj.material.emissive.r * 0.85).clamp(0.0, 1.0);
+                            cg = (cg + obj.material.emissive.g * 0.85).clamp(0.0, 1.0);
+                            cb = (cb + obj.material.emissive.b * 0.85).clamp(0.0, 1.0);
+                        }
+                        out.extend_from_slice(&[
+                            p.x, p.y, p.z,
+                            n.x, n.y, n.z,
+                            cr, cg, cb,
+                            v_met,
+                            v_rough,
+                            hflag,
+                        ]);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
