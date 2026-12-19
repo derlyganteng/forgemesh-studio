@@ -224,9 +224,10 @@ fn normalize_model_bounds(model: &mut ImportedModel, target_size: f32) {
 fn import_obj_rich(stem: &str, src: &str) -> Result<ImportedModel, String> {
     let mut positions: Vec<Vec3> = Vec::new();
     let mut texcoords: Vec<Vec2> = Vec::new();
-    let mut faces: Vec<Vec<usize>> = Vec::new();
     let mut uv_map: Vec<Option<Vec2>> = Vec::new();
-    let mut obj_name = stem.to_string();
+    let mut groups: Vec<(String, Vec<Vec<usize>>)> = Vec::new();
+    let mut cur_name = stem.to_string();
+    let mut cur_faces: Vec<Vec<usize>> = Vec::new();
 
     for line in src.lines() {
         let l = line.trim();
@@ -235,8 +236,11 @@ fn import_obj_rich(stem: &str, src: &str) -> Result<ImportedModel, String> {
         }
         if let Some(rest) = l.strip_prefix("o ") {
             let n = rest.trim();
-            if !n.is_empty() && faces.is_empty() {
-                obj_name = n.to_string();
+            if !n.is_empty() {
+                if !cur_faces.is_empty() {
+                    groups.push((cur_name.clone(), std::mem::take(&mut cur_faces)));
+                }
+                cur_name = n.to_string();
             }
         } else if let Some(rest) = l.strip_prefix("v ") {
             let mut it = rest.split_whitespace().filter_map(|t| t.parse::<f32>().ok());
@@ -279,32 +283,58 @@ fn import_obj_rich(stem: &str, src: &str) -> Result<ImportedModel, String> {
                 }
             }
             if face.len() >= 3 {
-                faces.push(face);
+                cur_faces.push(face);
             }
         }
     }
+    if !cur_faces.is_empty() {
+        groups.push((cur_name, cur_faces));
+    }
 
-    if positions.is_empty() || faces.is_empty() {
+    if positions.is_empty() || groups.is_empty() {
         return Err("OBJ contained no valid vertices or faces".to_string());
     }
 
-    let has_uvs = uv_map.iter().any(|u| u.is_some());
-    let mut mesh = Mesh::new(positions, faces);
-    if has_uvs {
-        for (i, u) in uv_map.into_iter().enumerate() {
-            if let Some(uv) = u {
-                mesh.uvs[i] = uv;
+    let mut parts = Vec::with_capacity(groups.len());
+    for (gname, gfaces) in groups {
+        let mut remap: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        let mut local_verts: Vec<Vec3> = Vec::new();
+        let mut local_uvs: Vec<Option<Vec2>> = Vec::new();
+        let mut local_faces: Vec<Vec<usize>> = Vec::with_capacity(gfaces.len());
+        for f in gfaces {
+            let mut lf = Vec::with_capacity(f.len());
+            for vi in f {
+                let nvi = *remap.entry(vi).or_insert_with(|| {
+                    let idx = local_verts.len();
+                    local_verts.push(positions[vi]);
+                    local_uvs.push(uv_map[vi]);
+                    idx
+                });
+                lf.push(nvi);
+            }
+            local_faces.push(lf);
+        }
+        let has_uvs = local_uvs.iter().any(|u| u.is_some());
+        let mut mesh = Mesh::new(local_verts, local_faces);
+        if has_uvs {
+            for (i, u) in local_uvs.into_iter().enumerate() {
+                if let Some(uv) = u {
+                    if i < mesh.uvs.len() {
+                        mesh.uvs[i] = uv;
+                    }
+                }
             }
         }
+        parts.push(ImportedPart {
+            name: gname,
+            mesh,
+            base_color: None,
+        });
     }
 
     Ok(ImportedModel {
         format: "OBJ".to_string(),
-        parts: vec![ImportedPart {
-            name: obj_name,
-            mesh,
-            base_color: None,
-        }],
+        parts,
     })
 }
 
@@ -1749,7 +1779,7 @@ fn extract_usda_bracket_nums(body: &str, key: &str) -> Vec<f32> {
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
-enum JsonVal {
+pub(crate) enum JsonVal {
     Null,
     Bool(bool),
     Num(f64),
@@ -1759,13 +1789,19 @@ enum JsonVal {
 }
 
 impl JsonVal {
+    pub(crate) fn as_f64(&self) -> Option<f64> {
+        match self { JsonVal::Num(n) => Some(*n), _ => None }
+    }
+    pub(crate) fn as_array(&self) -> Option<&[JsonVal]> {
+        match self { JsonVal::Arr(a) => Some(a.as_slice()), _ => None }
+    }
     fn as_obj(&self) -> Option<&HashMap<String, JsonVal>> {
         if let JsonVal::Obj(m) = self { Some(m) } else { None }
     }
     fn as_arr(&self) -> Option<&Vec<JsonVal>> {
         if let JsonVal::Arr(a) = self { Some(a) } else { None }
     }
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         if let JsonVal::Str(s) = self { Some(s) } else { None }
     }
     fn as_f32(&self) -> Option<f32> {
@@ -1774,7 +1810,7 @@ impl JsonVal {
     fn as_usize(&self) -> Option<usize> {
         if let JsonVal::Num(n) = self { Some((*n).max(0.0) as usize) } else { None }
     }
-    fn get(&self, key: &str) -> Option<&JsonVal> {
+    pub(crate) fn get(&self, key: &str) -> Option<&JsonVal> {
         self.as_obj()?.get(key)
     }
 }
@@ -1883,7 +1919,29 @@ impl<'a> JsonParser<'a> {
 // ZERO-DEPENDENCY BASE64 DECODER (for embedded .gltf buffers)
 // ============================================================================
 
-fn decode_base64(input: &str) -> Vec<u8> {
+pub(crate) fn parse_json_str(s: &str) -> Result<JsonVal, String> {
+    JsonParser::new(s).parse()
+}
+
+pub(crate) fn encode_base64(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    let mut i = 0;
+    while i < data.len() {
+        let b0 = data[i] as u32;
+        let b1 = if i + 1 < data.len() { data[i + 1] as u32 } else { 0 };
+        let b2 = if i + 2 < data.len() { data[i + 2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if i + 1 < data.len() { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if i + 2 < data.len() { TABLE[(n & 63) as usize] as char } else { '=' });
+        i += 3;
+    }
+    out
+}
+
+pub fn decode_base64(input: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
     let mut buf = 0u32;
     let mut bits = 0u8;
