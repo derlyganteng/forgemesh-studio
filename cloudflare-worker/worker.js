@@ -32,7 +32,7 @@ const DEFAULT_PROTOCOL_VERSION = PROTOCOL_VERSIONS[0];
 const SERVER_INFO = {
   name: "forgemesh-studio-mcp",
   title: "ForgeMesh Studio",
-  version: "3.3.0",
+  version: "4.0.0",
 };
 
 const CORS_HEADERS = {
@@ -44,179 +44,37 @@ const CORS_HEADERS = {
 };
 
 const DEFAULT_OFFLINE_TOOLS = [
-  {
-    name: "get_scene_info",
-    description: "Get current 3D scene hierarchy, objects, lighting, and GPU backend.",
-    inputSchema: { type: "object", properties: {} },
-  },
-  {
-    name: "get_session_info",
-    description: "Get ForgeMesh Studio app version, active MCP clients, and tunnel status.",
-    inputSchema: { type: "object", properties: {} },
-  },
-  {
-    name: "add_primitive",
-    description: "Add a 3D primitive mesh to the scene with optional inline name, transform, and PBR material.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        type: {
-          type: "string",
-          description: "cube, sphere, cylinder, cone, torus, plane, circle, icosphere, grid, monkey, gear, tube, stud_brick",
-        },
-        name: { type: "string" },
-        px: { type: "number" }, py: { type: "number" }, pz: { type: "number" },
-        rx: { type: "number" }, ry: { type: "number" }, rz: { type: "number" },
-        sx: { type: "number" }, sy: { type: "number" }, sz: { type: "number" },
-        r: { type: "number" }, g: { type: "number" }, b: { type: "number" },
-        metallic: { type: "number" }, roughness: { type: "number" },
-        smooth: { type: "boolean" },
-      },
-    },
-  },
-  {
-    name: "create_mesh",
-    description: "Natively construct a custom 3D mesh inside ForgeMesh Studio from JSON vertices and 0-based face indices with optional PBR material.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        name: { type: "string" },
-        vertices: { type: "array", description: "Array of [x, y, z] points" },
-        faces: { type: "array", description: "Array of [i, j, k] 0-based indices" },
-        r: { type: "number" }, g: { type: "number" }, b: { type: "number" },
-        metallic: { type: "number" }, roughness: { type: "number" },
-        smooth: { type: "boolean" },
-      },
-    },
-  },
-  {
-    name: "create_loft",
-    description: "Natively loft a closed 3D mesh inside ForgeMesh Studio from cross-section rings with optional PBR material.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        name: { type: "string" },
-        rings: { type: "array", description: "Array of cross-section rings of [x, y, z] points" },
-        cap_start: { type: "boolean" },
-        cap_end: { type: "boolean" },
-        r: { type: "number" }, g: { type: "number" }, b: { type: "number" },
-        metallic: { type: "number" }, roughness: { type: "number" },
-        smooth: { type: "boolean" },
-      },
-    },
-  },
-  {
-    name: "clear_scene",
-    description: "Remove all objects from the current 3D scene.",
-    inputSchema: { type: "object", properties: {} },
-  },
-  {
-    name: "select_object",
-    description: "Select a 3D object by its numeric ID.",
-    inputSchema: {
-      type: "object",
-      properties: { id: { type: "integer", description: "Object ID from get_scene_info" } },
-    },
-  },
-  {
-    name: "delete_object",
-    description: "Delete the currently selected 3D object.",
-    inputSchema: { type: "object", properties: {} },
-  },
-  {
-    name: "rename_object",
-    description: "Rename a 3D object by ID.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        id: { type: "integer", description: "Object ID" },
-        name: { type: "string", description: "New object name" },
-      },
-    },
-  },
-  {
-    name: "set_transform",
-    description: "Set world position, Euler rotation (degrees), and scale of an object.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        id: { type: "integer" },
-        px: { type: "number" },
-        py: { type: "number" },
-        pz: { type: "number" },
-        rx: { type: "number" },
-        ry: { type: "number" },
-        rz: { type: "number" },
-        sx: { type: "number" },
-        sy: { type: "number" },
-        sz: { type: "number" },
-      },
-    },
-  },
-  {
-    name: "set_material",
-    description: "Set PBR base color (0..1), metallic, and roughness on an object.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        id: { type: "integer" },
-        r: { type: "number" },
-        g: { type: "number" },
-        b: { type: "number" },
-        metallic: { type: "number" },
-        roughness: { type: "number" },
-      },
-    },
-  },
-  {
-    name: "run_action",
-    description: "Execute any ForgeMesh Studio modeling, knife, UV, retopo, sculpt, modifier, or shading action.",
-    inputSchema: {
-      type: "object",
-      properties: { action: { type: "string", description: "Action ID" } },
-    },
-  },
-  {
-    name: "import_3d_model",
-    description: "Import a 3D model (.obj, .glb, .gltf, .fbx, .stl, .ply, .dae, .off, .usda) from base64.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        filename: { type: "string" },
-        base64_data: { type: "string" },
-        auto_fit: { type: "boolean" },
-      },
-    },
-  },
-  {
-    name: "export_3d_model",
-    description: "Export the current 3D scene to obj, glb, fbx, stl, or usda.",
-    inputSchema: {
-      type: "object",
-      properties: { format: { type: "string", description: "obj, glb, fbx, stl, usda" } },
-    },
-  },
-  {
-    name: "set_camera",
-    description: "Orbit/zoom viewport camera or jump to a preset (front, side, top, iso, reset).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        preset: { type: "string" },
-        yaw: { type: "number" },
-        pitch: { type: "number" },
-        zoom: { type: "number" },
-      },
-    },
-  },
-  {
-    name: "render_snapshot",
-    description: "Render a studio PNG or 4-view orthographic sheet and return it as an image.",
-    inputSchema: {
-      type: "object",
-      properties: { mode: { type: "string", description: "single or quad (default: quad)" } },
-    },
-  },
+  { name: "get_scene_info", description: "Get complete 3D scene hierarchy, lighting, timeline, rig, and GPU backend.", inputSchema: { type: "object", properties: {} } },
+  { name: "screenshot", description: "Render a real PNG screenshot of the live 3D scene (mode: quad 4-view sheet or single active camera).", inputSchema: { type: "object", properties: { mode: { type: "string" }, camera_preset: { type: "string" }, yaw: { type: "number" }, pitch: { type: "number" }, zoom: { type: "number" } } } },
+  { name: "get_rig_info", description: "Get current armature/bone hierarchy, poses, and tails.", inputSchema: { type: "object", properties: {} } },
+  { name: "get_timeline_info", description: "Get current animation frame, FPS, keyframes, and camera track.", inputSchema: { type: "object", properties: {} } },
+  { name: "get_session_info", description: "Get ForgeMesh Studio version, active MCP clients, and tunnel URLs.", inputSchema: { type: "object", properties: {} } },
+  { name: "add_primitive", description: "Spawn a native 3D primitive with optional inline name, transform, PBR material, and smooth shading.", inputSchema: { type: "object", properties: { type: { type: "string" }, name: { type: "string" }, px: { type: "number" }, py: { type: "number" }, pz: { type: "number" }, rx: { type: "number" }, ry: { type: "number" }, rz: { type: "number" }, sx: { type: "number" }, sy: { type: "number" }, sz: { type: "number" }, r: { type: "number" }, g: { type: "number" }, b: { type: "number" }, metallic: { type: "number" }, roughness: { type: "number" }, smooth: { type: "boolean" } } } },
+  { name: "create_loft", description: "Natively loft a closed manifold 3D mesh in pure Rust from cross-section rings with inline PBR material.", inputSchema: { type: "object", properties: { name: { type: "string" }, rings: { type: "array" }, cap_start: { type: "boolean" }, cap_end: { type: "boolean" }, color: { type: "array" }, metallic: { type: "number" }, roughness: { type: "number" }, shader: { type: "string" }, smooth: { type: "boolean" } } } },
+  { name: "create_mesh", description: "Natively construct a custom 3D mesh directly in Rust (zero OBJ overhead) from vertices and 0-based faces.", inputSchema: { type: "object", properties: { name: { type: "string" }, vertices: { type: "array" }, faces: { type: "array" }, position: { type: "array" }, rotation: { type: "array" }, scale: { type: "array" }, color: { type: "array" }, metallic: { type: "number" }, roughness: { type: "number" }, shader: { type: "string" }, smooth: { type: "boolean" } } } },
+  { name: "create_lathe", description: "Revolve a 2D [radius, y] profile around Y in pure Rust (vases, barrels, columns, helmets, wheels, pommels) in ~30 tokens.", inputSchema: { type: "object", properties: { name: { type: "string" }, profile: { type: "array" }, segments: { type: "integer" }, arc_deg: { type: "number" }, cap_ends: { type: "boolean" }, position: { type: "array" }, rotation: { type: "array" }, scale: { type: "array" }, color: { type: "array" }, metallic: { type: "number" }, roughness: { type: "number" }, shader: { type: "string" }, smooth: { type: "boolean" } } } },
+  { name: "create_sweep", description: "Sweep a 2D profile or circle along a 3D path with Catmull-Rom smoothing, per-point scales, and twist (curved blades, horns, pipes, cables, handles).", inputSchema: { type: "object", properties: { name: { type: "string" }, path: { type: "array" }, profile: { type: "array" }, radius: { type: "number" }, profile_segments: { type: "integer" }, smooth_subdivs: { type: "integer" }, scales: { type: "array" }, twists_deg: { type: "array" }, closed_path: { type: "boolean" }, cap_ends: { type: "boolean" }, color: { type: "array" }, metallic: { type: "number" }, roughness: { type: "number" }, shader: { type: "string" }, smooth: { type: "boolean" } } } },
+  { name: "create_extrude_2d", description: "Extrude any 2D [x,z] polygon along Y with optional multi-segment chamfer/bevel (guards, shields, plates, emblems).", inputSchema: { type: "object", properties: { name: { type: "string" }, polygon: { type: "array" }, depth: { type: "number" }, bevel_size: { type: "number" }, bevel_segments: { type: "integer" }, position: { type: "array" }, rotation: { type: "array" }, scale: { type: "array" }, color: { type: "array" }, metallic: { type: "number" }, roughness: { type: "number" }, shader: { type: "string" }, smooth: { type: "boolean" } } } },
+  { name: "boolean_op", description: "Watertight world-space CSG Boolean (union, subtract, intersect) between any two objects by ID (res up to 64).", inputSchema: { type: "object", properties: { target_id: { type: "integer" }, cutter_id: { type: "integer" }, op: { type: "string" }, resolution: { type: "integer" }, keep_cutter: { type: "boolean" }, name: { type: "string" } } } },
+  { name: "modifier_stack", description: "Non-destructive Blender Modifier Stack: add, apply, remove, toggle, clear, or list (mirror, subsurf, solidify, bevel, array_linear, array_radial, twist, taper, bend).", inputSchema: { type: "object", properties: { id: { type: "integer" }, action: { type: "string" }, kind: { type: "string" }, axis: { type: "string" }, levels: { type: "integer" }, thickness: { type: "number" }, amount: { type: "number" }, count: { type: "integer" }, step: { type: "number" }, radius: { type: "number" }, angle: { type: "number" }, factor: { type: "number" }, index: { type: "integer" } } } },
+  { name: "edit_elements", description: "Blender bmesh-style exact topology editing: select faces by indices/direction/box + extrude, inset, bevel, transform, delete, deform, merge_with, or duplicate.", inputSchema: { type: "object", properties: { id: { type: "integer" }, select_by: { type: "string" }, face_indices: { type: "array" }, normal: { type: "array" }, box_min: { type: "array" }, box_max: { type: "array" }, op: { type: "string" }, distance: { type: "number" }, ratio: { type: "number" }, amount: { type: "number" }, delta: { type: "array" }, scale_xyz: { type: "array" }, rot_deg: { type: "array" }, other_id: { type: "integer" }, name: { type: "string" } } } },
+  { name: "sculpt_dab", description: "Direct 3D world-space sculpt brush dab (clay, grab, inflate, crease, smooth, flatten) with optional X symmetry.", inputSchema: { type: "object", properties: { id: { type: "integer" }, kind: { type: "string" }, center: { type: "array" }, delta: { type: "array" }, radius: { type: "number" }, strength: { type: "number" }, sym_x: { type: "boolean" } } } },
+  { name: "paint_uv", description: "Paint directly onto an object's 2D UV TextureCanvas (circle brush or solid fill).", inputSchema: { type: "object", properties: { id: { type: "integer" }, op: { type: "string" }, uv: { type: "array" }, radius: { type: "number" }, color: { type: "array" }, opacity: { type: "number" } } } },
+  { name: "voxel_ops", description: "Build LEGO/stud voxel structures directly on the 3D voxel grid (add, remove, fill_box, clear, rebuild).", inputSchema: { type: "object", properties: { op: { type: "string" }, pos: { type: "array" }, min: { type: "array" }, max: { type: "array" }, color: { type: "array" }, stud: { type: "boolean" }, name: { type: "string" } } } },
+  { name: "edit_object", description: "Select, transform, set PBR material/shader, rename, duplicate, delete, join_all, drop_to_floor, clear_scene, or change shading.", inputSchema: { type: "object", properties: { operation: { type: "string" }, id: { type: "integer" }, name: { type: "string" }, px: { type: "number" }, py: { type: "number" }, pz: { type: "number" }, rx: { type: "number" }, ry: { type: "number" }, rz: { type: "number" }, sx: { type: "number" }, sy: { type: "number" }, sz: { type: "number" }, r: { type: "number" }, g: { type: "number" }, b: { type: "number" }, metallic: { type: "number" }, roughness: { type: "number" }, shader: { type: "string" }, smooth: { type: "boolean" } } } },
+  { name: "mesh_edit", description: "Run poly-modeling, deform, modifier stack, retopology, shape key, or CAD boolean operations.", inputSchema: { type: "object", properties: { id: { type: "integer" }, operation: { type: "string" }, repeat: { type: "integer" } } } },
+  { name: "set_mode", description: "Switch studio workspace mode, sub-selection, viewport shading, active tool, or X symmetry.", inputSchema: { type: "object", properties: { mode: { type: "string" }, sub_select: { type: "string" }, shading: { type: "string" }, tool: { type: "string" }, toggle_symmetry_x: { type: "boolean" } } } },
+  { name: "viewport_stroke", description: "Simulate a human finger/stylus stroke on the 3D viewport for sculpting, knife cuts, vertex painting, or voxels.", inputSchema: { type: "object", properties: { mode: { type: "string" }, tool: { type: "string" }, points: { type: "array" }, confirm_knife: { type: "boolean" } } } },
+  { name: "set_camera", description: "Jump to a camera preset, orbit/pan/zoom, or set exact yaw_deg/pitch_deg/distance/target/fov_deg.", inputSchema: { type: "object", properties: { preset: { type: "string" }, yaw: { type: "number" }, pitch: { type: "number" }, zoom: { type: "number" }, pan_x: { type: "number" }, pan_y: { type: "number" }, yaw_deg: { type: "number" }, pitch_deg: { type: "number" }, distance: { type: "number" }, target: { type: "array" }, fov_deg: { type: "number" } } } },
+  { name: "uv_edit", description: "Unwrap, pack, flip, rotate, or transform UVs.", inputSchema: { type: "object", properties: { id: { type: "integer" }, operation: { type: "string" }, du: { type: "number" }, dv: { type: "number" }, rot_deg: { type: "number" }, scale: { type: "number" } } } },
+  { name: "rig_control", description: "Build, bind, pose, and control armatures, humanoid rigs, bones, and 2-bone IK.", inputSchema: { type: "object", properties: { id: { type: "integer" }, operation: { type: "string" }, bone_index: { type: "integer" }, rx: { type: "number" }, ry: { type: "number" }, rz: { type: "number" }, tx: { type: "number" }, ty: { type: "number" }, tz: { type: "number" } } } },
+  { name: "animate_control", description: "Control timeline frame, keyframes, playback, easing, onion skin, camera track, and animation presets.", inputSchema: { type: "object", properties: { id: { type: "integer" }, frame: { type: "number" }, operation: { type: "string" } } } },
+  { name: "lighting_control", description: "Control HDRI environments, exposure/IBL/AO, add lights, and adjust individual lights.", inputSchema: { type: "object", properties: { operation: { type: "string" }, light_id: { type: "integer" }, delta: { type: "number" } } } },
+  { name: "history", description: "Undo or redo scene edits.", inputSchema: { type: "object", properties: { operation: { type: "string" }, steps: { type: "integer" } } } },
+  { name: "import_3d_model", description: "Import a 3D model (.obj, .glb, .gltf, .fbx, .stl, .ply, .dae, .off, .usda) from base64.", inputSchema: { type: "object", properties: { filename: { type: "string" }, base64_data: { type: "string" }, auto_fit: { type: "boolean" } } } },
+  { name: "export_3d_model", description: "Export the current 3D scene to obj, glb, fbx, stl, or usda.", inputSchema: { type: "object", properties: { format: { type: "string" } } } },
+  { name: "run_action", description: "Execute any raw ForgeMesh Studio action ID directly.", inputSchema: { type: "object", properties: { action: { type: "string" } } } },
+  { name: "batch_execute", description: "Execute up to 40 MCP tool steps in one round-trip with optional step_delay_ms and final 'quad' or 'single' PNG screenshot.", inputSchema: { type: "object", properties: { steps: { type: "array" }, screenshot: { type: "string" }, step_delay_ms: { type: "integer" } } } },
 ];
 
 function isValidToken(token) {
@@ -810,7 +668,7 @@ export class McpTunnelSession {
         this.sessions.set(sessionId, { clientName, lastSeen: Date.now() });
 
         const instructions = online
-          ? "Connected live to ForgeMesh Studio on Android — a full native 3D modeling, sculpting, UV, rigging, animation, and PBR studio. Use `batch_execute` (with optional `screenshot: \"quad\"`) to combine multiple modeling/transform/material steps + visual inspection in ONE round-trip. Call `screenshot` (quad 4-view or single) after major edits so you can visually verify your 3D model. Use `create_loft`, `create_mesh`, `add_primitive`, `mesh_edit`, and `viewport_stroke` to build natively on-device."
+          ? "Connected live to ForgeMesh Studio v4.0 on Android — a Blender-level pure-Rust 3D modeling, procedural CAD, modifier stack, CSG boolean, bmesh topology, sculpting, UV, rigging, animation, and PBR studio. Use `create_lathe`, `create_sweep` (Catmull-Rom + twist + scale), `create_extrude_2d` (with bevel), `create_loft`, `create_mesh`, `boolean_op`, `modifier_stack`, `edit_elements`, `sculpt_dab`, `paint_uv`, and `voxel_ops` inside `batch_execute` (with `screenshot: \"quad\"`) to build and visually verify complex 3D assets in minimal tokens."
           : "ForgeMesh Studio on Android is currently offline. Open ForgeMesh Studio and turn ON Settings -> MCP Tunnel so tool calls can reach your 3D scene.";
 
         return jsonResponse(
