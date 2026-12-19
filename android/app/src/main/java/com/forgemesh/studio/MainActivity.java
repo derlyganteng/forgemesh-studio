@@ -2598,4 +2598,442 @@ public class MainActivity extends Activity {
             new MenuEntry("cad_intersect", "Boolean: Intersect", "CSG", () -> dispatchAndNotify("cad_intersect")),
             new MenuEntry("retopo_decimate", "Decimate 50%", "Retopo", () -> dispatchAndNotify("retopo_decimate")),
             new MenuEntry("retopo_quad", "Tris -> Quads", "Retopo", () -> dispatchAndNotify("retopo_quad")),
-// __NEXT_CHUNK__
+            new MenuEntry("retopo_remesh", "Quad Remesh", "Retopo", () -> dispatchAndNotify("retopo_remesh")),
+            new MenuEntry("retopo_relax", "Relax Edge Flow", "Retopo", () -> dispatchAndNotify("retopo_relax")),
+            new MenuEntry("retopo_weld", "Weld Doubles", "Retopo", () -> dispatchAndNotify("retopo_weld")),
+        });
+    }
+
+    private void showViewMenu(View anchor) {
+        showCustomMenu(anchor, "View", new MenuEntry[]{
+            new MenuEntry("add_cube", "Solid PBR", "", () -> { glView.setShadingMode(0); dispatchAndNotify("shade_mode_solid"); }),
+            new MenuEntry("mode_sculpt", "MatCap", "", () -> { glView.setShadingMode(1); dispatchAndNotify("shade_mode_matcap"); }),
+            new MenuEntry("wireframe", "Wireframe", "", () -> { glView.setShadingMode(2); dispatchAndNotify("shade_mode_wire"); }),
+            new MenuEntry("select_all", "X-Ray", "", () -> { glView.setShadingMode(3); dispatchAndNotify("shade_mode_xray"); }),
+            new MenuEntry("anim_cam_track", "Cam Track", "", () -> dispatchAndNotify("anim_cam_track")),
+            new MenuEntry("select", "Front", "", () -> dispatchAndNotify("cam_front")),
+            new MenuEntry("select", "Right", "", () -> dispatchAndNotify("cam_right")),
+            new MenuEntry("select", "Top", "", () -> dispatchAndNotify("cam_top")),
+            new MenuEntry("rotate", "Reset Cam", "", () -> dispatchAndNotify("reset_camera")),
+            new MenuEntry("mode_paint", "Material You", materialYouEnabled ? "ON" : "OFF", this::toggleMaterialYouTheme),
+        });
+    }
+
+    private void showModeMenu(View anchor) {
+        showCustomMenu(anchor, "Workspace Mode", new MenuEntry[]{
+            new MenuEntry("add_cube", "Object Mode", "Tab", () -> switchMode("mode_object")),
+            new MenuEntry("sub_face", "Edit Mode", "Vert/Edge/Face", () -> switchMode("mode_edit")),
+            new MenuEntry("mode_animate", "Film Animator", "Timeline", () -> switchMode("mode_animate")),
+            new MenuEntry("mode_sculpt", "Sculpt Mode", "Brushes", () -> switchMode("mode_sculpt")),
+            new MenuEntry("mode_paint", "Vertex Paint", "Colors", () -> switchMode("mode_paint")),
+            new MenuEntry("mode_voxel", "Voxel / Stud", "Blocks", () -> switchMode("mode_voxel")),
+            new MenuEntry("mode_rig", "Rig / Pose", "Bones", () -> switchMode("mode_rig")),
+            new MenuEntry("mode_uv", "UV / Retopo", "Unwrap/Quad", () -> switchMode("mode_uv")),
+            new MenuEntry("mode_render", "Render / Export", "GLB/FBX/USD", () -> switchMode("mode_render")),
+        });
+    }
+
+    private void switchMode(String modeId) {
+        activeMode = modeId;
+        String msg = NativeBridge.dispatchAction(activeMode);
+        if (uvPanel != null) {
+            if ("mode_uv".equals(modeId)) {
+                uvPanel.setVisibility(View.VISIBLE);
+                uvPanel.bringToFront();
+                if (uvEditorView != null) uvEditorView.refreshUvData();
+            } else {
+                uvPanel.setVisibility(View.GONE);
+            }
+        }
+        if ("mode_animate".equals(modeId)) {
+            timelineOpen = true;
+            if (!animWinInitialized) dockAnimatorWindow(false);
+            timelinePanel.setVisibility(View.VISIBLE);
+            timelinePanel.bringToFront();
+            setTopTabHighlight(animTabIcon, animTabLabel, "mode_animate", true);
+        }
+        updateModeTabLabel();
+        glView.reloadMesh();
+        rebuildBottomDock();
+        refreshSceneUi();
+        showStudioToast(msg);
+    }
+
+    private void updateModeTabLabel() {
+        String raw = activeMode.replace("mode_", "");
+        String cap = raw.isEmpty() ? "Object" : Character.toUpperCase(raw.charAt(0)) + raw.substring(1);
+        modeTabLabel.setText(" " + cap + " ▾");
+        if (modeTabIcon != null) {
+            String ik = "mode_object".equals(activeMode) ? "add_cube"
+                : ("mode_edit".equals(activeMode) ? "sub_face" : activeMode);
+            modeTabIcon.setImageDrawable(new OutlineIconDrawable(this, ik, true));
+        }
+    }
+
+    private void dispatchAndNotify(String actionId) {
+        String msg = NativeBridge.dispatchAction(actionId);
+        glView.reloadMesh();
+        rebuildBottomDock();
+        refreshSceneUi();
+        showStudioToast(msg);
+    }
+
+    // ==================== FLOATING BOTTOM DOCK ====================
+
+    private void rebuildBottomDock() {
+        bottomDockRow.removeAllViews();
+        try {
+            String dj = NativeBridge.getDockToolsJson();
+            lastDockJson = dj != null ? dj : "";
+            JSONArray arr = new JSONArray(lastDockJson);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.getJSONObject(i);
+                final String id = o.getString("id");
+                final String label = o.getString("label");
+                final boolean active = o.optBoolean("active", false);
+                bottomDockRow.addView(buildDockIconButton(id, label, active, () -> {
+                    if (id.startsWith("render_")) {
+                        saveExport(id, activeProjectName + "_" + id + ".png");
+                    } else if (id.startsWith("export_")) {
+                        String ext = id.endsWith("stl") ? ".stl"
+                            : (id.endsWith("obj") ? ".obj"
+                            : (id.endsWith("fbx") ? ".fbx"
+                            : (id.endsWith("usda") ? ".usda" : ".glb")));
+                        saveExport(id, activeProjectName + ext);
+                    } else {
+                        dispatchAndNotify(id);
+                    }
+                }));
+            }
+        } catch (Exception e) {
+            showStudioToast("Dock error: " + e.getMessage());
+        }
+    }
+
+    private LinearLayout buildDockIconButton(String id, String label, boolean active, Runnable onClick) {
+        LinearLayout ll = new LinearLayout(this);
+        ll.setOrientation(LinearLayout.VERTICAL);
+        ll.setGravity(Gravity.CENTER);
+        ll.setMinimumWidth(dp(52));
+        ll.setPadding(dp(10), dp(5), dp(10), dp(5));
+        boolean isDanger = "delete_obj".equals(id) || "delete_face".equals(id);
+        boolean isConfirm = "knife_confirm".equals(id);
+        int fgColor = isConfirm ? Color.WHITE
+            : (active ? cPillActiveFg()
+            : (isDanger ? Color.parseColor("#E07878") : Color.parseColor("#D4D8E0")));
+        if (active || isConfirm) {
+            GradientDrawable pill = new GradientDrawable();
+            pill.setColor(isConfirm ? Color.parseColor("#1EA86B") : cPillActiveBg());
+            pill.setCornerRadius(dp(12));
+            ll.setBackground(pill);
+        }
+        ImageView iv = new ImageView(this);
+        iv.setLayoutParams(new LinearLayout.LayoutParams(dp(19), dp(19)));
+        iv.setImageDrawable(new OutlineIconDrawable(this, id, fgColor));
+        ll.addView(iv);
+
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextSize(9.5f);
+        tv.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        tv.setSingleLine(true);
+        tv.setMaxLines(1);
+        tv.setEllipsize(null);
+        tv.setGravity(Gravity.CENTER);
+        tv.setTextColor(fgColor);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.topMargin = dp(2);
+        ll.addView(tv, tlp);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = dp(2);
+        lp.rightMargin = dp(2);
+        ll.setLayoutParams(lp);
+        ll.setOnClickListener(v -> onClick.run());
+        return ll;
+    }
+
+    private ImageView makeTopIconBtn(String key, boolean active, Runnable onClick) {
+        ImageView iv = new ImageView(this);
+        int pad = dp(8);
+        iv.setPadding(pad, pad, pad, pad);
+        iv.setImageDrawable(new OutlineIconDrawable(this, key, active));
+        iv.setLayoutParams(new LinearLayout.LayoutParams(dp(34), dp(34)));
+        iv.setOnClickListener(v -> onClick.run());
+        return iv;
+    }
+
+    private View makeSidebarGhostBtn(String text, Runnable onClick) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(12.5f);
+        tv.setGravity(Gravity.CENTER);
+        tv.setTextColor(Color.parseColor("#D0D0D0"));
+        tv.setPadding(dp(10), dp(9), dp(10), dp(9));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor("#1B1B1B"));
+        bg.setCornerRadius(dp(10));
+        bg.setStroke(dp(1), Color.parseColor("#383838"));
+        tv.setBackground(bg);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(8);
+        tv.setLayoutParams(lp);
+        tv.setOnClickListener(v -> onClick.run());
+        return tv;
+    }
+
+    private LinearLayout makeTopIconTab(String iconKey, String label, View.OnClickListener listener,
+                                        ViewRef<ImageView> iconOut, ViewRef<TextView> labelOut) {
+        LinearLayout tab = new LinearLayout(this);
+        tab.setOrientation(LinearLayout.HORIZONTAL);
+        tab.setGravity(Gravity.CENTER_VERTICAL);
+        tab.setPadding(dp(9), dp(7), dp(10), dp(7));
+
+        ImageView iv = new ImageView(this);
+        iv.setImageDrawable(new OutlineIconDrawable(this, iconKey, true));
+        tab.addView(iv, new LinearLayout.LayoutParams(dp(14), dp(14)));
+
+        TextView tv = new TextView(this);
+        tv.setText(" " + label);
+        tv.setTextSize(11f);
+        tv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tv.setTextColor(Color.WHITE);
+        tv.setSingleLine(true);
+        tab.addView(tv);
+
+        if (iconOut != null) iconOut.set(iv);
+        if (labelOut != null) labelOut.set(tv);
+        tab.setOnClickListener(listener);
+        return tab;
+    }
+
+    private void setTopTabHighlight(ImageView iv, TextView tv, String iconKey, boolean active) {
+        int col = active ? cAccent() : Color.WHITE;
+        if (iv != null) iv.setImageDrawable(new OutlineIconDrawable(this, iconKey, col));
+        if (tv != null) tv.setTextColor(col);
+    }
+
+    private TextView makeTopMenuTab(String text, View.OnClickListener listener) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(12.5f);
+        tv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tv.setTextColor(Color.WHITE);
+        tv.setGravity(Gravity.CENTER);
+        tv.setSingleLine(true);
+        tv.setPadding(dp(11), dp(8), dp(11), dp(8));
+        tv.setOnClickListener(listener);
+        return tv;
+    }
+
+    private View makeVerticalDivider() {
+        View v = new View(this);
+        v.setBackground(new GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            new int[]{Color.TRANSPARENT, Color.parseColor("#9A9A9A"), Color.TRANSPARENT}
+        ));
+        v.setLayoutParams(new LinearLayout.LayoutParams(dp(1), dp(22)));
+        return v;
+    }
+
+    private View makeSpacer(int w) {
+        View v = new View(this);
+        v.setLayoutParams(new LinearLayout.LayoutParams(w, dp(1)));
+        return v;
+    }
+
+    // ==================== PROJECT STORAGE & IO ====================
+
+    private void saveCurrentProjectSilently() {
+        NativeBridge.dispatchAction("export_obj");
+        byte[] data = NativeBridge.getLastExportBytes();
+        if (data != null && data.length > 0) {
+            try (FileOutputStream fos = new FileOutputStream(new File(getProjectsDir(), activeProjectName + ".obj"))) {
+                fos.write(data);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private File[] getProjectFiles() {
+        File[] files = getProjectsDir().listFiles();
+        if (files == null) return new File[0];
+        Arrays.sort(files, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+        return files;
+    }
+
+    private void refreshProjectList() {
+        projectGridContainer.removeAllViews();
+        File[] files = getProjectFiles();
+
+        TextView header = new TextView(this);
+        header.setText("PROJECTS (" + files.length + ")");
+        header.setTextSize(11f);
+        header.setLetterSpacing(0.14f);
+        header.setTextColor(Color.parseColor("#888888"));
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hlp.bottomMargin = dp(12);
+        projectGridContainer.addView(header, hlp);
+
+        if (files.length == 0) {
+            TextView empty = new TextView(this);
+            empty.setText("Tap  + new project  to start with a Default Cube.");
+            empty.setTextSize(14f);
+            empty.setTextColor(Color.parseColor("#707070"));
+            empty.setPadding(0, dp(24), 0, dp(24));
+            projectGridContainer.addView(empty);
+            return;
+        }
+
+        SimpleDateFormat sdf = new SimpleDateFormat("MMM dd, HH:mm", Locale.US);
+        for (final File f : files) {
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.HORIZONTAL);
+            card.setGravity(Gravity.CENTER_VERTICAL);
+            card.setPadding(dp(14), dp(12), dp(14), dp(12));
+
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(Color.parseColor("#1C1C1C"));
+            bg.setCornerRadius(dp(12));
+            bg.setStroke(dp(1), Color.parseColor("#333333"));
+            card.setBackground(bg);
+
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            clp.bottomMargin = dp(10);
+            card.setLayoutParams(clp);
+
+            ImageView iv = new ImageView(this);
+            iv.setLayoutParams(new LinearLayout.LayoutParams(dp(22), dp(22)));
+            String fn = f.getName();
+            String iconKey = (fn.endsWith(".glb") || fn.endsWith(".fbx") || fn.endsWith(".usda"))
+                ? "mode_animate" : (fn.endsWith(".obj") ? "mode_poly" : "file");
+            iv.setImageDrawable(new OutlineIconDrawable(this, iconKey, true));
+            card.addView(iv);
+
+            LinearLayout textCol = new LinearLayout(this);
+            textCol.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            tlp.leftMargin = dp(12);
+
+            TextView tName = new TextView(this);
+            tName.setText(fn);
+            tName.setTextSize(14f);
+            tName.setTextColor(Color.WHITE);
+            textCol.addView(tName);
+
+            long kb = Math.max(1, f.length() / 1024);
+            TextView tMeta = new TextView(this);
+            tMeta.setText(kb + " KB  •  " + sdf.format(new Date(f.lastModified())));
+            tMeta.setTextSize(11f);
+            tMeta.setTextColor(Color.parseColor("#888888"));
+            textCol.addView(tMeta);
+            card.addView(textCol, tlp);
+
+            card.setOnClickListener(v -> {
+                if (fn.endsWith(".obj")) loadObjFromFile(f);
+                else showStudioToast("Exported: " + fn);
+            });
+            card.setOnLongClickListener(v -> {
+                showCustomConfirmModal("Delete File", "Remove " + fn + " from projects?", "Delete", () -> {
+                    f.delete();
+                    refreshProjectList();
+                });
+                return true;
+            });
+            projectGridContainer.addView(card);
+        }
+    }
+
+    private void showMainMenu() {
+        dismissPopovers();
+        dismissModal();
+        resumeBtn.setVisibility(hasActiveSession ? View.VISIBLE : View.GONE);
+        refreshProjectList();
+        editorChrome.setVisibility(View.GONE);
+        mainMenuOverlay.setVisibility(View.VISIBLE);
+    }
+
+    private void showEditor() {
+        mainMenuOverlay.setVisibility(View.GONE);
+        editorChrome.setVisibility(View.VISIBLE);
+        refreshSceneUi();
+    }
+
+    private void saveExport(String actionId, String filename) {
+        String msg = NativeBridge.dispatchAction(actionId);
+        try {
+            byte[] bytes = NativeBridge.getLastExportBytes();
+            File out = new File(getProjectsDir(), filename);
+            try (FileOutputStream fos = new FileOutputStream(out)) { fos.write(bytes); }
+            showStudioToast(msg + " -> " + out.getName());
+        } catch (Exception e) {
+            showStudioToast("Save failed: " + e.getMessage());
+        }
+    }
+
+    private File getProjectsDir() {
+        File dir = getExternalFilesDir("ForgeMesh");
+        if (dir == null) dir = new File(getFilesDir(), "ForgeMesh");
+        if (!dir.exists()) dir.mkdirs();
+        return dir;
+    }
+
+    private void launchObjPicker() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        startActivityForResult(intent, REQ_OPEN_OBJ);
+    }
+
+    private void loadObjFromFile(File f) {
+        try (FileInputStream fis = new FileInputStream(f)) {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = fis.read(buf)) > 0) bos.write(buf, 0, n);
+            NativeBridge.dispatchAction("new_default_cube");
+            NativeBridge.dispatchAction("delete_obj");
+            String msg = NativeBridge.importObj(bos.toByteArray());
+            activeProjectName = f.getName().replace(".obj", "");
+            hasActiveSession = true;
+            glView.reloadMesh();
+            refreshSceneUi();
+            showEditor();
+            showStudioToast(msg);
+        } catch (Exception e) {
+            showStudioToast("Load failed: " + e.getMessage());
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req == REQ_OPEN_OBJ && res == RESULT_OK && data != null && data.getData() != null) {
+            try (InputStream is = getContentResolver().openInputStream(data.getData())) {
+                if (is != null) {
+                    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
+                    String msg = NativeBridge.importObj(bos.toByteArray());
+                    hasActiveSession = true;
+                    glView.reloadMesh();
+                    refreshSceneUi();
+                    showEditor();
+                    showStudioToast(msg);
+                }
+            } catch (Exception e) {
+                showStudioToast("Open failed: " + e.getMessage());
+            }
+        }
+    }
+
+    @Override protected void onResume() { super.onResume(); applyImmersiveFullscreen(); if (glView != null) glView.onResume(); }
+    @Override protected void onPause() { super.onPause(); uiHandler.removeCallbacks(playbackUiTicker); if (glView != null) glView.onPause(); }
+
+    private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+}
