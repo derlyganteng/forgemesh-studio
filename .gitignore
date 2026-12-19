@@ -1,0 +1,21 @@
+# Target & build outputs
+/target/
+/apk_build/
+/showcase_out/
+
+# Private signing keystores (NEVER commit)
+/signing/
+*.jks
+*.keystore
+
+# Local scratch & patch scripts
+patch_*.py
+fix_*.py
+*.apk
+*.zip
+*.so
+*.a
+*.o
+*.class
+*.dex
+.DS_Store

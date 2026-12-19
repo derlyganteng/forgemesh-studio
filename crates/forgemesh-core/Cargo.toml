@@ -1,0 +1,8 @@
+[package]
+name = "forgemesh-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency pure-Rust 3D modeling kernel: Poly, Sculpt, CAD, Voxel/Stud, UV Paint, Rigging, GLB/OBJ/STL I/O, and Studio Renderer."
+
+[dependencies]
