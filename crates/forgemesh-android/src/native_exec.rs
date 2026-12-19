@@ -1,0 +1,890 @@
+//! Native Blender-level JSON command executor for ForgeMesh Studio (v4.0).
+//! Exposes direct pure-Rust mesh creation (no OBJ round-trip), procedural Lathe/Sweep/2D-Extrude,
+//! CSG Booleans, non-destructive Modifier Stack, exact bmesh-style face/element editing,
+//! procedural PBR shaders, 3D world-space sculpting, exact camera control, UV painting, and voxels.
+
+use crate::mini_json::JsonVal;
+use crate::{escape_json, state, AppState};
+use forgemesh_core::cad::{self, BooleanOp};
+use forgemesh_core::material::ProceduralShader;
+use forgemesh_core::math::{Color, Vec2, Vec3};
+use forgemesh_core::mesh::Mesh;
+use forgemesh_core::poly_ops::{self, Axis};
+use forgemesh_core::scene::{ModifierEntry, ModifierKind};
+use forgemesh_core::sculpt::{self, SculptBrush, SculptBrushKind};
+use std::collections::HashSet;
+use std::ffi::{CStr, CString};
+use std::os::raw::c_char;
+
+fn ok_json(body: String) -> String {
+    format!("{{\"ok\":true,{}}}", body)
+}
+
+fn err_json(msg: &str) -> String {
+    format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(msg))
+}
+
+fn parse_shader(name: &str) -> Option<ProceduralShader> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "solid" => Some(ProceduralShader::Solid),
+        "checker" => Some(ProceduralShader::Checker),
+        "brick" => Some(ProceduralShader::Brick),
+        "marble" => Some(ProceduralShader::Marble),
+        "wood" => Some(ProceduralShader::Wood),
+        "carbon" => Some(ProceduralShader::Carbon),
+        _ => None,
+    }
+}
+
+fn parse_axis(v: &JsonVal) -> u8 {
+    if let Some(s) = v.as_str() {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "y" | "1" => 1,
+            "z" | "2" => 2,
+            _ => 0,
+        }
+    } else {
+        v.as_usize().unwrap_or(0).min(2) as u8
+    }
+}
+
+fn apply_common_props(obj: &mut forgemesh_core::scene::SceneObject, req: &JsonVal) {
+    if let Some(p) = req.get_vec3("position") {
+        obj.transform.position = Vec3::new(p[0], p[1], p[2]);
+    }
+    if let Some(r) = req.get_vec3("rotation") {
+        obj.transform.rotation_deg = Vec3::new(r[0], r[1], r[2]);
+    }
+    if let Some(s) = req.get_vec3("scale") {
+        obj.transform.scale = Vec3::new(s[0], s[1], s[2]);
+    }
+    if let Some(c) = req.get_vec3("color") {
+        obj.material.base_color = Color::rgb(c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0));
+    }
+    if let Some(m) = req.get_f32("metallic") {
+        obj.material.metallic = m.clamp(0.0, 1.0);
+    }
+    if let Some(r) = req.get_f32("roughness") {
+        obj.material.roughness = r.clamp(0.04, 1.0);
+    }
+    if let Some(e) = req.get_vec3("emissive") {
+        obj.material.emissive = Color::rgb(e[0].clamp(0.0, 4.0), e[1].clamp(0.0, 4.0), e[2].clamp(0.0, 4.0));
+    }
+    if let Some(sh) = req.get_str("shader").and_then(parse_shader) {
+        obj.material.shader = sh;
+    }
+    if let Some(sc) = req.get_f32("shader_scale") {
+        obj.material.shader_scale = sc.clamp(0.5, 24.0);
+    }
+    if let Some(sm) = req.get_bool("smooth_shaded") {
+        obj.smooth_shaded = sm;
+    }
+}
+
+fn spawn_mesh_obj(st: &mut AppState, name: &str, mesh: Mesh, req: &JsonVal, undo_label: &str) -> String {
+    if mesh.vertices.is_empty() || mesh.faces.is_empty() {
+        return err_json("Generated mesh is empty (check input coordinates/profile)");
+    }
+    st.scene.push_undo(undo_label);
+    let id = st.scene.add_object(name, mesh);
+    let (nv, nf, nt) = if let Some(obj) = st.scene.objects.iter_mut().find(|o| o.id == id) {
+        apply_common_props(obj, req);
+        let st_m = obj.mesh.stats();
+        (st_m.vertices, st_m.faces, st_m.triangles)
+    } else {
+        (0, 0, 0)
+    };
+    st.rebuild_buffers();
+    ok_json(format!(
+        "\"id\":{},\"name\":\"{}\",\"verts\":{},\"faces\":{},\"tris\":{}",
+        id, escape_json(name), nv, nf, nt
+    ))
+}
+
+fn find_target_id(st: &AppState, req: &JsonVal, key: &str) -> Option<u64> {
+    req.get_u64(key).or(st.scene.selected_id)
+}
+
+fn parse_points_2d(val: &JsonVal) -> Vec<(f32, f32)> {
+    let mut out = Vec::new();
+    if let Some(arr) = val.as_arr() {
+        for item in arr {
+            if let Some(pt) = item.as_arr() {
+                if pt.len() >= 2 {
+                    if let (Some(a), Some(b)) = (pt[0].as_f32(), pt[1].as_f32()) {
+                        out.push((a, b));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_points_3d(val: &JsonVal) -> Vec<Vec3> {
+    let mut out = Vec::new();
+    if let Some(arr) = val.as_arr() {
+        for item in arr {
+            if let Some(pt) = item.as_arr() {
+                if pt.len() >= 3 {
+                    if let (Some(x), Some(y), Some(z)) = (pt[0].as_f32(), pt[1].as_f32(), pt[2].as_f32()) {
+                        out.push(Vec3::new(x, y, z));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_f32_vec(val: &JsonVal) -> Vec<f32> {
+    let mut out = Vec::new();
+    if let Some(arr) = val.as_arr() {
+        for item in arr {
+            if let Some(v) = item.as_f32() {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
+fn cmd_create_mesh(st: &mut AppState, req: &JsonVal) -> String {
+    let name = req.get_str("name").unwrap_or("NativeMesh");
+    let verts = match req.get("vertices") {
+        Some(v) => parse_points_3d(v),
+        None => return err_json("create_mesh requires 'vertices'"),
+    };
+    let mut faces = Vec::new();
+    if let Some(farr) = req.get("faces").and_then(|v| v.as_arr()) {
+        for f in farr {
+            if let Some(idxs) = f.as_arr() {
+                let mut face = Vec::with_capacity(idxs.len());
+                let mut valid = true;
+                for idx in idxs {
+                    if let Some(i) = idx.as_usize() {
+                        if i < verts.len() {
+                            face.push(i);
+                        } else {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if valid && face.len() >= 3 {
+                    faces.push(face);
+                }
+            }
+        }
+    }
+    if verts.len() < 3 || faces.is_empty() {
+        return err_json("create_mesh needs >= 3 vertices and >= 1 valid face");
+    }
+    let mesh = Mesh::new(verts, faces);
+    spawn_mesh_obj(st, name, mesh, req, "Native Create Mesh")
+}
+
+fn cmd_create_loft(st: &mut AppState, req: &JsonVal) -> String {
+    let name = req.get_str("name").unwrap_or("LoftMesh");
+    let mut rings = Vec::new();
+    if let Some(rarr) = req.get("rings").and_then(|v| v.as_arr()) {
+        for r in rarr {
+            rings.push(parse_points_3d(r));
+        }
+    }
+    if rings.len() < 2 {
+        return err_json("create_loft requires >= 2 rings");
+    }
+    let cap_bottom = req.get_bool("cap_bottom").unwrap_or(true);
+    let cap_top = req.get_bool("cap_top").unwrap_or(true);
+    let closed_u = req.get_bool("closed_u").unwrap_or(true);
+    let mesh = cad::parametric_loft(&rings, cap_bottom, cap_top, closed_u);
+    spawn_mesh_obj(st, name, mesh, req, "Native Create Loft")
+}
+
+fn cmd_create_lathe(st: &mut AppState, req: &JsonVal) -> String {
+    let name = req.get_str("name").unwrap_or("LatheMesh");
+    let profile = match req.get("profile") {
+        Some(v) => parse_points_2d(v),
+        None => return err_json("create_lathe requires 'profile' [[r,y], ...]"),
+    };
+    if profile.len() < 2 {
+        return err_json("create_lathe profile needs >= 2 points");
+    }
+    let segments = req.get_usize("segments").unwrap_or(24);
+    let arc_deg = req.get_f32("arc_deg").unwrap_or(360.0);
+    let cap_ends = req.get_bool("cap_ends").unwrap_or(true);
+    let mesh = cad::parametric_lathe(&profile, segments, arc_deg, cap_ends);
+    spawn_mesh_obj(st, name, mesh, req, "Native Create Lathe")
+}
+
+fn cmd_create_sweep(st: &mut AppState, req: &JsonVal) -> String {
+    let name = req.get_str("name").unwrap_or("SweepMesh");
+    let path = match req.get("path") {
+        Some(v) => parse_points_3d(v),
+        None => return err_json("create_sweep requires 'path' [[x,y,z], ...]"),
+    };
+    if path.len() < 2 {
+        return err_json("create_sweep path needs >= 2 points");
+    }
+    let profile = if let Some(pv) = req.get("profile") {
+        parse_points_2d(pv)
+    } else {
+        let radius = req.get_f32("radius").unwrap_or(0.15).max(0.005);
+        let psegs = req.get_usize("profile_segments").unwrap_or(12).clamp(3, 64);
+        let mut circ = Vec::with_capacity(psegs);
+        for i in 0..psegs {
+            let th = 2.0 * std::f32::consts::PI * (i as f32) / (psegs as f32);
+            circ.push((radius * th.cos(), radius * th.sin()));
+        }
+        circ
+    };
+    let scales = req.get("scales").map(parse_f32_vec);
+    let twists = req.get("twists_deg").map(parse_f32_vec);
+    let smooth_subdivs = req.get_usize("smooth_subdivs").unwrap_or(0);
+    let closed_path = req.get_bool("closed_path").unwrap_or(false);
+    let cap_ends = req.get_bool("cap_ends").unwrap_or(true);
+
+    let mesh = cad::parametric_sweep(
+        &path,
+        &profile,
+        scales.as_deref(),
+        twists.as_deref(),
+        smooth_subdivs,
+        closed_path,
+        cap_ends,
+    );
+    spawn_mesh_obj(st, name, mesh, req, "Native Create Sweep")
+}
+
+fn cmd_create_extrude_2d(st: &mut AppState, req: &JsonVal) -> String {
+    let name = req.get_str("name").unwrap_or("Extrude2D");
+    let polygon = match req.get("polygon") {
+        Some(v) => parse_points_2d(v),
+        None => return err_json("create_extrude_2d requires 'polygon' [[x,z], ...]"),
+    };
+    if polygon.len() < 3 {
+        return err_json("create_extrude_2d polygon needs >= 3 points");
+    }
+    let depth = req.get_f32("depth").unwrap_or(0.25);
+    let bevel_size = req.get_f32("bevel_size").unwrap_or(0.0);
+    let bevel_segments = req.get_usize("bevel_segments").unwrap_or(2);
+    let mesh = cad::parametric_extrude_polygon(&polygon, depth, bevel_size, bevel_segments);
+    spawn_mesh_obj(st, name, mesh, req, "Native Create Extrude 2D")
+}
+
+fn cmd_boolean_op(st: &mut AppState, req: &JsonVal) -> String {
+    let target_id = match req.get_u64("target_id").or(st.scene.selected_id) {
+        Some(id) => id,
+        None => return err_json("boolean_op requires target_id"),
+    };
+    let cutter_id = match req.get_u64("cutter_id") {
+        Some(id) => id,
+        None => return err_json("boolean_op requires cutter_id"),
+    };
+    if target_id == cutter_id {
+        return err_json("target_id and cutter_id must differ");
+    }
+    let op = match req.get_str("op").unwrap_or("subtract").to_ascii_lowercase().as_str() {
+        "union" | "add" => BooleanOp::Union,
+        "intersect" | "intersection" => BooleanOp::Intersect,
+        _ => BooleanOp::Subtract,
+    };
+    let resolution = req.get_usize("resolution").unwrap_or(28).clamp(8, 64);
+    let keep_cutter = req.get_bool("keep_cutter").unwrap_or(false);
+
+    let (mesh_a, mat_a, smooth_a, base_name) = match st.scene.objects.iter().find(|o| o.id == target_id) {
+        Some(o) => (o.world_mesh(None), o.material.clone(), o.smooth_shaded, o.name.clone()),
+        None => return err_json("target_id not found"),
+    };
+    let mesh_b = match st.scene.objects.iter().find(|o| o.id == cutter_id) {
+        Some(o) => o.world_mesh(None),
+        None => return err_json("cutter_id not found"),
+    };
+
+    let result_mesh = cad::csg_boolean(&mesh_a, &mesh_b, op, resolution);
+    if result_mesh.vertices.is_empty() || result_mesh.faces.is_empty() {
+        return err_json("Boolean operation produced empty mesh (shapes may not overlap for intersect or fully subtracted)");
+    }
+
+    st.scene.push_undo("CSG Boolean");
+    let stats = result_mesh.stats();
+    let final_name = req.get_str("name").map(|s| s.to_string()).unwrap_or(base_name);
+
+    if let Some(target) = st.scene.objects.iter_mut().find(|o| o.id == target_id) {
+        target.mesh = result_mesh;
+        target.name = final_name.clone();
+        target.transform = forgemesh_core::scene::Transform::default();
+        target.modifiers.clear();
+        target.material = mat_a;
+        target.smooth_shaded = smooth_a;
+    }
+    if !keep_cutter {
+        st.scene.objects.retain(|o| o.id != cutter_id);
+        st.scene.selected_ids.remove(&cutter_id);
+    }
+    st.scene.select_single(target_id);
+    st.rebuild_buffers();
+
+    ok_json(format!(
+        "\"id\":{},\"name\":\"{}\",\"verts\":{},\"faces\":{},\"tris\":{},\"resolution\":{}",
+        target_id, escape_json(&final_name), stats.vertices, stats.faces, stats.triangles, resolution
+    ))
+}
+
+fn cmd_modifier(st: &mut AppState, req: &JsonVal) -> String {
+    let id = match find_target_id(st, req, "id") {
+        Some(v) => v,
+        None => return err_json("No target object selected"),
+    };
+    let action = req.get_str("action").unwrap_or("add").to_ascii_lowercase();
+
+    if action == "list" {
+        let obj = match st.scene.objects.iter().find(|o| o.id == id) {
+            Some(o) => o,
+            None => return err_json("Object not found"),
+        };
+        let mut items = Vec::new();
+        for (i, m) in obj.modifiers.iter().enumerate() {
+            items.push(format!(
+                "{{\"index\":{},\"label\":\"{}\",\"enabled\":{}}}",
+                i, escape_json(&m.kind.label()), m.enabled
+            ));
+        }
+        return ok_json(format!("\"id\":{},\"modifiers\":[{}]", id, items.join(",")));
+    }
+
+    st.scene.push_undo("Modifier Stack");
+    let obj = match st.scene.objects.iter_mut().find(|o| o.id == id) {
+        Some(o) => o,
+        None => return err_json("Object not found"),
+    };
+
+    let msg: String = match action.as_str() {
+        "add" => {
+            let kind_str = req.get_str("kind").unwrap_or("subsurf").to_ascii_lowercase();
+            let kind = match kind_str.as_str() {
+                "mirror" => {
+                    let ax = req.get("axis").map(parse_axis).unwrap_or(0);
+                    ModifierKind::Mirror(ax)
+                }
+                "subsurf" | "subdivide" => {
+                    let lvl = req.get_usize("levels").unwrap_or(1).clamp(1, 3) as u32;
+                    ModifierKind::Subsurf(lvl)
+                }
+                "solidify" => {
+                    let thick = req.get_f32("thickness").unwrap_or(0.08).clamp(0.002, 2.0);
+                    ModifierKind::Solidify(thick)
+                }
+                "bevel" => {
+                    let amt = req.get_f32("amount").unwrap_or(0.12).clamp(0.02, 0.45);
+                    ModifierKind::Bevel(amt)
+                }
+                "array_linear" | "array" => {
+                    let count = req.get_usize("count").unwrap_or(3).clamp(2, 32);
+                    let step = req.get_f32("step").unwrap_or(1.5);
+                    ModifierKind::ArrayLinear(count, step)
+                }
+                "array_radial" | "radial" => {
+                    let count = req.get_usize("count").unwrap_or(6).clamp(2, 48);
+                    let radius = req.get_f32("radius").unwrap_or(1.2);
+                    ModifierKind::ArrayRadial(count, radius)
+                }
+                "twist" => {
+                    let ang = req.get_f32("angle").unwrap_or(45.0);
+                    ModifierKind::Twist(ang)
+                }
+                "taper" => {
+                    let fac = req.get_f32("factor").unwrap_or(0.35);
+                    ModifierKind::Taper(fac)
+                }
+                "bend" => {
+                    let ang = req.get_f32("angle").unwrap_or(35.0);
+                    ModifierKind::Bend(ang)
+                }
+                other => return err_json(&format!("Unknown modifier kind '{}'", other)),
+            };
+            let label = kind.label();
+            obj.modifiers.push(ModifierEntry { kind, enabled: true });
+            format!("Added {}", label)
+        }
+        "apply" => {
+            let baked = obj.evaluated_mesh();
+            obj.mesh = baked;
+            obj.modifiers.clear();
+            "Applied all modifiers to base mesh".into()
+        }
+        "remove" => {
+            if let Some(idx) = req.get_usize("index") {
+                if idx < obj.modifiers.len() {
+                    let rem = obj.modifiers.remove(idx);
+                    format!("Removed {}", rem.kind.label())
+                } else {
+                    return err_json("Modifier index out of range");
+                }
+            } else if let Some(rem) = obj.modifiers.pop() {
+                format!("Removed {}", rem.kind.label())
+            } else {
+                "No modifiers to remove".into()
+            }
+        }
+        "toggle" => {
+            let idx = req.get_usize("index").unwrap_or(obj.modifiers.len().saturating_sub(1));
+            if idx < obj.modifiers.len() {
+                obj.modifiers[idx].enabled = !obj.modifiers[idx].enabled;
+                format!("Toggled {} -> {}", obj.modifiers[idx].kind.label(), obj.modifiers[idx].enabled)
+            } else {
+                return err_json("Modifier index out of range");
+            }
+        }
+        "clear" => {
+            obj.modifiers.clear();
+            "Cleared modifier stack".into()
+        }
+        other => return err_json(&format!("Unknown modifier action '{}'", other)),
+    };
+
+    let eval_stats = obj.evaluated_mesh().stats();
+    let count = obj.modifiers.len();
+    st.rebuild_buffers();
+    ok_json(format!(
+        "\"id\":{},\"message\":\"{}\",\"modifier_count\":{},\"eval_verts\":{},\"eval_faces\":{},\"eval_tris\":{}",
+        id, escape_json(&msg), count, eval_stats.vertices, eval_stats.faces, eval_stats.triangles
+    ))
+}
+
+fn cmd_set_material_ex(st: &mut AppState, req: &JsonVal) -> String {
+    let id = match find_target_id(st, req, "id") {
+        Some(v) => v,
+        None => return err_json("No target object selected"),
+    };
+    let obj = match st.scene.objects.iter_mut().find(|o| o.id == id) {
+        Some(o) => o,
+        None => return err_json("Object not found"),
+    };
+    apply_common_props(obj, req);
+    let sh_name = obj.material.shader.as_str().to_string();
+    let smooth = obj.smooth_shaded;
+    st.rebuild_buffers();
+    ok_json(format!(
+        "\"id\":{},\"shader\":\"{}\",\"smooth_shaded\":{}",
+        id, escape_json(&sh_name), smooth
+    ))
+}
+
+fn select_faces_by_filter(mesh: &Mesh, req: &JsonVal) -> Vec<usize> {
+    if let Some(arr) = req.get("face_indices").and_then(|v| v.as_arr()) {
+        let mut out = Vec::new();
+        for v in arr {
+            if let Some(i) = v.as_usize() {
+                if i < mesh.faces.len() {
+                    out.push(i);
+                }
+            }
+        }
+        return out;
+    }
+    let sel = req.get_str("select_by").unwrap_or("all").to_ascii_lowercase();
+    let dot_thresh = req.get_f32("normal_dot").unwrap_or(0.5);
+    match sel.as_str() {
+        "all" => (0..mesh.faces.len()).collect(),
+        "top" => (0..mesh.faces.len()).filter(|&i| mesh.face_normal(i).y >= dot_thresh).collect(),
+        "bottom" => (0..mesh.faces.len()).filter(|&i| mesh.face_normal(i).y <= -dot_thresh).collect(),
+        "front" => (0..mesh.faces.len()).filter(|&i| mesh.face_normal(i).z >= dot_thresh).collect(),
+        "back" => (0..mesh.faces.len()).filter(|&i| mesh.face_normal(i).z <= -dot_thresh).collect(),
+        "right" => (0..mesh.faces.len()).filter(|&i| mesh.face_normal(i).x >= dot_thresh).collect(),
+        "left" => (0..mesh.faces.len()).filter(|&i| mesh.face_normal(i).x <= -dot_thresh).collect(),
+        "normal" => {
+            let n = req.get_vec3("normal").map(|v| Vec3::new(v[0], v[1], v[2]).normalize()).unwrap_or(Vec3::Y);
+            (0..mesh.faces.len()).filter(|&i| mesh.face_normal(i).dot(n) >= dot_thresh).collect()
+        }
+        "box" => {
+            let bmin = req.get_vec3("box_min").unwrap_or([-1e9, -1e9, -1e9]);
+            let bmax = req.get_vec3("box_max").unwrap_or([1e9, 1e9, 1e9]);
+            (0..mesh.faces.len())
+                .filter(|&i| {
+                    let c = mesh.face_center(i);
+                    c.x >= bmin[0] && c.x <= bmax[0]
+                        && c.y >= bmin[1] && c.y <= bmax[1]
+                        && c.z >= bmin[2] && c.z <= bmax[2]
+                })
+                .collect()
+        }
+        _ => (0..mesh.faces.len()).collect(),
+    }
+}
+
+fn cmd_edit_elements(st: &mut AppState, req: &JsonVal) -> String {
+    let id = match find_target_id(st, req, "id") {
+        Some(v) => v,
+        None => return err_json("No target object selected"),
+    };
+    let op = req.get_str("op").unwrap_or("").to_ascii_lowercase();
+    if op.is_empty() {
+        return err_json("edit_elements requires 'op'");
+    }
+
+    if op == "duplicate" {
+        let clone_src = match st.scene.objects.iter().find(|o| o.id == id) {
+            Some(o) => o.clone(),
+            None => return err_json("Object not found"),
+        };
+        st.scene.push_undo("Duplicate Object");
+        let new_name = req.get_str("name").map(|s| s.to_string()).unwrap_or_else(|| format!("{}_Copy", clone_src.name));
+        let new_id = st.scene.add_object(&new_name, clone_src.mesh.clone());
+        if let Some(dst) = st.scene.objects.iter_mut().find(|o| o.id == new_id) {
+            dst.transform = clone_src.transform;
+            dst.material = clone_src.material;
+            dst.modifiers = clone_src.modifiers;
+            dst.smooth_shaded = clone_src.smooth_shaded;
+            if let Some(d) = req.get_vec3("delta") {
+                dst.transform.position += Vec3::new(d[0], d[1], d[2]);
+            }
+            apply_common_props(dst, req);
+        }
+        st.rebuild_buffers();
+        return ok_json(format!("\"id\":{},\"name\":\"{}\"", new_id, escape_json(&new_name)));
+    }
+
+    if op == "merge_with" {
+        let other_id = match req.get_u64("other_id") {
+            Some(v) => v,
+            None => return err_json("merge_with requires 'other_id'"),
+        };
+        if other_id == id {
+            return err_json("Cannot merge object with itself");
+        }
+        let a_mesh = match st.scene.objects.iter().find(|o| o.id == id) {
+            Some(o) => o.world_mesh(None),
+            None => return err_json("Target object not found"),
+        };
+        let b_mesh = match st.scene.objects.iter().find(|o| o.id == other_id) {
+            Some(o) => o.world_mesh(None),
+            None => return err_json("other_id not found"),
+        };
+        st.scene.push_undo("Merge Objects");
+        let merged = poly_ops::merge(&a_mesh, &b_mesh);
+        let stats = merged.stats();
+        if let Some(dst) = st.scene.objects.iter_mut().find(|o| o.id == id) {
+            dst.mesh = merged;
+            dst.transform = forgemesh_core::scene::Transform::default();
+            dst.modifiers.clear();
+        }
+        st.scene.objects.retain(|o| o.id != other_id);
+        st.scene.selected_ids.remove(&other_id);
+        st.scene.select_single(id);
+        st.rebuild_buffers();
+        return ok_json(format!(
+            "\"id\":{},\"verts\":{},\"faces\":{},\"tris\":{}",
+            id, stats.vertices, stats.faces, stats.triangles
+        ));
+    }
+
+    st.scene.push_undo(&format!("Edit {}", op));
+    let obj = match st.scene.objects.iter_mut().find(|o| o.id == id) {
+        Some(o) => o,
+        None => return err_json("Object not found"),
+    };
+    let faces = select_faces_by_filter(&obj.mesh, req);
+    let sel_count = faces.len();
+
+    match op.as_str() {
+        "extrude" => {
+            let dist = req.get_f32("distance").unwrap_or(0.35);
+            poly_ops::extrude_faces(&mut obj.mesh, &faces, dist);
+        }
+        "inset" => {
+            let ratio = req.get_f32("ratio").unwrap_or(0.25);
+            poly_ops::inset_faces(&mut obj.mesh, &faces, ratio);
+        }
+        "bevel" => {
+            let amount = req.get_f32("amount").unwrap_or(0.15);
+            poly_ops::bevel_faces(&mut obj.mesh, &faces, amount);
+        }
+        "translate" => {
+            let d = req.get_vec3("delta").unwrap_or([0.0, 0.25, 0.0]);
+            let delta = Vec3::new(d[0], d[1], d[2]);
+            let mut vset = HashSet::new();
+            for &fi in &faces {
+                for &vi in &obj.mesh.faces[fi] {
+                    vset.insert(vi);
+                }
+            }
+            for vi in vset {
+                obj.mesh.vertices[vi] += delta;
+            }
+        }
+        "scale" => {
+            let s = req.get_vec3("scale_xyz").unwrap_or([1.15, 1.15, 1.15]);
+            let mut vset = HashSet::new();
+            for &fi in &faces {
+                for &vi in &obj.mesh.faces[fi] {
+                    vset.insert(vi);
+                }
+            }
+            if !vset.is_empty() {
+                let mut c = Vec3::ZERO;
+                for &vi in &vset { c += obj.mesh.vertices[vi]; }
+                c = c / (vset.len() as f32);
+                let sf = Vec3::new(s[0], s[1], s[2]);
+                for vi in vset {
+                    let p = obj.mesh.vertices[vi] - c;
+                    obj.mesh.vertices[vi] = c + p * sf;
+                }
+            }
+        }
+        "rotate" => {
+            let r = req.get_vec3("rot_deg").unwrap_or([0.0, 15.0, 0.0]);
+            let mut vset = HashSet::new();
+            for &fi in &faces {
+                for &vi in &obj.mesh.faces[fi] {
+                    vset.insert(vi);
+                }
+            }
+            if !vset.is_empty() {
+                let mut c = Vec3::ZERO;
+                for &vi in &vset { c += obj.mesh.vertices[vi]; }
+                c = c / (vset.len() as f32);
+                let m = forgemesh_core::math::Mat4::from_euler_deg(Vec3::new(r[0], r[1], r[2]));
+                for vi in vset {
+                    let p = obj.mesh.vertices[vi] - c;
+                    obj.mesh.vertices[vi] = c + m.transform_point(p);
+                }
+            }
+        }
+        "delete_faces" => {
+            let fset: HashSet<usize> = faces.into_iter().collect();
+            let mut kept = Vec::with_capacity(obj.mesh.faces.len());
+            for (i, f) in obj.mesh.faces.iter().enumerate() {
+                if !fset.contains(&i) {
+                    kept.push(f.clone());
+                }
+            }
+            obj.mesh.faces = kept;
+        }
+        "subdivide" => {
+            let levels = req.get_usize("levels").unwrap_or(1).clamp(1, 3);
+            obj.mesh = poly_ops::subdivide_catmull_clark(&obj.mesh, levels);
+        }
+        "poke" => {
+            let offset = req.get_f32("distance").unwrap_or(0.08);
+            poly_ops::poke_faces(&mut obj.mesh, offset);
+        }
+        "solidify" => {
+            let thick = req.get_f32("thickness").unwrap_or(0.08);
+            obj.mesh = poly_ops::solidify(&obj.mesh, thick);
+        }
+        "smooth" => {
+            let iters = req.get_usize("levels").unwrap_or(2).clamp(1, 10);
+            let fac = req.get_f32("factor").unwrap_or(0.45);
+            poly_ops::laplacian_smooth(&mut obj.mesh, iters, fac);
+        }
+        "twist" => {
+            let ang = req.get_f32("angle").unwrap_or(45.0);
+            poly_ops::deform_twist(&mut obj.mesh, ang);
+        }
+        "taper" => {
+            let fac = req.get_f32("factor").unwrap_or(0.35);
+            poly_ops::deform_taper(&mut obj.mesh, fac);
+        }
+        "bend" => {
+            let ang = req.get_f32("angle").unwrap_or(35.0);
+            poly_ops::deform_bend(&mut obj.mesh, ang);
+        }
+        "flip_normals" => {
+            for f in &mut obj.mesh.faces {
+                f.reverse();
+            }
+        }
+        "drop_to_floor" => {
+            poly_ops::drop_to_floor(&mut obj.mesh);
+        }
+        "center_origin" => {
+            poly_ops::center_origin(&mut obj.mesh);
+        }
+        "mirror" => {
+            let ax = req.get("axis").map(parse_axis).unwrap_or(0);
+            let axis = match ax { 1 => Axis::Y, 2 => Axis::Z, _ => Axis::X };
+            obj.mesh = poly_ops::mirror_merge(&obj.mesh, axis);
+        }
+        other => return err_json(&format!("Unknown edit_elements op '{}'", other)),
+    }
+
+    obj.mesh.ensure_attributes();
+    let stats = obj.mesh.stats();
+    st.rebuild_buffers();
+    ok_json(format!(
+        "\"id\":{},\"op\":\"{}\",\"affected_faces\":{},\"verts\":{},\"faces\":{},\"tris\":{}",
+        id, escape_json(&op), sel_count, stats.vertices, stats.faces, stats.triangles
+    ))
+}
+
+fn cmd_sculpt_dab(st: &mut AppState, req: &JsonVal) -> String {
+    let id = match find_target_id(st, req, "id") {
+        Some(v) => v,
+        None => return err_json("No target object selected"),
+    };
+    let center = match req.get_vec3("center") {
+        Some(c) => Vec3::new(c[0], c[1], c[2]),
+        None => return err_json("sculpt_dab requires 'center' [x,y,z]"),
+    };
+    let delta = req.get_vec3("delta").map(|d| Vec3::new(d[0], d[1], d[2])).unwrap_or(Vec3::ZERO);
+    let radius = req.get_f32("radius").unwrap_or(0.45).max(0.02);
+    let strength = req.get_f32("strength").unwrap_or(0.35).clamp(-2.0, 2.0);
+    let sym_x = req.get_bool("sym_x").unwrap_or(false);
+    let kind = match req.get_str("kind").unwrap_or("clay").to_ascii_lowercase().as_str() {
+        "grab" => SculptBrushKind::Grab,
+        "inflate" => SculptBrushKind::Inflate,
+        "crease" | "pinch" => SculptBrushKind::Crease,
+        "smooth" => SculptBrushKind::Smooth,
+        "flatten" => SculptBrushKind::Flatten,
+        _ => SculptBrushKind::Clay,
+    };
+
+    st.scene.push_undo("Sculpt Dab");
+    let obj = match st.scene.objects.iter_mut().find(|o| o.id == id) {
+        Some(o) => o,
+        None => return err_json("Object not found"),
+    };
+    let invert = strength < 0.0;
+    let brush = SculptBrush { kind, radius, strength: strength.abs(), symmetry_x: sym_x, invert };
+    sculpt::apply_stroke(&mut obj.mesh, center, delta, brush);
+    let stats = obj.mesh.stats();
+    st.rebuild_buffers();
+    ok_json(format!("\"id\":{},\"verts\":{},\"faces\":{}", id, stats.vertices, stats.faces))
+}
+
+fn cmd_set_camera_exact(st: &mut AppState, req: &JsonVal) -> String {
+    if let Some(y) = req.get_f32("yaw_deg") {
+        st.camera.yaw_deg = y;
+    }
+    if let Some(p) = req.get_f32("pitch_deg") {
+        st.camera.pitch_deg = p.clamp(-88.0, 88.0);
+    }
+    if let Some(d) = req.get_f32("distance") {
+        st.camera.distance = d.clamp(0.4, 80.0);
+    }
+    if let Some(t) = req.get_vec3("target") {
+        st.camera.target = Vec3::new(t[0], t[1], t[2]);
+    }
+    if let Some(f) = req.get_f32("fov_deg") {
+        st.camera.fov_deg = f.clamp(15.0, 110.0);
+    }
+    ok_json(format!(
+        "\"yaw_deg\":{:.2},\"pitch_deg\":{:.2},\"distance\":{:.2},\"target\":[{:.3},{:.3},{:.3}]",
+        st.camera.yaw_deg, st.camera.pitch_deg, st.camera.distance,
+        st.camera.target.x, st.camera.target.y, st.camera.target.z
+    ))
+}
+
+fn cmd_paint_uv(st: &mut AppState, req: &JsonVal) -> String {
+    let id = match find_target_id(st, req, "id") {
+        Some(v) => v,
+        None => return err_json("No target object selected"),
+    };
+    let c = req.get_vec3("color").unwrap_or([1.0, 0.3, 0.2]);
+    let color = Color::rgb(c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0));
+    let op = req.get_str("op").unwrap_or("circle").to_ascii_lowercase();
+
+    let obj = match st.scene.objects.iter_mut().find(|o| o.id == id) {
+        Some(o) => o,
+        None => return err_json("Object not found"),
+    };
+    if op == "fill" {
+        for px in &mut obj.texture.pixels {
+            *px = color;
+        }
+    } else {
+        let uv = req.get_vec2("uv").unwrap_or([0.5, 0.5]);
+        let radius = req.get_f32("radius").unwrap_or(0.15).clamp(0.01, 1.0);
+        let opacity = req.get_f32("opacity").unwrap_or(1.0).clamp(0.01, 1.0);
+        obj.texture.paint_uv_circle(Vec2::new(uv[0], uv[1]), radius, color, opacity);
+    }
+    st.rebuild_buffers();
+    ok_json(format!("\"id\":{},\"op\":\"{}\"", id, escape_json(&op)))
+}
+
+fn cmd_voxel_ops(st: &mut AppState, req: &JsonVal) -> String {
+    let op = req.get_str("op").unwrap_or("add").to_ascii_lowercase();
+    let c = req.get_vec3("color").unwrap_or([0.85, 0.25, 0.25]);
+    let color = Color::rgb(c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0));
+    let stud = req.get_bool("stud").unwrap_or(true);
+
+    match op.as_str() {
+        "add" => {
+            let p = req.get_vec3("pos").unwrap_or([0.0, 0.0, 0.0]);
+            st.scene.voxel_grid.set(p[0].round() as i32, p[1].round() as i32, p[2].round() as i32, color, stud);
+        }
+        "remove" => {
+            let p = req.get_vec3("pos").unwrap_or([0.0, 0.0, 0.0]);
+            st.scene.voxel_grid.remove(p[0].round() as i32, p[1].round() as i32, p[2].round() as i32);
+        }
+        "fill_box" => {
+            let mn = req.get_vec3("min").unwrap_or([0.0, 0.0, 0.0]);
+            let mx = req.get_vec3("max").unwrap_or([2.0, 0.0, 2.0]);
+            let x0 = mn[0].round() as i32; let x1 = mx[0].round() as i32;
+            let y0 = mn[1].round() as i32; let y1 = mx[1].round() as i32;
+            let z0 = mn[2].round() as i32; let z1 = mx[2].round() as i32;
+            for x in x0.min(x1)..=x0.max(x1) {
+                for y in y0.min(y1)..=y0.max(y1) {
+                    for z in z0.min(z1)..=z0.max(z1) {
+                        st.scene.voxel_grid.set(x, y, z, color, stud);
+                    }
+                }
+            }
+        }
+        "clear" => {
+            st.scene.voxel_grid.cells.clear();
+        }
+        "rebuild" => {
+            let mesh = st.scene.voxel_grid.to_mesh();
+            let name = req.get_str("name").unwrap_or("VoxelBuild");
+            return spawn_mesh_obj(st, name, mesh, req, "Rebuild Voxel Mesh");
+        }
+        other => return err_json(&format!("Unknown voxel_ops op '{}'", other)),
+    }
+    let count = st.scene.voxel_grid.cells.len();
+    ok_json(format!("\"op\":\"{}\",\"voxel_count\":{}", escape_json(&op), count))
+}
+
+pub fn execute_json_command(raw: &str) -> String {
+    let req = match JsonVal::parse(raw) {
+        Ok(v) => v,
+        Err(e) => return err_json(&format!("JSON parse error: {}", e)),
+    };
+    let cmd = match req.get_str("cmd") {
+        Some(c) => c.to_ascii_lowercase(),
+        None => return err_json("Missing 'cmd' field"),
+    };
+
+    let mut st = state().lock().unwrap();
+    match cmd.as_str() {
+        "create_mesh" => cmd_create_mesh(&mut st, &req),
+        "create_loft" => cmd_create_loft(&mut st, &req),
+        "create_lathe" => cmd_create_lathe(&mut st, &req),
+        "create_sweep" => cmd_create_sweep(&mut st, &req),
+        "create_extrude_2d" => cmd_create_extrude_2d(&mut st, &req),
+        "boolean_op" => cmd_boolean_op(&mut st, &req),
+        "modifier" => cmd_modifier(&mut st, &req),
+        "set_material_ex" => cmd_set_material_ex(&mut st, &req),
+        "edit_elements" => cmd_edit_elements(&mut st, &req),
+        "sculpt_dab" => cmd_sculpt_dab(&mut st, &req),
+        "set_camera_exact" => cmd_set_camera_exact(&mut st, &req),
+        "paint_uv" => cmd_paint_uv(&mut st, &req),
+        "voxel_ops" => cmd_voxel_ops(&mut st, &req),
+        other => err_json(&format!("Unknown native cmd '{}'", other)),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn forgemesh_exec_json(cmd_json: *const c_char) -> *mut c_char {
+    let raw = if cmd_json.is_null() {
+        ""
+    } else {
+        CStr::from_ptr(cmd_json).to_str().unwrap_or("")
+    };
+    let res = execute_json_command(raw);
+    CString::new(res)
+        .unwrap_or_else(|_| CString::new("{\"ok\":false,\"error\":\"null byte\"}").unwrap())
+        .into_raw()
+}

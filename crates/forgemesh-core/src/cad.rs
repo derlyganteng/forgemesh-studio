@@ -1,5 +1,7 @@
-//! Parametric CAD modeling: exact-dimension parts (Tube, Gear, Chamfer Box),
-//! non-destructive modifier stack, and SDF-based solid Boolean CSG (Union/Subtract/Intersect).
+//! Parametric CAD & Blender-grade Procedural Modeling:
+//! - Exact-dimension parts: Tube, Gear, Loft, Lathe (Revolve), Curve Sweep (with Catmull-Rom + Bishop frame), 2D Extrude w/ Bevel
+//! - Non-destructive modifier stack
+//! - SDF/voxel solid Boolean CSG (Union / Subtract / Intersect) guaranteed watertight.
 
 use crate::math::{Aabb, Vec3};
 use crate::mesh::Mesh;
@@ -74,6 +76,360 @@ pub fn parametric_gear(teeth: usize, pitch_radius: f32, tooth_depth: f32, thickn
     Mesh::new(verts, faces)
 }
 
+/// Pure-Rust native Loft through 2+ cross-section rings of equal point count.
+pub fn parametric_loft(rings: &[Vec<Vec3>], cap_bottom: bool, cap_top: bool, closed_u: bool) -> Mesh {
+    if rings.len() < 2 {
+        return Mesh::empty();
+    }
+    let ring_len = rings[0].len();
+    if ring_len < 2 || rings.iter().any(|r| r.len() != ring_len) {
+        return Mesh::empty();
+    }
+    let mut verts = Vec::with_capacity(rings.len() * ring_len + 2);
+    for ring in rings {
+        for &p in ring {
+            verts.push(p);
+        }
+    }
+    let mut faces = Vec::new();
+    let u_edges = if closed_u { ring_len } else { ring_len - 1 };
+    for r in 0..(rings.len() - 1) {
+        let a_base = r * ring_len;
+        let b_base = (r + 1) * ring_len;
+        for i in 0..u_edges {
+            let j = (i + 1) % ring_len;
+            faces.push(vec![a_base + i, a_base + j, b_base + j, b_base + i]);
+        }
+    }
+    if closed_u && ring_len >= 3 {
+        if cap_bottom {
+            let mut c = Vec3::ZERO;
+            for &p in &rings[0] { c += p; }
+            let ci = verts.len();
+            verts.push(c / (ring_len as f32));
+            for i in 0..ring_len {
+                let j = (i + 1) % ring_len;
+                faces.push(vec![ci, j, i]);
+            }
+        }
+        if cap_top {
+            let last_base = (rings.len() - 1) * ring_len;
+            let mut c = Vec3::ZERO;
+            for &p in &rings[rings.len() - 1] { c += p; }
+            let ci = verts.len();
+            verts.push(c / (ring_len as f32));
+            for i in 0..ring_len {
+                let j = (i + 1) % ring_len;
+                faces.push(vec![ci, last_base + i, last_base + j]);
+            }
+        }
+    }
+    Mesh::new(verts, faces)
+}
+
+/// Parametric Lathe / Revolve: revolves a 2D `(radius, y)` profile around the Y axis.
+/// Produces clean quad topology with automatic pole welding when `radius <= 1e-4`.
+pub fn parametric_lathe(profile: &[(f32, f32)], segments: usize, arc_deg: f32, cap_ends: bool) -> Mesh {
+    if profile.len() < 2 {
+        return Mesh::empty();
+    }
+    let segs = segments.clamp(3, 128);
+    let arc = arc_deg.clamp(5.0, 360.0);
+    let full_circle = (arc - 360.0).abs() < 0.01;
+    let ring_cols = if full_circle { segs } else { segs + 1 };
+    let arc_rad = arc.to_radians();
+
+    let mut verts = Vec::with_capacity(profile.len() * ring_cols + 2);
+    let mut rows: Vec<Vec<usize>> = Vec::with_capacity(profile.len());
+
+    for &(r_raw, y) in profile {
+        let r = r_raw.max(0.0);
+        if r <= 1e-4 {
+            let idx = verts.len();
+            verts.push(Vec3::new(0.0, y, 0.0));
+            rows.push(vec![idx]);
+        } else {
+            let mut row = Vec::with_capacity(ring_cols);
+            for s in 0..ring_cols {
+                let t = (s as f32) / (segs as f32);
+                let th = t * arc_rad;
+                let (st, ct) = th.sin_cos();
+                let idx = verts.len();
+                verts.push(Vec3::new(r * ct, y, r * st));
+                row.push(idx);
+            }
+            rows.push(row);
+        }
+    }
+
+    let mut faces = Vec::new();
+    for p in 0..(rows.len() - 1) {
+        let a = &rows[p];
+        let b = &rows[p + 1];
+        if a.len() == 1 && b.len() == 1 {
+            continue;
+        } else if a.len() == 1 {
+            let pole = a[0];
+            for s in 0..segs {
+                let next = if full_circle { (s + 1) % segs } else { s + 1 };
+                faces.push(vec![pole, b[next], b[s]]);
+            }
+        } else if b.len() == 1 {
+            let pole = b[0];
+            for s in 0..segs {
+                let next = if full_circle { (s + 1) % segs } else { s + 1 };
+                faces.push(vec![a[s], a[next], pole]);
+            }
+        } else {
+            for s in 0..segs {
+                let next = if full_circle { (s + 1) % segs } else { s + 1 };
+                faces.push(vec![a[s], a[next], b[next], b[s]]);
+            }
+        }
+    }
+
+    if cap_ends && full_circle {
+        if let Some(first) = rows.first() {
+            if first.len() >= 3 {
+                let y0 = profile[0].1;
+                let ci = verts.len();
+                verts.push(Vec3::new(0.0, y0, 0.0));
+                for s in 0..segs {
+                    let next = (s + 1) % segs;
+                    faces.push(vec![ci, first[s], first[next]]);
+                }
+            }
+        }
+        if let Some(last) = rows.last() {
+            if last.len() >= 3 {
+                let y1 = profile[profile.len() - 1].1;
+                let ci = verts.len();
+                verts.push(Vec3::new(0.0, y1, 0.0));
+                for s in 0..segs {
+                    let next = (s + 1) % segs;
+                    faces.push(vec![ci, last[next], last[s]]);
+                }
+            }
+        }
+    }
+
+    Mesh::new(verts, faces)
+}
+
+/// Catmull-Rom spline interpolation for smooth curve sweeps.
+fn catmull_rom(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, t: f32) -> Vec3 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let a = p1 * 2.0;
+    let b = (p2 - p0) * t;
+    let c = (p0 * 2.0 - p1 * 5.0 + p2 * 4.0 - p3) * t2;
+    let d = (-p0 + p1 * 3.0 - p2 * 3.0 + p3) * t3;
+    (a + b + c + d) * 0.5
+}
+
+fn subdivide_path_catmull(
+    path: &[Vec3],
+    scales: Option<&[f32]>,
+    twists: Option<&[f32]>,
+    subdivs: usize,
+    closed: bool,
+) -> (Vec<Vec3>, Vec<f32>, Vec<f32>) {
+    let n = path.len();
+    let get_s = |i: usize| scales.and_then(|arr| arr.get(i).copied()).unwrap_or(1.0);
+    let get_tw = |i: usize| twists.and_then(|arr| arr.get(i).copied()).unwrap_or(0.0);
+
+    if subdivs == 0 || n < 3 {
+        let s_out = (0..n).map(get_s).collect();
+        let tw_out = (0..n).map(get_tw).collect();
+        return (path.to_vec(), s_out, tw_out);
+    }
+
+    let steps = subdivs.clamp(1, 16);
+    let seg_count = if closed { n } else { n - 1 };
+    let mut out_p = Vec::with_capacity(seg_count * steps + 1);
+    let mut out_s = Vec::with_capacity(seg_count * steps + 1);
+    let mut out_tw = Vec::with_capacity(seg_count * steps + 1);
+
+    let pt = |idx: isize| -> Vec3 {
+        if closed {
+            let m = ((idx % n as isize) + n as isize) as usize % n;
+            path[m]
+        } else {
+            let c = idx.clamp(0, (n - 1) as isize) as usize;
+            path[c]
+        }
+    };
+
+    for seg in 0..seg_count {
+        let i0 = seg as isize - 1;
+        let i1 = seg as isize;
+        let i2 = seg as isize + 1;
+        let i3 = seg as isize + 2;
+        let p0 = pt(i0);
+        let p1 = pt(i1);
+        let p2 = pt(i2);
+        let p3 = pt(i3);
+        let s1 = get_s(seg % n);
+        let s2 = get_s((seg + 1) % n);
+        let tw1 = get_tw(seg % n);
+        let tw2 = get_tw((seg + 1) % n);
+
+        for k in 0..steps {
+            let t = (k as f32) / (steps as f32);
+            out_p.push(catmull_rom(p0, p1, p2, p3, t));
+            out_s.push(s1 + (s2 - s1) * t);
+            out_tw.push(tw1 + (tw2 - tw1) * t);
+        }
+    }
+    if !closed {
+        out_p.push(path[n - 1]);
+        out_s.push(get_s(n - 1));
+        out_tw.push(get_tw(n - 1));
+    }
+    (out_p, out_s, out_tw)
+}
+
+/// Blender Curve/Tube Sweep using a twist-free Bishop (parallel-transport) frame.
+pub fn parametric_sweep(
+    path: &[Vec3],
+    profile: &[(f32, f32)],
+    scales: Option<&[f32]>,
+    twists_deg: Option<&[f32]>,
+    smooth_subdivs: usize,
+    closed_path: bool,
+    cap_ends: bool,
+) -> Mesh {
+    if path.len() < 2 || profile.len() < 3 {
+        return Mesh::empty();
+    }
+    let (pts, scs, tws) = subdivide_path_catmull(path, scales, twists_deg, smooth_subdivs, closed_path);
+    let n = pts.len();
+    if n < 2 {
+        return Mesh::empty();
+    }
+
+    let mut tangents = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = if closed_path {
+            let prev = pts[(i + n - 1) % n];
+            let next = pts[(i + 1) % n];
+            (next - prev).normalize()
+        } else if i == 0 {
+            (pts[1] - pts[0]).normalize()
+        } else if i == n - 1 {
+            (pts[n - 1] - pts[n - 2]).normalize()
+        } else {
+            (pts[i + 1] - pts[i - 1]).normalize()
+        };
+        tangents.push(if t.length() < 1e-6 { Vec3::Y } else { t });
+    }
+
+    let t0 = tangents[0];
+    let up_ref = if t0.y.abs() < 0.92 { Vec3::Y } else { Vec3::X };
+    let mut normal = t0.cross(up_ref).normalize();
+    let mut binormal = t0.cross(normal).normalize();
+
+    let mut rings: Vec<Vec<Vec3>> = Vec::with_capacity(n);
+    for i in 0..n {
+        if i > 0 {
+            let prev_t = tangents[i - 1];
+            let curr_t = tangents[i];
+            let axis = prev_t.cross(curr_t);
+            let sin_a = axis.length();
+            if sin_a > 1e-6 {
+                let k = axis * (1.0 / sin_a);
+                let cos_a = prev_t.dot(curr_t).clamp(-1.0, 1.0);
+                let ang = sin_a.atan2(cos_a);
+                let (sa, ca) = ang.sin_cos();
+                normal = (normal * ca + k.cross(normal) * sa + k * (k.dot(normal) * (1.0 - ca))).normalize();
+            }
+            normal = (normal - curr_t * normal.dot(curr_t)).normalize();
+            binormal = curr_t.cross(normal).normalize();
+        }
+
+        let sc = scs[i].max(0.001);
+        let tw = tws[i].to_radians();
+        let (st, ct) = tw.sin_cos();
+        let u_axis = normal * ct + binormal * st;
+        let v_axis = -normal * st + binormal * ct;
+
+        let mut ring = Vec::with_capacity(profile.len());
+        for &(pu, pv) in profile {
+            ring.push(pts[i] + u_axis * (pu * sc) + v_axis * (pv * sc));
+        }
+        rings.push(ring);
+    }
+
+    if closed_path {
+        let mut closed_rings = rings;
+        let first = closed_rings[0].clone();
+        closed_rings.push(first);
+        parametric_loft(&closed_rings, false, false, true)
+    } else {
+        parametric_loft(&rings, cap_ends, cap_ends, true)
+    }
+}
+
+/// Extrude any 2D `(x, z)` polygon along Y (`[-depth/2, +depth/2]`) with optional multi-segment chamfer/bevel.
+pub fn parametric_extrude_polygon(
+    points_2d: &[(f32, f32)],
+    depth: f32,
+    bevel_size: f32,
+    bevel_segments: usize,
+) -> Mesh {
+    if points_2d.len() < 3 {
+        return Mesh::empty();
+    }
+    let mut cx = 0.0f32;
+    let mut cz = 0.0f32;
+    for &(x, z) in points_2d {
+        cx += x;
+        cz += z;
+    }
+    cx /= points_2d.len() as f32;
+    cz /= points_2d.len() as f32;
+
+    let half_d = (depth.abs().max(0.005)) * 0.5;
+    let b_size = bevel_size.max(0.0).min(half_d * 0.48);
+    let b_segs = if b_size > 1e-4 { bevel_segments.clamp(1, 6) } else { 0 };
+
+    let make_ring = |y: f32, inset: f32| -> Vec<Vec3> {
+        points_2d
+            .iter()
+            .map(|&(x, z)| {
+                let dx = x - cx;
+                let dz = z - cz;
+                let len = (dx * dx + dz * dz).sqrt().max(1e-5);
+                let shrink = ((len - inset).max(len * 0.15)) / len;
+                Vec3::new(cx + dx * shrink, y, cz + dz * shrink)
+            })
+            .collect()
+    };
+
+    let mut rings = Vec::new();
+    if b_segs == 0 {
+        rings.push(make_ring(-half_d, 0.0));
+        rings.push(make_ring(half_d, 0.0));
+    } else {
+        for s in 0..=b_segs {
+            let t = (s as f32) / (b_segs as f32);
+            let ang = t * (PI * 0.5);
+            let y = -half_d + b_size * (1.0 - ang.cos());
+            let inset = b_size * (1.0 - ang.sin());
+            rings.push(make_ring(y, inset));
+        }
+        for s in 0..=b_segs {
+            let t = (s as f32) / (b_segs as f32);
+            let ang = t * (PI * 0.5);
+            let y = half_d - b_size + b_size * ang.sin();
+            let inset = b_size * (1.0 - ang.cos());
+            rings.push(make_ring(y, inset));
+        }
+    }
+
+    parametric_loft(&rings, true, true, true)
+}
+
 #[derive(Debug, Clone)]
 pub enum Modifier {
     Mirror(Axis),
@@ -129,7 +485,6 @@ pub enum BooleanOp {
     Intersect,
 }
 
-/// Point-in-mesh winding/raycast test along +X for closed triangle meshes.
 fn point_inside_mesh(p: Vec3, verts: &[Vec3], tris: &[[usize; 3]]) -> bool {
     let mut hits = 0usize;
     let eps = 1e-6;
@@ -137,10 +492,9 @@ fn point_inside_mesh(p: Vec3, verts: &[Vec3], tris: &[[usize; 3]]) -> bool {
         let v0 = verts[i0];
         let v1 = verts[i1];
         let v2 = verts[i2];
-        // Ray origin = p, dir = +X
         let e1 = v1 - v0;
         let e2 = v2 - v0;
-        let h = Vec3::new(0.0, -e2.z, e2.y); // dir.cross(e2)
+        let h = Vec3::new(0.0, -e2.z, e2.y);
         let a = e1.dot(h);
         if a.abs() < eps { continue; }
         let f = 1.0 / a;
@@ -148,7 +502,7 @@ fn point_inside_mesh(p: Vec3, verts: &[Vec3], tris: &[[usize; 3]]) -> bool {
         let u = f * s.dot(h);
         if !(0.0..=1.0).contains(&u) { continue; }
         let q = s.cross(e1);
-        let v = f * q.x; // dir.dot(q)
+        let v = f * q.x;
         if v < 0.0 || u + v > 1.0 { continue; }
         let t = f * e2.dot(q);
         if t > eps {
@@ -160,7 +514,7 @@ fn point_inside_mesh(p: Vec3, verts: &[Vec3], tris: &[[usize; 3]]) -> bool {
 
 /// Robust voxelized solid CSG Boolean (Union / Subtract / Intersect) guaranteed watertight.
 pub fn csg_boolean(a: &Mesh, b: &Mesh, op: BooleanOp, resolution: usize) -> Mesh {
-    let res = resolution.clamp(8, 32);
+    let res = resolution.clamp(8, 64);
     let mut bounds = Aabb::empty();
     for &v in &a.vertices { bounds.expand(v); }
     for &v in &b.vertices { bounds.expand(v); }
@@ -202,7 +556,6 @@ pub fn csg_boolean(a: &Mesh, b: &Mesh, op: BooleanOp, resolution: usize) -> Mesh
         }
     }
 
-    // Emit boundary quads only where solid meets empty space
     let mut verts = Vec::new();
     let mut faces = Vec::new();
     let is_solid = |x: isize, y: isize, z: isize| -> bool {
