@@ -203,6 +203,7 @@ pub struct SceneObject {
     pub parent_id: Option<u64>,
     pub camera_fov_deg: f32,
     pub light_intensity: f32,
+    pub has_custom_texture: bool,
 }
 
 impl SceneObject {
@@ -225,6 +226,7 @@ impl SceneObject {
             parent_id: None,
             camera_fov_deg: 45.0,
             light_intensity: 2.5,
+            has_custom_texture: false,
         };
         obj.mesh.ensure_attributes();
         obj
@@ -965,5 +967,154 @@ impl Scene {
             }
         }
         out
+    }
+
+    /// Exports 14-float interleaved PBR GPU buffer (`pos(3), norm(3), color(3), metallic(1), roughness(1), highlight(1), uv(2)`)
+    /// plus a tightly-packed RGBA8 GPU texture atlas for all objects with `has_custom_texture == true`.
+    /// Vertices without a custom texture emit `uv = (-1.0, -1.0)` so the WGSL shader skips texture sampling.
+    pub fn build_gl_pbr_vertex_buffer_with_atlas(
+        &self,
+        anim_time_sec: Option<f32>,
+        edit_mode_active: bool,
+        selected_faces: &HashSet<usize>,
+        uv_checker: bool,
+    ) -> (Vec<f32>, Vec<u8>, u32, u32) {
+        let mut tex_obj_ids: Vec<u64> = Vec::new();
+        for obj in &self.objects {
+            if obj.visible && obj.is_renderable_mesh() && obj.has_custom_texture {
+                if tex_obj_ids.len() < 16 {
+                    tex_obj_ids.push(obj.id);
+                }
+            }
+        }
+        let (grid, tile_px): (usize, usize) = if tex_obj_ids.is_empty() {
+            (1, 1)
+        } else if tex_obj_ids.len() == 1 {
+            (1, 256)
+        } else if tex_obj_ids.len() <= 4 {
+            (2, 256)
+        } else {
+            (4, 256)
+        };
+        let atlas_w = grid * tile_px;
+        let atlas_h = grid * tile_px;
+        let mut atlas = vec![255u8; atlas_w * atlas_h * 4];
+        if !tex_obj_ids.is_empty() {
+            for (slot, &oid) in tex_obj_ids.iter().enumerate() {
+                if let Some(obj) = self.objects.iter().find(|o| o.id == oid) {
+                    let tx = (slot % grid) * tile_px;
+                    let ty = (slot / grid) * tile_px;
+                    for py in 0..tile_px {
+                        let v = (py as f32 + 0.5) / (tile_px as f32);
+                        for px in 0..tile_px {
+                            let u = (px as f32 + 0.5) / (tile_px as f32);
+                            let c = obj.texture.sample_bilinear(crate::math::Vec2::new(u, v));
+                            let idx = ((ty + py) * atlas_w + (tx + px)) * 4;
+                            atlas[idx] = (c.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+                            atlas[idx + 1] = (c.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+                            atlas[idx + 2] = (c.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+                            atlas[idx + 3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        for obj in &self.objects {
+            if !obj.visible || !obj.is_renderable_mesh() { continue; }
+            let wm = self.object_world_mesh(obj, anim_time_sec);
+            let smooth_normals = if obj.smooth_shaded { Some(wm.compute_vertex_normals()) } else { None };
+            let base = obj.material.base_color;
+            let met = obj.material.metallic.clamp(0.0, 1.0);
+            let rough = obj.material.roughness.clamp(0.05, 1.0);
+            let is_sel_obj = self.selected_id == Some(obj.id);
+            let tex_slot = if !uv_checker && obj.has_custom_texture {
+                tex_obj_ids.iter().position(|&id| id == obj.id)
+            } else {
+                None
+            };
+
+            for (fi, face) in wm.faces.iter().enumerate() {
+                if face.len() < 3 { continue; }
+                let hflag = if is_sel_obj && edit_mode_active && selected_faces.contains(&fi) {
+                    2.0f32
+                } else if is_sel_obj && !edit_mode_active {
+                    1.0f32
+                } else {
+                    0.0f32
+                };
+                for k in 1..(face.len() - 1) {
+                    let a = face[0];
+                    let b = face[k];
+                    let c = face[k + 1];
+                    let pa = wm.vertices[a];
+                    let pb = wm.vertices[b];
+                    let pc = wm.vertices[c];
+                    let flat_n = (pb - pa).cross(pc - pa).normalize();
+                    for (idx, p) in [(a, pa), (b, pb), (c, pc)] {
+                        let n = match &smooth_normals {
+                            Some(sn) => sn[idx],
+                            None => flat_n,
+                        };
+                        let vc = wm.colors.get(idx).copied().unwrap_or(Color::WHITE);
+                        let (mut cr, mut cg, mut cb) = (
+                            (base.r * vc.r).clamp(0.0, 1.0),
+                            (base.g * vc.g).clamp(0.0, 1.0),
+                            (base.b * vc.b).clamp(0.0, 1.0),
+                        );
+                        let mut v_met = met;
+                        let mut v_rough = rough;
+                        let uv = wm.uvs.get(idx).copied().unwrap_or(crate::math::Vec2::ZERO);
+                        let (out_u, out_v) = if let Some(slot) = tex_slot {
+                            let gx = (slot % grid) as f32;
+                            let gy = (slot / grid) as f32;
+                            let inv_g = 1.0 / (grid as f32);
+                            let pad = 0.5 / (atlas_w as f32);
+                            let lu = uv.x.rem_euclid(1.0);
+                            let lv = uv.y.rem_euclid(1.0);
+                            (
+                                gx * inv_g + pad + lu * (inv_g - 2.0 * pad),
+                                gy * inv_g + pad + lv * (inv_g - 2.0 * pad),
+                            )
+                        } else {
+                            (-1.0f32, -1.0f32)
+                        };
+                        if uv_checker {
+                            let cu = (uv.x * 8.0).floor() as i32;
+                            let cv = (uv.y * 8.0).floor() as i32;
+                            if ((cu + cv) & 1) == 0 {
+                                cr = 0.90; cg = 0.92; cb = 0.96;
+                            } else {
+                                cr = 0.20; cg = 0.48; cb = 0.88;
+                            }
+                        } else if obj.material.shader != crate::material::ProceduralShader::Solid {
+                            let (scol, sr, sm) = obj.material.shader.sample(
+                                p, uv, obj.material.shader_scale,
+                                Color::rgb(cr, cg, cb), v_rough, v_met,
+                            );
+                            cr = scol.r; cg = scol.g; cb = scol.b;
+                            v_rough = sr; v_met = sm;
+                        }
+                        if obj.material.emissive.r > 0.01 || obj.material.emissive.g > 0.01 || obj.material.emissive.b > 0.01 {
+                            cr = (cr + obj.material.emissive.r * 0.85).clamp(0.0, 1.0);
+                            cg = (cg + obj.material.emissive.g * 0.85).clamp(0.0, 1.0);
+                            cb = (cb + obj.material.emissive.b * 0.85).clamp(0.0, 1.0);
+                        }
+                        out.extend_from_slice(&[
+                            p.x, p.y, p.z,
+                            n.x, n.y, n.z,
+                            cr, cg, cb,
+                            v_met,
+                            v_rough,
+                            hflag,
+                            out_u,
+                            out_v,
+                        ]);
+                    }
+                }
+            }
+        }
+        (out, atlas, atlas_w as u32, atlas_h as u32)
     }
 }
