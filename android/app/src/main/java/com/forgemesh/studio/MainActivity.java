@@ -193,7 +193,7 @@ public class MainActivity extends Activity {
         defaultShadingIdx = prefs.getInt("default_shading_idx", 0);
         mcpRemoteEnabled = prefs.getBoolean("mcp_remote_enabled", false);
         mcpLocalEnabled = prefs.getBoolean("mcp_local_enabled", false);
-        mcpWorkerUrl = prefs.getString("mcp_worker_url", McpBridgeService.DEFAULT_WORKER_BASE);
+        mcpWorkerUrl = McpBridgeService.DEFAULT_WORKER_BASE;
         mcpToken = prefs.getString("mcp_token", "");
         if (mcpToken == null || mcpToken.trim().length() < 12) {
             mcpToken = McpBridgeService.generateToken();
@@ -3457,79 +3457,47 @@ public class MainActivity extends Activity {
         body.addView(localRow);
 
         body.addView(makeSettingsDivider());
-        body.addView(makePanelSectionLabel("TUNNEL ENDPOINT & TOKEN"));
+        body.addView(makePanelSectionLabel("YOUR MCP TUNNEL LINK"));
 
-        // Worker Base URL input
-        EditText urlInput = new EditText(this);
-        urlInput.setText(mcpWorkerUrl);
-        urlInput.setHint(McpBridgeService.DEFAULT_WORKER_BASE);
-        urlInput.setSingleLine(true);
-        urlInput.setTextSize(11f);
-        urlInput.setTypeface(Typeface.MONOSPACE);
-        urlInput.setTextColor(Color.parseColor("#ECECEC"));
-        urlInput.setHintTextColor(Color.parseColor("#6E6E6E"));
-        urlInput.setPadding(dp(10), dp(7), dp(10), dp(7));
-        GradientDrawable inpBg = new GradientDrawable();
-        inpBg.setCornerRadius(dp(6));
-        inpBg.setColor(Color.parseColor("#181818"));
-        inpBg.setStroke(dp(1), Color.parseColor("#4A4A4A"));
-        urlInput.setBackground(inpBg);
-        LinearLayout.LayoutParams inpLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        inpLp.topMargin = dp(4);
-        inpLp.bottomMargin = dp(8);
-        body.addView(urlInput, inpLp);
-
-        // Full MCP Tunnel URL preview box
-        String fullUrl = McpBridgeService.normalizeBaseUrl(mcpWorkerUrl) + "/" + mcpToken;
+        // Built-in MCP Tunnel URL box (tap to copy)
+        String fullUrl = McpBridgeService.DEFAULT_WORKER_BASE + "/" + mcpToken;
         TextView urlBox = new TextView(this);
         urlBox.setText(fullUrl);
         urlBox.setTextSize(10.5f);
         urlBox.setTypeface(Typeface.MONOSPACE);
-        urlBox.setTextColor(Color.parseColor("#DCDCDC"));
+        urlBox.setTextColor(Color.parseColor("#ECECEC"));
         urlBox.setPadding(dp(10), dp(8), dp(10), dp(8));
         GradientDrawable boxBg = new GradientDrawable();
         boxBg.setCornerRadius(dp(6));
         boxBg.setColor(Color.parseColor("#161616"));
-        boxBg.setStroke(dp(1), Color.parseColor("#3E3E3E"));
+        boxBg.setStroke(dp(1), Color.parseColor("#4A4A4A"));
         urlBox.setBackground(boxBg);
         urlBox.setOnClickListener(v -> copyTextToClipboard("ForgeMesh MCP URL", fullUrl));
         LinearLayout.LayoutParams boxLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        boxLp.topMargin = dp(4);
         boxLp.bottomMargin = dp(8);
         body.addView(urlBox, boxLp);
 
-        // Action chips: Copy MCP URL, Apply URL, New Token
+        // Action chips: Copy MCP Link + New Token
         LinearLayout actRow = new LinearLayout(this);
         actRow.setOrientation(LinearLayout.HORIZONTAL);
 
-        TextView copyBtn = makeStudioToggleChip("Copy MCP URL", true, v ->
-            copyTextToClipboard("ForgeMesh MCP URL", McpBridgeService.normalizeBaseUrl(urlInput.getText().toString()) + "/" + mcpToken));
+        TextView copyBtn = makeStudioToggleChip("Copy MCP Link", true, v ->
+            copyTextToClipboard("ForgeMesh MCP URL", fullUrl));
         actRow.addView(copyBtn);
-
-        TextView saveUrlBtn = makeStudioToggleChip("Apply URL", false, v -> {
-            mcpWorkerUrl = McpBridgeService.normalizeBaseUrl(urlInput.getText().toString());
-            saveStudioPrefs();
-            mcpBridge.configure(mcpWorkerUrl, mcpToken, mcpRemoteEnabled, mcpLocalEnabled);
-            showStudioToast("Worker URL updated");
-            showMcpTunnelModal();
-        });
-        LinearLayout.LayoutParams suLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        suLp.leftMargin = dp(6);
-        actRow.addView(saveUrlBtn, suLp);
 
         TextView regenBtn = makeStudioToggleChip("New Token", false, v -> {
             mcpToken = McpBridgeService.generateToken();
             saveStudioPrefs();
-            mcpBridge.configure(mcpWorkerUrl, mcpToken, mcpRemoteEnabled, mcpLocalEnabled);
+            mcpBridge.configure(McpBridgeService.DEFAULT_WORKER_BASE, mcpToken, mcpRemoteEnabled, mcpLocalEnabled);
             showStudioToast("Generated new MCP token");
             showMcpTunnelModal();
         });
         LinearLayout.LayoutParams rgLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rgLp.leftMargin = dp(6);
-        actRow.addView(rgLp != null ? regenBtn : regenBtn, rgLp);
+        rgLp.leftMargin = dp(8);
+        actRow.addView(regenBtn, rgLp);
 
         body.addView(actRow);
 
