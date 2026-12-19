@@ -121,6 +121,34 @@ impl Framebuffer {
 }
 
 pub fn render_scene(scene: &Scene, cam: OrbitCamera, width: usize, height: usize, opts: RenderOptions) -> Framebuffer {
+    let aspect = width as f32 / height.max(1) as f32;
+    render_scene_with_vp(scene, cam.view_proj(aspect), cam.eye(), width, height, opts)
+}
+
+/// Renders the scene from the active Camera object's exact POV (falling back to `fallback_cam` if no Camera exists).
+pub fn render_scene_active_camera(
+    scene: &Scene,
+    fallback_cam: OrbitCamera,
+    width: usize,
+    height: usize,
+    opts: RenderOptions,
+) -> Framebuffer {
+    let aspect = width as f32 / height.max(1) as f32;
+    if let Some((vp, eye, _, _, _)) = scene.active_camera_view_proj(aspect) {
+        render_scene_with_vp(scene, vp, eye, width, height, opts)
+    } else {
+        render_scene_with_vp(scene, fallback_cam.view_proj(aspect), fallback_cam.eye(), width, height, opts)
+    }
+}
+
+pub fn render_scene_with_vp(
+    scene: &Scene,
+    vp: Mat4,
+    eye: Vec3,
+    width: usize,
+    height: usize,
+    opts: RenderOptions,
+) -> Framebuffer {
     let mut fb = Framebuffer::new(width, height);
     if opts.transparent_bg {
         for px in &mut fb.pixels { *px = [0, 0, 0, 0]; }
@@ -142,9 +170,7 @@ pub fn render_scene(scene: &Scene, cam: OrbitCamera, width: usize, height: usize
             }
         }
     }
-    let aspect = width as f32 / height.max(1) as f32;
-    let vp = cam.view_proj(aspect);
-    let eye = cam.eye();
+
 
     let project = |p: Vec3| -> Option<(f32, f32, f32)> {
         let clip = vp.mul_vec4(Vec4::new(p.x, p.y, p.z, 1.0));
@@ -174,12 +200,29 @@ pub fn render_scene(scene: &Scene, cam: OrbitCamera, width: usize, height: usize
         }
     }
 
-    let key_dir = Vec3::new(0.6, 0.85, 0.55).normalize();
-    let fill_dir = Vec3::new(-0.7, 0.3, -0.4).normalize();
-    let rim_dir = Vec3::new(0.0, 0.5, -0.9).normalize();
+    // Collect active scene lights (from movable Light objects synced into scene.lighting.lights)
+    let mut active_lights: Vec<(Vec3, [f32; 3], f32, bool)> = Vec::new();
+    let az = scene.lighting.sun_azimuth_deg.to_radians();
+    let (sa, ca) = (az.sin(), az.cos());
+    for li in scene.lighting.lights.iter().take(4) {
+        if !li.enabled { continue; }
+        let mut p = li.position;
+        if li.kind == crate::scene::LightKind::Sun {
+            let rx = p.x * ca - p.z * sa;
+            let rz = p.x * sa + p.z * ca;
+            p = Vec3::new(rx, p.y, rz);
+        }
+        let is_directional = li.kind == crate::scene::LightKind::Sun;
+        active_lights.push((p, li.color, li.intensity, is_directional));
+    }
+    if active_lights.is_empty() {
+        active_lights.push((Vec3::new(3.2, 4.6, 3.0), [1.0, 0.96, 0.91], 2.6, true));
+        active_lights.push((Vec3::new(-4.2, 2.4, -2.5), [0.76, 0.86, 1.0], 1.2, false));
+    }
+    let exposure = scene.lighting.exposure.clamp(0.3, 2.8);
 
     for obj in &scene.objects {
-        if !obj.visible { continue; }
+        if !obj.visible || !obj.is_renderable_mesh() { continue; }
         let wm = scene.object_world_mesh(obj, opts.anim_time_sec);
         let normals = wm.compute_vertex_normals();
         let tris = wm.triangulate();
@@ -232,18 +275,36 @@ pub fn render_scene(scene: &Scene, cam: OrbitCamera, width: usize, height: usize
                     );
                     let albedo = Color::rgb(base_col.r * vc.r, base_col.g * vc.g, base_col.b * vc.b);
 
-                    let diff_key = n.dot(key_dir).max(0.0);
-                    let diff_fill = n.dot(fill_dir).max(0.0) * 0.32;
-                    let diff_rim = n.dot(rim_dir).max(0.0) * 0.25;
-                    let half_vec = (key_dir + view_dir).normalize();
+                    let hemi = (0.20 + 0.12 * (n.y * 0.5 + 0.5)) * scene.lighting.ibl_strength.clamp(0.15, 1.8);
+                    let mut lr = albedo.r * hemi;
+                    let mut lg = albedo.g * hemi;
+                    let mut lb = albedo.b * hemi;
                     let spec_pow = (1.0 - obj.material.roughness).clamp(0.05, 0.98) * 48.0 + 4.0;
-                    let spec = n.dot(half_vec).max(0.0).powf(spec_pow) * (0.28 + 0.45 * obj.material.metallic);
-                    let hemi = 0.22 + 0.12 * (n.y * 0.5 + 0.5);
-
-                    let light = hemi + diff_key * 0.78 + diff_fill;
-                    let r = (albedo.r * light + spec + diff_rim * 0.35).clamp(0.0, 1.0);
-                    let g = (albedo.g * light + spec + diff_rim * 0.48).clamp(0.0, 1.0);
-                    let b = (albedo.b * light + spec + diff_rim * 0.70).clamp(0.0, 1.0);
+                    let spec_str = 0.24 + 0.48 * obj.material.metallic;
+                    for &(lpos, lcol, lint, is_dir) in &active_lights {
+                        let (ldir, atten) = if is_dir {
+                            (lpos.normalize(), 1.0f32)
+                        } else {
+                            let v = lpos - wp;
+                            let d2 = v.length_sq().max(0.25);
+                            (v.normalize(), (12.0 / (4.0 + d2)).min(2.2))
+                        };
+                        let ndl = n.dot(ldir).max(0.0);
+                        let contrib = ndl * lint * 0.32 * atten;
+                        lr += albedo.r * lcol[0] * contrib;
+                        lg += albedo.g * lcol[1] * contrib;
+                        lb += albedo.b * lcol[2] * contrib;
+                        if ndl > 0.0 {
+                            let half_vec = (ldir + view_dir).normalize();
+                            let sp = n.dot(half_vec).max(0.0).powf(spec_pow) * spec_str * lint * 0.28 * atten;
+                            lr += lcol[0] * sp;
+                            lg += lcol[1] * sp;
+                            lb += lcol[2] * sp;
+                        }
+                    }
+                    let r = (lr * exposure).clamp(0.0, 1.0);
+                    let g = (lg * exposure).clamp(0.0, 1.0);
+                    let b = (lb * exposure).clamp(0.0, 1.0);
                     fb.set_pixel(px, py, z, [(r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8, 255]);
                 }
             }
