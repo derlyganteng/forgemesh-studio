@@ -3,6 +3,7 @@
 pub mod anim;
 pub mod cad;
 pub mod io;
+pub mod io_import;
 pub mod material;
 pub mod math;
 pub mod mesh;
