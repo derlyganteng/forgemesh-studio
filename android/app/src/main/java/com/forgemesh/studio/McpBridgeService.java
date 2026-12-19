@@ -51,27 +51,24 @@ public final class McpBridgeService {
 
     public static final String DEFAULT_WORKER_BASE = "https://forgemesh-studio.od8684688.workers.dev";
     public static final int LOCAL_MCP_PORT = 8765;
-    public static final String APP_VERSION = "4.0.0";
+    public static final String APP_VERSION = "4.5.0";
     private static final String[] PROTOCOL_VERSIONS = { "2025-06-18", "2025-03-26", "2024-11-05" };
     private static final long CLIENT_IDLE_MS = 10L * 60L * 1000L;
     private static final long REGISTER_REFRESH_MS = 15L * 60L * 1000L;
 
     private static final String AI_INSTRUCTIONS =
-        "Connected live to ForgeMesh Studio v4.0 on Android — a Blender-level pure-Rust 3D modeling, procedural CAD, "
-        + "modifier stack, CSG boolean, bmesh topology, sculpting, UV, rigging, animation, and PBR studio.\n"
-        + "1. ULTRA-LOW-TOKEN PROCEDURAL CREATION (native pure-Rust, zero OBJ overhead):\n"
-        + "   - `create_lathe`: revolve a 2D [radius, y] profile (vases, barrels, columns, helmets, wheels, pommels).\n"
-        + "   - `create_sweep`: sweep a 2D profile or circle along a 3D path with Catmull-Rom spline smoothing, per-point "
-        + "scales, and twist (curved blades, horns, pipes, cables, arches, branches, handles).\n"
-        + "   - `create_extrude_2d`: extrude any 2D polygon with multi-segment chamfer/bevel (guards, shields, plates, emblems).\n"
-        + "   - `create_loft` / `create_mesh` / `add_primitive`: all support inline position/rotation/scale, PBR color/metallic/roughness, "
-        + "procedural shaders (solid/checker/brick/marble/wood/carbon), emissive, and smooth_shaded.\n"
-        + "2. BLENDER MODIFIERS, BOOLEANS & BMESH: Use `modifier_stack` (non-destructive mirror/subsurf/solidify/bevel/array_linear/"
-        + "array_radial/twist/taper/bend + apply), `boolean_op` (union/subtract/intersect up to res 64), `edit_elements` (exact face "
-        + "selection by indices/top/bottom/front/back/left/right/normal/box + extrude/inset/bevel/transform/delete/merge/duplicate), "
-        + "and `sculpt_dab` / `paint_uv` / `voxel_ops` for direct 3D world-space sculpting, UV painting, and voxel building.\n"
-        + "3. EFFICIENCY & EYES: Chain up to 40 steps in ONE `batch_execute` call (optional `step_delay_ms` for live visual build-up) "
-        + "and set `screenshot: \"quad\"` (or call `screenshot`) to inspect Front/Side/Top/3D views immediately.";
+        "Connected live to ForgeMesh Studio v4.5 on Android — a Blender-level pure-Rust 3D modeling, Surface Nets SDF/metaball, "
+        + "procedural CAD, modifier stack, bmesh topology, sculpting, 512px procedural UV painting, hierarchy, rigging, animation, and PBR studio.\n"
+        + "1. ULTRA-LOW-TOKEN PROCEDURAL & ORGANIC CREATION (native pure-Rust, zero OBJ overhead):\n"
+        + "   - `create_sdf_sculpt`: build smooth organic characters, creatures, rocks, and metaballs from analytical SDF primitives "
+        + "(sphere/ellipsoid/capsule/round_box/torus) with smooth_union/smooth_subtract/smooth_intersect Surface Nets extraction.\n"
+        + "   - `create_lathe` / `create_sweep` / `create_extrude_2d` / `create_loft` / `create_mesh` / `add_primitive`: all support "
+        + "inline position/rotation/scale, parent_id, PBR color/metallic/roughness, procedural shaders, emissive, and smooth_shaded.\n"
+        + "2. BLENDER MODIFIERS, SMOOTH BOOLEANS, HIERARCHY & UV PAINTING: Use `boolean_op` (Surface Nets SDF with `smooth_k` fillet), "
+        + "`modifier_stack`, `edit_elements`, `set_parent` (cycle-safe parent-child rigs/assemblies), `sculpt_dab`, `voxel_ops`, and "
+        + "`paint_uv` (up to 512x512 canvas with resize/circle/line/rect/gradient/noise/checker/fill).\n"
+        + "3. SPATIAL GROUNDING, AUTO-FRAMING & EYES: Call `inspect_bounds` for exact world AABB (min/max/center/size) to prevent floating/clipping, "
+        + "`frame_scene` (or `auto_frame: true` on `screenshot`/`batch_execute`) to frame the subject perfectly, and chain up to 40 steps in `batch_execute`.";
 
     private static final class ClientSession {
         final String name;
@@ -816,6 +813,18 @@ public final class McpBridgeService {
             case "voxel_ops": {
                 return execNativeJson("voxel_ops", args);
             }
+            case "create_sdf_sculpt": {
+                return execNativeJson("create_sdf_sculpt", args);
+            }
+            case "inspect_bounds": {
+                return execNativeJson("inspect_bounds", args);
+            }
+            case "frame_scene": {
+                return execNativeJson("frame_scene", args);
+            }
+            case "set_parent": {
+                return execNativeJson("set_parent", args);
+            }
 
             // ---------- 3. OBJECT & POLY EDITING ----------
             case "edit_object": {
@@ -1238,6 +1247,7 @@ public final class McpBridgeService {
                 String snapMode = args.optString("screenshot", "").toLowerCase(Locale.US);
                 if ("quad".equals(snapMode) || "single".equals(snapMode)) {
                     JSONObject snapArgs = new JSONObject().put("mode", snapMode);
+                    if (args.optBoolean("auto_frame", false)) snapArgs.put("auto_frame", true);
                     JSONObject snap = captureScreenshot(snapArgs);
                     JSONArray sc = snap.optJSONArray("content");
                     if (sc != null) {
@@ -1272,10 +1282,19 @@ public final class McpBridgeService {
         String mode = args.optString("mode", "quad").toLowerCase(Locale.US);
         String camPreset = args.optString("camera_preset", "").toLowerCase(Locale.US);
         boolean hasOrbit = args.has("yaw") || args.has("pitch") || args.has("zoom");
+        boolean autoFrame = args.optBoolean("auto_frame", false);
+        long frameId = args.optLong("frame_id", 0);
         String actionId = "single".equals(mode) ? "render_snap" : "render_quad";
 
         final String[] statsHolder = new String[1];
         byte[] png = runOnMain(() -> {
+            if (autoFrame) {
+                try {
+                    JSONObject fReq = new JSONObject().put("cmd", "frame_scene");
+                    if (frameId > 0) fReq.put("id", frameId);
+                    NativeBridge.execJson(fReq.toString());
+                } catch (Exception ignored) {}
+            }
             if (!camPreset.isEmpty()) {
                 if ("side".equals(camPreset) || "right".equals(camPreset)) NativeBridge.dispatchAction("cam_right");
                 else if ("top".equals(camPreset)) NativeBridge.dispatchAction("cam_top");
@@ -1328,7 +1347,20 @@ public final class McpBridgeService {
                 .put("camera_preset", prop("string", "Optional camera preset before snapping: front, side, top, iso, reset"))
                 .put("yaw", prop("number", "Optional horizontal orbit delta before snapping"))
                 .put("pitch", prop("number", "Optional vertical orbit delta before snapping"))
-                .put("zoom", prop("number", "Optional zoom delta before snapping"))));
+                .put("zoom", prop("number", "Optional zoom delta before snapping"))
+                .put("auto_frame", prop("boolean", "Auto-frame camera to fit the scene/subject before snapping"))
+                .put("frame_id", prop("integer", "Optional object ID to auto-frame when auto_frame=true"))));
+        tools.put(toolDef("inspect_bounds",
+            "Get exact world-space AABB (min, max, center, size), parent/children IDs, mesh stats, and UV resolution for one object or the entire scene.",
+            new JSONObject()
+                .put("id", prop("integer", "Optional object ID (omit to inspect full scene bounds + all visible objects)"))));
+        tools.put(toolDef("frame_scene",
+            "Auto-fit the camera target and distance to cleanly frame a specific object or the entire visible scene.",
+            new JSONObject()
+                .put("id", prop("integer", "Optional object ID (omit to frame full scene)"))
+                .put("yaw_deg", prop("number", "Optional camera yaw degrees"))
+                .put("pitch_deg", prop("number", "Optional camera pitch degrees"))
+                .put("padding", prop("number", "Framing margin multiplier 0.7..3.5 (default 1.25)"))));
         tools.put(toolDef("get_rig_info", "Get current armature/bone hierarchy, poses, and tail positions.", new JSONObject()));
         tools.put(toolDef("get_timeline_info", "Get current animation frame, FPS, keyframes, and camera track.", new JSONObject()));
         tools.put(toolDef("get_session_info", "Get ForgeMesh Studio app version, active MCP clients, GPU backend, and tunnel URLs.", new JSONObject()));
@@ -1403,15 +1435,32 @@ public final class McpBridgeService {
                 .put("position", prop("array", "[x,y,z]")).put("rotation", prop("array", "[rx,ry,rz] deg")).put("scale", prop("array", "[sx,sy,sz]"))
                 .put("color", prop("array", "[r,g,b] 0..1")).put("metallic", prop("number", "0..1")).put("roughness", prop("number", "0..1"))
                 .put("shader", prop("string", "solid, checker, brick, marble, wood, carbon")).put("smooth", prop("boolean", "Smooth shading"))));
+        tools.put(toolDef("create_sdf_sculpt",
+            "Build smooth organic shapes, creatures, characters, or metaballs via Surface Nets SDF extraction from analytical primitives with smooth blending.",
+            new JSONObject()
+                .put("name", prop("string", "Object name"))
+                .put("primitives", prop("array", "Array of {shape: sphere|ellipsoid|capsule|round_box|torus, op: union|smooth_union|subtract|smooth_subtract|intersect|smooth_intersect, blend_k, center, radius, radii, a, b, half_extents, round, major_r, minor_r}"))
+                .put("resolution", prop("integer", "Surface Nets grid resolution 12..64 (default 32)"))
+                .put("smooth_iters", prop("integer", "Post-extraction Laplacian smooth iterations 0..5 (default 1)"))
+                .put("parent_id", prop("integer", "Optional parent object ID"))
+                .put("position", prop("array", "[x,y,z]")).put("rotation", prop("array", "[rx,ry,rz] deg")).put("scale", prop("array", "[sx,sy,sz]"))
+                .put("color", prop("array", "[r,g,b] 0..1")).put("metallic", prop("number", "0..1")).put("roughness", prop("number", "0..1"))
+                .put("shader", prop("string", "solid, checker, brick, marble, wood, carbon")).put("smooth", prop("boolean", "Smooth shading (default true)"))));
         tools.put(toolDef("boolean_op",
-            "Perform watertight world-space CSG Boolean (union, subtract, intersect) between any two objects by ID.",
+            "Perform smooth watertight Surface Nets SDF Boolean (union, subtract, intersect) between any two objects by ID, with optional smooth_k fillet radius.",
             new JSONObject()
                 .put("target_id", prop("integer", "Base object ID"))
                 .put("cutter_id", prop("integer", "Cutter/second object ID"))
                 .put("op", prop("string", "subtract (default), union, intersect"))
-                .put("resolution", prop("integer", "Voxel SDF grid resolution 8..64 (default 28)"))
+                .put("resolution", prop("integer", "Surface Nets SDF grid resolution 8..64 (default 28)"))
+                .put("smooth_k", prop("number", "Optional smooth fillet blend radius 0..2.0 (default 0.0 = crisp)"))
                 .put("keep_cutter", prop("boolean", "Keep cutter object after boolean (default false)"))
                 .put("name", prop("string", "Optional new name for result"))));
+        tools.put(toolDef("set_parent",
+            "Attach an object as a child of another object (cycle-safe parent-child transform hierarchy), or pass parent_id=0/null to unparent.",
+            new JSONObject()
+                .put("id", prop("integer", "Child object ID (defaults to selected)"))
+                .put("parent_id", prop("integer", "Parent object ID (0 or omit to unparent)"))));
         tools.put(toolDef("modifier_stack",
             "Blender-style non-destructive Modifier Stack: add, apply, toggle, remove, clear, or list modifiers on an object.",
             new JSONObject()
@@ -1458,14 +1507,23 @@ public final class McpBridgeService {
                 .put("strength", prop("number", "Brush strength -2..2 (negative inverts)"))
                 .put("sym_x", prop("boolean", "Mirror across X axis"))));
         tools.put(toolDef("paint_uv",
-            "Paint directly onto an object's 2D UV TextureCanvas (circle brush or solid fill).",
+            "Paint or procedurally texture an object's 2D UV TextureCanvas (up to 512x512): resize, circle, line, rect, gradient, noise (fBM weathering/grain), checker, or fill.",
             new JSONObject()
-                .put("id", prop("integer", "Target object ID"))
-                .put("op", prop("string", "circle (default) or fill"))
-                .put("uv", prop("array", "[u,v] in 0..1"))
-                .put("radius", prop("number", "UV brush radius 0.01..1"))
-                .put("color", prop("array", "[r,g,b] 0..1"))
-                .put("opacity", prop("number", "0..1"))));
+                .put("id", prop("integer", "Target object ID (defaults to selected)"))
+                .put("op", prop("string", "circle (default), line, rect, gradient, noise, checker, fill, or resize"))
+                .put("resolution", prop("integer", "Optional square canvas resolution 16..512 (e.g. 256 or 512)"))
+                .put("width", prop("integer", "Optional canvas width 16..512"))
+                .put("height", prop("integer", "Optional canvas height 16..512"))
+                .put("uv", prop("array", "[u, v] in 0..1 for circle"))
+                .put("uv0", prop("array", "[u, v] start for line")).put("uv1", prop("array", "[u, v] end for line"))
+                .put("uv_min", prop("array", "[u, v] min for rect")).put("uv_max", prop("array", "[u, v] max for rect"))
+                .put("radius", prop("number", "Brush/line radius in UV space"))
+                .put("color", prop("array", "Primary [r, g, b] in 0..1"))
+                .put("color_b", prop("array", "Secondary [r, g, b] for gradient/noise/checker"))
+                .put("vertical", prop("boolean", "Vertical gradient (default true)"))
+                .put("scale", prop("number", "Noise frequency scale 1..64 (default 8)"))
+                .put("cells", prop("integer", "Checkerboard cells 2..64 (default 8)"))
+                .put("opacity", prop("number", "0.01..1.0"))));
         tools.put(toolDef("voxel_ops",
             "Build LEGO/stud voxel structures directly on the 3D voxel grid (add, remove, fill_box, clear, rebuild).",
             new JSONObject()
