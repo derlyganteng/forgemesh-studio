@@ -3,6 +3,9 @@ package com.forgemesh.studio;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.database.Cursor;
+import android.net.Uri;
+import android.provider.OpenableColumns;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -124,6 +127,13 @@ public class MainActivity extends Activity {
     private boolean wireOverlayOn = false;
     private ImageView wireTopBtn;
     private boolean materialYouEnabled = false;
+    private boolean showStatsHud = true;
+    private boolean autoFitImports = true;
+    private boolean autoSaveProjects = true;
+    private float orbitSensitivity = 1.0f;
+    private boolean invertOrbitY = false;
+    private int defaultShadingIdx = 0; // 0=Solid, 1=MatCap, 2=Wireframe, 3=X-Ray
+    private ImageView settingsTopBtn;
     private LinearLayout topBarWrapperRef;
     private View topBottomBorderRef;
     private FrameLayout bottomDockRef;
@@ -165,16 +175,28 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        materialYouEnabled = getSharedPreferences("forgemesh_prefs", MODE_PRIVATE)
-            .getBoolean("material_you_enabled", false);
+        SharedPreferences prefs = getSharedPreferences("forgemesh_prefs", MODE_PRIVATE);
+        materialYouEnabled = prefs.getBoolean("material_you_enabled", false);
+        showStatsHud = prefs.getBoolean("show_stats_hud", true);
+        autoFitImports = prefs.getBoolean("auto_fit_imports", true);
+        autoSaveProjects = prefs.getBoolean("auto_save_projects", true);
+        orbitSensitivity = prefs.getFloat("orbit_sensitivity", 1.0f);
+        invertOrbitY = prefs.getBoolean("invert_orbit_y", false);
+        defaultShadingIdx = prefs.getInt("default_shading_idx", 0);
         applyImmersiveFullscreen();
         NativeBridge.initEngine();
+        String[] initShades = {"shade_mode_solid", "shade_mode_matcap", "shade_mode_wire", "shade_mode_xray"};
+        if (defaultShadingIdx >= 0 && defaultShadingIdx < initShades.length) {
+            NativeBridge.dispatchAction(initShades[defaultShadingIdx]);
+        }
 
         rootLayout = new FrameLayout(this);
         rootLayout.setBackgroundColor(Color.parseColor("#1E1E1E"));
 
         glView = new ForgeWgpuView(this);
         glView.setOnSceneChangedListener(this::refreshSceneUi);
+        glView.setOrbitSensitivity(orbitSensitivity);
+        glView.setInvertOrbitY(invertOrbitY);
         rootLayout.addView(glView, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -241,6 +263,11 @@ public class MainActivity extends Activity {
             showStudioToast(wireOverlayOn ? "Wireframe Overlay: ON" : "Wireframe Overlay: OFF");
         });
         quickRight.addView(wireTopBtn);
+        settingsTopBtn = makeTopIconBtn("settings", false, this::showSettingsModal);
+        LinearLayout.LayoutParams setLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        setLp.leftMargin = dp(4);
+        quickRight.addView(settingsTopBtn, setLp);
         topBarOuter.addView(quickRight, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -270,6 +297,7 @@ public class MainActivity extends Activity {
         FrameLayout.LayoutParams sLp = new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
         sLp.setMargins(dp(10), dp(48), 0, 0);
+        statsBadge.setVisibility(showStatsHud ? View.VISIBLE : View.GONE);
         chrome.addView(statsBadge, sLp);
 
         // 3. Custom Floating Studio Toast Pill
@@ -2346,7 +2374,8 @@ public class MainActivity extends Activity {
         nLp.bottomMargin = dp(12);
         left.addView(newProjBtn, nLp);
 
-        left.addView(makeSidebarGhostBtn("open .obj", this::launchObjPicker));
+        left.addView(makeSidebarGhostBtn("import 3D", this::launchModelPicker));
+        left.addView(makeSidebarGhostBtn("settings", this::showSettingsModal));
         resumeBtn = makeSidebarGhostBtn("resume", this::showEditor);
         resumeBtn.setVisibility(View.GONE);
         left.addView(resumeBtn);
@@ -2394,7 +2423,8 @@ public class MainActivity extends Activity {
             new MenuEntry("menu", "Projects", "", () -> { saveCurrentProjectSilently(); showMainMenu(); }),
             new MenuEntry("add_cube", "New", "", this::createInstantDefaultCubeProject),
             new MenuEntry("export_obj", "Save", ".obj", () -> saveExport("export_obj", activeProjectName + ".obj")),
-            new MenuEntry("open", "Open", ".obj", this::launchObjPicker),
+            new MenuEntry("open", "Import 3D", "obj/glb/fbx+", this::launchModelPicker),
+            new MenuEntry("settings", "Settings", "", this::showSettingsModal),
             new MenuEntry("export_glb", "Export glTF", ".glb", () -> saveExport("export_glb", activeProjectName + ".glb")),
             new MenuEntry("export_fbx", "Export FBX", ".fbx", () -> saveExport("export_fbx", activeProjectName + ".fbx")),
             new MenuEntry("export_usda", "Export USD", ".usda", () -> saveExport("export_usda", activeProjectName + ".usda")),
@@ -2848,6 +2878,7 @@ public class MainActivity extends Activity {
     // ==================== PROJECT STORAGE & IO ====================
 
     private void saveCurrentProjectSilently() {
+        if (!autoSaveProjects) return;
         NativeBridge.dispatchAction("export_obj");
         byte[] data = NativeBridge.getLastExportBytes();
         if (data != null && data.length > 0) {
@@ -2934,7 +2965,7 @@ public class MainActivity extends Activity {
             card.addView(textCol, tlp);
 
             card.setOnClickListener(v -> {
-                if (fn.endsWith(".obj")) loadObjFromFile(f);
+                if (isSupported3DModel(fn)) loadModelFromFile(f);
                 else showStudioToast("Exported: " + fn);
             });
             card.setOnLongClickListener(v -> {
@@ -2982,30 +3013,60 @@ public class MainActivity extends Activity {
         return dir;
     }
 
-    private void launchObjPicker() {
+    private static boolean isSupported3DModel(String filename) {
+        if (filename == null) return false;
+        String lower = filename.toLowerCase(Locale.US);
+        return lower.endsWith(".obj") || lower.endsWith(".glb") || lower.endsWith(".gltf")
+            || lower.endsWith(".fbx") || lower.endsWith(".stl") || lower.endsWith(".ply")
+            || lower.endsWith(".dae") || lower.endsWith(".off") || lower.endsWith(".usda")
+            || lower.endsWith(".usd");
+    }
+
+    private String getDisplayNameFromUri(Uri uri) {
+        if (uri == null) return "model.obj";
+        try (Cursor cursor = getContentResolver().query(uri, null, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                int idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0) {
+                    String name = cursor.getString(idx);
+                    if (name != null && !name.trim().isEmpty()) return name.trim();
+                }
+            }
+        } catch (Exception ignored) {}
+        String path = uri.getLastPathSegment();
+        if (path != null && !path.isEmpty()) {
+            int slash = path.lastIndexOf('/');
+            return slash >= 0 ? path.substring(slash + 1) : path;
+        }
+        return "model.obj";
+    }
+
+    private void launchModelPicker() {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
         startActivityForResult(intent, REQ_OPEN_OBJ);
     }
 
-    private void loadObjFromFile(File f) {
+    private void loadModelFromFile(File f) {
         try (FileInputStream fis = new FileInputStream(f)) {
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            byte[] buf = new byte[8192];
+            byte[] buf = new byte[16384];
             int n;
             while ((n = fis.read(buf)) > 0) bos.write(buf, 0, n);
             NativeBridge.dispatchAction("new_default_cube");
             NativeBridge.dispatchAction("delete_obj");
-            String msg = NativeBridge.importObj(bos.toByteArray());
-            activeProjectName = f.getName().replace(".obj", "");
+            String fn = f.getName();
+            String msg = NativeBridge.importModel(fn, bos.toByteArray(), autoFitImports);
+            int dot = fn.lastIndexOf('.');
+            activeProjectName = dot > 0 ? fn.substring(0, dot) : fn;
             hasActiveSession = true;
             glView.reloadMesh();
             refreshSceneUi();
             showEditor();
             showStudioToast(msg);
         } catch (Exception e) {
-            showStudioToast("Load failed: " + e.getMessage());
+            showStudioToast("Import failed: " + e.getMessage());
         }
     }
 
@@ -3013,13 +3074,17 @@ public class MainActivity extends Activity {
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
         if (req == REQ_OPEN_OBJ && res == RESULT_OK && data != null && data.getData() != null) {
-            try (InputStream is = getContentResolver().openInputStream(data.getData())) {
+            Uri uri = data.getData();
+            String displayName = getDisplayNameFromUri(uri);
+            try (InputStream is = getContentResolver().openInputStream(uri)) {
                 if (is != null) {
                     ByteArrayOutputStream bos = new ByteArrayOutputStream();
-                    byte[] buf = new byte[8192];
+                    byte[] buf = new byte[16384];
                     int n;
                     while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
-                    String msg = NativeBridge.importObj(bos.toByteArray());
+                    String msg = NativeBridge.importModel(displayName, bos.toByteArray(), autoFitImports);
+                    int dot = displayName.lastIndexOf('.');
+                    if (dot > 0) activeProjectName = displayName.substring(0, dot);
                     hasActiveSession = true;
                     glView.reloadMesh();
                     refreshSceneUi();
@@ -3027,9 +3092,258 @@ public class MainActivity extends Activity {
                     showStudioToast(msg);
                 }
             } catch (Exception e) {
-                showStudioToast("Open failed: " + e.getMessage());
+                showStudioToast("Import failed: " + e.getMessage());
             }
         }
+    }
+
+    // ==================== MONOCHROME STUDIO SETTINGS MODAL ====================
+
+    private void saveStudioPrefs() {
+        getSharedPreferences("forgemesh_prefs", MODE_PRIVATE).edit()
+            .putBoolean("material_you_enabled", materialYouEnabled)
+            .putBoolean("show_stats_hud", showStatsHud)
+            .putBoolean("auto_fit_imports", autoFitImports)
+            .putBoolean("auto_save_projects", autoSaveProjects)
+            .putFloat("orbit_sensitivity", orbitSensitivity)
+            .putBoolean("invert_orbit_y", invertOrbitY)
+            .putInt("default_shading_idx", defaultShadingIdx)
+            .apply();
+    }
+
+    private LinearLayout makeSettingsRow(String label, String sublabel) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(6), 0, dp(6));
+
+        LinearLayout textCol = new LinearLayout(this);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextSize(12.5f);
+        tv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tv.setTextColor(Color.parseColor("#ECECEC"));
+        textCol.addView(tv);
+        if (sublabel != null && !sublabel.isEmpty()) {
+            TextView sub = new TextView(this);
+            sub.setText(sublabel);
+            sub.setTextSize(10f);
+            sub.setTypeface(Typeface.MONOSPACE);
+            sub.setTextColor(Color.parseColor("#8E8E8E"));
+            textCol.addView(sub);
+        }
+        row.addView(textCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        return row;
+    }
+
+    private View makeSettingsDivider() {
+        View div = new View(this);
+        div.setBackgroundColor(Color.parseColor("#353535"));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+        lp.topMargin = dp(6);
+        lp.bottomMargin = dp(4);
+        div.setLayoutParams(lp);
+        return div;
+    }
+
+    private void showSettingsModal() {
+        dismissPopovers();
+        dismissModal();
+
+        LinearLayout card = makeModalCard("Settings");
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(0, dp(4), 0, dp(8));
+
+        // --- APPEARANCE ---
+        body.addView(makePanelSectionLabel("APPEARANCE"));
+
+        LinearLayout themeRow = makeSettingsRow("Theme Style", materialYouEnabled ? "Material You tint" : "Monochrome studio");
+        LinearLayout themeChips = new LinearLayout(this);
+        themeChips.setOrientation(LinearLayout.HORIZONTAL);
+        themeChips.addView(makeStudioToggleChip("Mono", !materialYouEnabled, v -> {
+            materialYouEnabled = false;
+            saveStudioPrefs();
+            applyThemeLive();
+            showSettingsModal();
+        }));
+        TextView myChip = makeStudioToggleChip("MatYou", materialYouEnabled, v -> {
+            materialYouEnabled = true;
+            saveStudioPrefs();
+            applyThemeLive();
+            showSettingsModal();
+        });
+        ((LinearLayout.LayoutParams) myChip.getLayoutParams()).leftMargin = dp(4);
+        themeChips.addView(myChip);
+        themeRow.addView(themeChips);
+        body.addView(themeRow);
+
+        LinearLayout hudRow = makeSettingsRow("Viewport Stats HUD", "Tris / Verts / GPU badge");
+        hudRow.addView(makeStudioToggleChip(showStatsHud ? "ON" : "OFF", showStatsHud, v -> {
+            showStatsHud = !showStatsHud;
+            if (statsBadge != null) statsBadge.setVisibility(showStatsHud ? View.VISIBLE : View.GONE);
+            saveStudioPrefs();
+            showSettingsModal();
+        }));
+        body.addView(hudRow);
+
+        LinearLayout gridRow = makeSettingsRow("Floor Grid", "Toggle studio ground grid");
+        gridRow.addView(makeStudioToggleChip("Toggle", false, v -> {
+            dispatchAndNotify("render_grid_toggle");
+        }));
+        body.addView(gridRow);
+
+        body.addView(makeSettingsDivider());
+
+        // --- VIEWPORT & CAMERA ---
+        body.addView(makePanelSectionLabel("VIEWPORT & CAMERA"));
+
+        LinearLayout sensRow = makeSettingsRow("Orbit Speed", String.format(Locale.US, "%.1fx sensitivity", orbitSensitivity));
+        LinearLayout sensCtrls = new LinearLayout(this);
+        sensCtrls.setOrientation(LinearLayout.HORIZONTAL);
+        sensCtrls.setGravity(Gravity.CENTER_VERTICAL);
+        sensCtrls.addView(makeWinIconCtrl("minus", v -> {
+            orbitSensitivity = Math.max(0.4f, Math.round((orbitSensitivity - 0.2f) * 10f) / 10f);
+            glView.setOrbitSensitivity(orbitSensitivity);
+            saveStudioPrefs();
+            showSettingsModal();
+        }));
+        TextView sensVal = new TextView(this);
+        sensVal.setText(String.format(Locale.US, "%.1fx", orbitSensitivity));
+        sensVal.setTextSize(11.5f);
+        sensVal.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        sensVal.setTextColor(Color.parseColor("#E6E6E6"));
+        sensVal.setPadding(dp(8), 0, dp(8), 0);
+        sensCtrls.addView(sensVal);
+        sensCtrls.addView(makeWinIconCtrl("plus", v -> {
+            orbitSensitivity = Math.min(2.4f, Math.round((orbitSensitivity + 0.2f) * 10f) / 10f);
+            glView.setOrbitSensitivity(orbitSensitivity);
+            saveStudioPrefs();
+            showSettingsModal();
+        }));
+        sensRow.addView(sensCtrls);
+        body.addView(sensRow);
+
+        LinearLayout invRow = makeSettingsRow("Invert Orbit Y", "Flip vertical pitch drag");
+        invRow.addView(makeStudioToggleChip(invertOrbitY ? "ON" : "OFF", invertOrbitY, v -> {
+            invertOrbitY = !invertOrbitY;
+            glView.setInvertOrbitY(invertOrbitY);
+            saveStudioPrefs();
+            showSettingsModal();
+        }));
+        body.addView(invRow);
+
+        LinearLayout shadeRow = makeSettingsRow("Shading Mode", "Solid / MatCap / Wire / X-Ray");
+        body.addView(shadeRow);
+        LinearLayout shadeChips = new LinearLayout(this);
+        shadeChips.setOrientation(LinearLayout.HORIZONTAL);
+        String[] shadeNames = {"Solid", "MatCap", "Wire", "X-Ray"};
+        String[] shadeActions = {"shade_mode_solid", "shade_mode_matcap", "shade_mode_wire", "shade_mode_xray"};
+        for (int i = 0; i < shadeNames.length; i++) {
+            final int idx = i;
+            TextView sc = makeStudioToggleChip(shadeNames[i], defaultShadingIdx == idx, v -> {
+                defaultShadingIdx = idx;
+                saveStudioPrefs();
+                dispatchAndNotify(shadeActions[idx]);
+                showSettingsModal();
+            });
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) slp.leftMargin = dp(4);
+            shadeChips.addView(sc, slp);
+        }
+        body.addView(shadeChips);
+
+        body.addView(makeSettingsDivider());
+
+        // --- IMPORT & PROJECTS ---
+        body.addView(makePanelSectionLabel("3D IMPORT & PROJECTS"));
+
+        LinearLayout fitRow = makeSettingsRow("Auto-Fit Imported Models", "Normalize scale & rest on floor");
+        fitRow.addView(makeStudioToggleChip(autoFitImports ? "ON" : "OFF", autoFitImports, v -> {
+            autoFitImports = !autoFitImports;
+            saveStudioPrefs();
+            showSettingsModal();
+        }));
+        body.addView(fitRow);
+
+        LinearLayout saveRow = makeSettingsRow("Auto-Save Projects", "Save scene when switching");
+        saveRow.addView(makeStudioToggleChip(autoSaveProjects ? "ON" : "OFF", autoSaveProjects, v -> {
+            autoSaveProjects = !autoSaveProjects;
+            saveStudioPrefs();
+            showSettingsModal();
+        }));
+        body.addView(saveRow);
+
+        TextView fmtInfo = new TextView(this);
+        fmtInfo.setText("Formats: .obj  .glb  .gltf  .fbx  .stl  .ply  .dae  .off  .usda");
+        fmtInfo.setTextSize(10f);
+        fmtInfo.setTypeface(Typeface.MONOSPACE);
+        fmtInfo.setTextColor(Color.parseColor("#888888"));
+        fmtInfo.setPadding(0, dp(4), 0, dp(4));
+        body.addView(fmtInfo);
+
+        body.addView(makeSettingsDivider());
+
+        // --- ENGINE ---
+        body.addView(makePanelSectionLabel("ENGINE"));
+        TextView engInfo = new TextView(this);
+        String backend = "wgpu Vulkan / GLES3";
+        try {
+            String info = NativeBridge.wgpuBackendInfo();
+            if (info != null && !info.trim().isEmpty()) backend = info.trim();
+        } catch (Exception ignored) {}
+        engInfo.setText("ForgeMesh Studio v3.1  •  " + backend);
+        engInfo.setTextSize(10.5f);
+        engInfo.setTypeface(Typeface.MONOSPACE);
+        engInfo.setTextColor(Color.parseColor("#9C9C9C"));
+        engInfo.setPadding(0, dp(2), 0, dp(6));
+        body.addView(engInfo);
+
+        scroll.addView(body);
+        LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(250));
+        scrollLp.topMargin = dp(6);
+        scrollLp.bottomMargin = dp(10);
+        card.addView(scroll, scrollLp);
+
+        // Footer buttons: Reset Defaults + Done
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setGravity(Gravity.END);
+
+        TextView resetBtn = makeStudioToggleChip("Reset Defaults", false, v -> {
+            materialYouEnabled = false;
+            showStatsHud = true;
+            autoFitImports = true;
+            autoSaveProjects = true;
+            orbitSensitivity = 1.0f;
+            invertOrbitY = false;
+            defaultShadingIdx = 0;
+            glView.setOrbitSensitivity(orbitSensitivity);
+            glView.setInvertOrbitY(invertOrbitY);
+            if (statsBadge != null) statsBadge.setVisibility(View.VISIBLE);
+            saveStudioPrefs();
+            applyThemeLive();
+            showStudioToast("Settings reset to defaults");
+            showSettingsModal();
+        });
+        btnRow.addView(resetBtn);
+
+        TextView doneBtn = makeStudioToggleChip("Done", true, v -> dismissModal());
+        LinearLayout.LayoutParams doneLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        doneLp.leftMargin = dp(8);
+        btnRow.addView(doneBtn, doneLp);
+        card.addView(btnRow);
+
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+            dp(360), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+        modalOverlay.addView(card, lp);
+        modalOverlay.setVisibility(View.VISIBLE);
     }
 
     @Override protected void onResume() { super.onResume(); applyImmersiveFullscreen(); if (glView != null) glView.onResume(); }
