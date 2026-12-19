@@ -5,7 +5,7 @@
 
 use crate::mini_json::JsonVal;
 use crate::{escape_json, state, AppState};
-use forgemesh_core::cad::{self, BooleanOp};
+use forgemesh_core::cad::{self, BooleanOp, SdfCombineOp, SdfPrimitive, SdfShape};
 use forgemesh_core::material::ProceduralShader;
 use forgemesh_core::math::{Color, Vec2, Vec3};
 use forgemesh_core::mesh::Mesh;
@@ -94,6 +94,11 @@ fn spawn_mesh_obj(st: &mut AppState, name: &str, mesh: Mesh, req: &JsonVal, undo
     } else {
         (0, 0, 0)
     };
+    if let Some(pid) = req.get_u64("parent_id") {
+        if pid > 0 {
+            let _ = st.scene.set_parent(id, Some(pid));
+        }
+    }
     st.rebuild_buffers();
     ok_json(format!(
         "\"id\":{},\"name\":\"{}\",\"verts\":{},\"faces\":{},\"tris\":{}",
@@ -291,18 +296,19 @@ fn cmd_boolean_op(st: &mut AppState, req: &JsonVal) -> String {
         _ => BooleanOp::Subtract,
     };
     let resolution = req.get_usize("resolution").unwrap_or(28).clamp(8, 64);
+    let smooth_k = req.get_f32("smooth_k").unwrap_or(0.0).clamp(0.0, 2.0);
     let keep_cutter = req.get_bool("keep_cutter").unwrap_or(false);
 
     let (mesh_a, mat_a, smooth_a, base_name) = match st.scene.objects.iter().find(|o| o.id == target_id) {
-        Some(o) => (o.world_mesh(None), o.material.clone(), o.smooth_shaded, o.name.clone()),
+        Some(o) => (st.scene.object_world_mesh(o, None), o.material.clone(), o.smooth_shaded, o.name.clone()),
         None => return err_json("target_id not found"),
     };
     let mesh_b = match st.scene.objects.iter().find(|o| o.id == cutter_id) {
-        Some(o) => o.world_mesh(None),
+        Some(o) => st.scene.object_world_mesh(o, None),
         None => return err_json("cutter_id not found"),
     };
 
-    let result_mesh = cad::csg_boolean(&mesh_a, &mesh_b, op, resolution);
+    let result_mesh = cad::csg_boolean_smooth(&mesh_a, &mesh_b, op, resolution, smooth_k);
     if result_mesh.vertices.is_empty() || result_mesh.faces.is_empty() {
         return err_json("Boolean operation produced empty mesh (shapes may not overlap for intersect or fully subtracted)");
     }
@@ -327,8 +333,8 @@ fn cmd_boolean_op(st: &mut AppState, req: &JsonVal) -> String {
     st.rebuild_buffers();
 
     ok_json(format!(
-        "\"id\":{},\"name\":\"{}\",\"verts\":{},\"faces\":{},\"tris\":{},\"resolution\":{}",
-        target_id, escape_json(&final_name), stats.vertices, stats.faces, stats.triangles, resolution
+        "\"id\":{},\"name\":\"{}\",\"verts\":{},\"faces\":{},\"tris\":{},\"resolution\":{},\"smooth_k\":{:.3}",
+        target_id, escape_json(&final_name), stats.vertices, stats.faces, stats.triangles, resolution, smooth_k
     ))
 }
 
@@ -555,11 +561,11 @@ fn cmd_edit_elements(st: &mut AppState, req: &JsonVal) -> String {
             return err_json("Cannot merge object with itself");
         }
         let a_mesh = match st.scene.objects.iter().find(|o| o.id == id) {
-            Some(o) => o.world_mesh(None),
+            Some(o) => st.scene.object_world_mesh(o, None),
             None => return err_json("Target object not found"),
         };
         let b_mesh = match st.scene.objects.iter().find(|o| o.id == other_id) {
-            Some(o) => o.world_mesh(None),
+            Some(o) => st.scene.object_world_mesh(o, None),
             None => return err_json("other_id not found"),
         };
         st.scene.push_undo("Merge Objects");
@@ -784,24 +790,70 @@ fn cmd_paint_uv(st: &mut AppState, req: &JsonVal) -> String {
     };
     let c = req.get_vec3("color").unwrap_or([1.0, 0.3, 0.2]);
     let color = Color::rgb(c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0));
+    let cb = req.get_vec3("color_b").unwrap_or([0.15, 0.15, 0.18]);
+    let color_b = Color::rgb(cb[0].clamp(0.0, 1.0), cb[1].clamp(0.0, 1.0), cb[2].clamp(0.0, 1.0));
+    let opacity = req.get_f32("opacity").unwrap_or(1.0).clamp(0.01, 1.0);
     let op = req.get_str("op").unwrap_or("circle").to_ascii_lowercase();
 
     let obj = match st.scene.objects.iter_mut().find(|o| o.id == id) {
         Some(o) => o,
         None => return err_json("Object not found"),
     };
-    if op == "fill" {
-        for px in &mut obj.texture.pixels {
-            *px = color;
-        }
-    } else {
-        let uv = req.get_vec2("uv").unwrap_or([0.5, 0.5]);
-        let radius = req.get_f32("radius").unwrap_or(0.15).clamp(0.01, 1.0);
-        let opacity = req.get_f32("opacity").unwrap_or(1.0).clamp(0.01, 1.0);
-        obj.texture.paint_uv_circle(Vec2::new(uv[0], uv[1]), radius, color, opacity);
+
+    if let Some(res) = req.get_usize("resolution") {
+        obj.texture.resize(res, res);
+    } else if req.get_usize("width").is_some() || req.get_usize("height").is_some() {
+        let nw = req.get_usize("width").unwrap_or(obj.texture.width);
+        let nh = req.get_usize("height").unwrap_or(obj.texture.height);
+        obj.texture.resize(nw, nh);
     }
+
+    match op.as_str() {
+        "resize" => {
+            if req.get_usize("resolution").is_none() && req.get_usize("width").is_none() && req.get_usize("height").is_none() {
+                obj.texture.resize(256, 256);
+            }
+        }
+        "fill" => {
+            for px in &mut obj.texture.pixels {
+                *px = px.lerp(color, opacity);
+            }
+        }
+        "line" => {
+            let p0 = req.get_vec2("uv0").unwrap_or([0.1, 0.5]);
+            let p1 = req.get_vec2("uv1").unwrap_or([0.9, 0.5]);
+            let radius = req.get_f32("radius").unwrap_or(0.03).clamp(0.004, 0.5);
+            obj.texture.paint_uv_line(Vec2::new(p0[0], p0[1]), Vec2::new(p1[0], p1[1]), radius, color, opacity);
+        }
+        "rect" => {
+            let mn = req.get_vec2("uv_min").unwrap_or([0.2, 0.2]);
+            let mx = req.get_vec2("uv_max").unwrap_or([0.8, 0.8]);
+            obj.texture.paint_uv_rect(Vec2::new(mn[0], mn[1]), Vec2::new(mx[0], mx[1]), color, opacity);
+        }
+        "gradient" => {
+            let vertical = req.get_bool("vertical").unwrap_or(true);
+            obj.texture.paint_uv_gradient(color, color_b, vertical, opacity);
+        }
+        "noise" => {
+            let scale = req.get_f32("scale").unwrap_or(8.0).clamp(1.0, 64.0);
+            obj.texture.paint_uv_noise(scale, color, color_b, opacity);
+        }
+        "checker" => {
+            let cells = req.get_usize("cells").unwrap_or(8).clamp(2, 64);
+            obj.texture.paint_uv_checker(cells, color, color_b, opacity);
+        }
+        _ => {
+            let uv = req.get_vec2("uv").unwrap_or([0.5, 0.5]);
+            let radius = req.get_f32("radius").unwrap_or(0.15).clamp(0.005, 1.0);
+            obj.texture.paint_uv_circle(Vec2::new(uv[0], uv[1]), radius, color, opacity);
+        }
+    }
+    let (tw, th) = (obj.texture.width, obj.texture.height);
     st.rebuild_buffers();
-    ok_json(format!("\"id\":{},\"op\":\"{}\"", id, escape_json(&op)))
+    ok_json(format!(
+        "\"id\":{},\"op\":\"{}\",\"width\":{},\"height\":{}",
+        id, escape_json(&op), tw, th
+    ))
 }
 
 fn cmd_voxel_ops(st: &mut AppState, req: &JsonVal) -> String {
@@ -847,6 +899,190 @@ fn cmd_voxel_ops(st: &mut AppState, req: &JsonVal) -> String {
     ok_json(format!("\"op\":\"{}\",\"voxel_count\":{}", escape_json(&op), count))
 }
 
+fn cmd_create_sdf_sculpt(st: &mut AppState, req: &JsonVal) -> String {
+    let name = req.get_str("name").unwrap_or("SdfSculpt");
+    let arr = match req.get("primitives").and_then(|v| v.as_arr()) {
+        Some(a) if !a.is_empty() => a,
+        _ => return err_json("create_sdf_sculpt requires non-empty 'primitives' array"),
+    };
+    let mut prims: Vec<SdfPrimitive> = Vec::with_capacity(arr.len());
+    for item in arr {
+        let shape_str = item.get_str("shape").unwrap_or("sphere").to_ascii_lowercase();
+        let center_v = item.get_vec3("center").unwrap_or([0.0, 0.0, 0.0]);
+        let center = Vec3::new(center_v[0], center_v[1], center_v[2]);
+        let shape = match shape_str.as_str() {
+            "ellipsoid" => {
+                let r = item.get_vec3("radii").unwrap_or([0.5, 0.4, 0.5]);
+                SdfShape::Ellipsoid { center, radii: Vec3::new(r[0], r[1], r[2]) }
+            }
+            "capsule" => {
+                let av = item.get_vec3("a").unwrap_or([0.0, -0.4, 0.0]);
+                let bv = item.get_vec3("b").unwrap_or([0.0, 0.4, 0.0]);
+                let radius = item.get_f32("radius").unwrap_or(0.25);
+                SdfShape::Capsule { a: Vec3::new(av[0], av[1], av[2]), b: Vec3::new(bv[0], bv[1], bv[2]), radius }
+            }
+            "round_box" | "box" => {
+                let he = item.get_vec3("half_extents").unwrap_or([0.4, 0.4, 0.4]);
+                let round = item.get_f32("round").unwrap_or(0.08);
+                SdfShape::RoundBox { center, half_extents: Vec3::new(he[0], he[1], he[2]), round }
+            }
+            "torus" => {
+                let major_r = item.get_f32("major_r").unwrap_or(0.45);
+                let minor_r = item.get_f32("minor_r").unwrap_or(0.14);
+                SdfShape::Torus { center, major_r, minor_r }
+            }
+            _ => {
+                let radius = item.get_f32("radius").unwrap_or(0.5);
+                SdfShape::Sphere { center, radius }
+            }
+        };
+        let op = match item.get_str("op").unwrap_or("smooth_union").to_ascii_lowercase().as_str() {
+            "union" | "add" => SdfCombineOp::Union,
+            "subtract" | "diff" => SdfCombineOp::Subtract,
+            "smooth_subtract" => SdfCombineOp::SmoothSubtract,
+            "intersect" => SdfCombineOp::Intersect,
+            "smooth_intersect" => SdfCombineOp::SmoothIntersect,
+            _ => SdfCombineOp::SmoothUnion,
+        };
+        let blend_k = item.get_f32("blend_k").unwrap_or(0.18).clamp(0.0, 2.0);
+        prims.push(SdfPrimitive { shape, op, blend_k });
+    }
+    let resolution = req.get_usize("resolution").unwrap_or(32).clamp(12, 64);
+    let smooth_iters = req.get_usize("smooth_iters").unwrap_or(1).clamp(0, 5);
+    let mesh = cad::parametric_sdf_sculpt(&prims, resolution, smooth_iters);
+    if mesh.vertices.is_empty() || mesh.faces.is_empty() {
+        return err_json("create_sdf_sculpt produced empty mesh (check primitive positions/radii)");
+    }
+    st.scene.push_undo("SDF Sculpt");
+    let id = st.scene.add_object(name, mesh);
+    let (nv, nf, nt) = if let Some(obj) = st.scene.objects.iter_mut().find(|o| o.id == id) {
+        obj.smooth_shaded = true;
+        apply_common_props(obj, req);
+        let st_m = obj.mesh.stats();
+        (st_m.vertices, st_m.faces, st_m.triangles)
+    } else {
+        (0, 0, 0)
+    };
+    if let Some(pid) = req.get_u64("parent_id") {
+        if pid > 0 {
+            let _ = st.scene.set_parent(id, Some(pid));
+        }
+    }
+    st.rebuild_buffers();
+    ok_json(format!(
+        "\"id\":{},\"name\":\"{}\",\"verts\":{},\"faces\":{},\"tris\":{},\"resolution\":{}",
+        id, escape_json(name), nv, nf, nt, resolution
+    ))
+}
+
+fn cmd_inspect_bounds(st: &AppState, req: &JsonVal) -> String {
+    if let Some(id) = req.get_u64("id").filter(|&v| v > 0) {
+        let obj = match st.scene.objects.iter().find(|o| o.id == id) {
+            Some(o) => o,
+            None => return err_json("Object not found"),
+        };
+        let (mn, mx) = match st.scene.object_world_bounds(obj, None) {
+            Some(b) => b,
+            None => (Vec3::ZERO, Vec3::ZERO),
+        };
+        let center = (mn + mx) * 0.5;
+        let size = mx - mn;
+        let stats = obj.evaluated_mesh().stats();
+        let pid_json = obj.parent_id.map(|p| p.to_string()).unwrap_or_else(|| "null".into());
+        let children: Vec<String> = st.scene.children_of(id).into_iter().map(|c| c.to_string()).collect();
+        return ok_json(format!(
+            "\"id\":{},\"name\":\"{}\",\"parent_id\":{},\"children_ids\":[{}],\"min\":[{:.4},{:.4},{:.4}],\"max\":[{:.4},{:.4},{:.4}],\"center\":[{:.4},{:.4},{:.4}],\"size\":[{:.4},{:.4},{:.4}],\"verts\":{},\"faces\":{},\"tris\":{},\"uv_res\":[{},{}]",
+            obj.id, escape_json(&obj.name), pid_json, children.join(","),
+            mn.x, mn.y, mn.z, mx.x, mx.y, mx.z,
+            center.x, center.y, center.z, size.x, size.y, size.z,
+            stats.vertices, stats.faces, stats.triangles,
+            obj.texture.width, obj.texture.height
+        ));
+    }
+
+    let (smn, smx) = st.scene.scene_world_bounds(None).unwrap_or((Vec3::ZERO, Vec3::ZERO));
+    let scenter = (smn + smx) * 0.5;
+    let ssize = smx - smn;
+    let mut items = Vec::new();
+    for obj in &st.scene.objects {
+        if !obj.visible { continue; }
+        let (mn, mx) = st.scene.object_world_bounds(obj, None).unwrap_or((Vec3::ZERO, Vec3::ZERO));
+        let c = (mn + mx) * 0.5;
+        let sz = mx - mn;
+        let pid_json = obj.parent_id.map(|p| p.to_string()).unwrap_or_else(|| "null".into());
+        items.push(format!(
+            "{{\"id\":{},\"name\":\"{}\",\"parent_id\":{},\"min\":[{:.4},{:.4},{:.4}],\"max\":[{:.4},{:.4},{:.4}],\"center\":[{:.4},{:.4},{:.4}],\"size\":[{:.4},{:.4},{:.4}]}}",
+            obj.id, escape_json(&obj.name), pid_json,
+            mn.x, mn.y, mn.z, mx.x, mx.y, mx.z,
+            c.x, c.y, c.z, sz.x, sz.y, sz.z
+        ));
+    }
+    ok_json(format!(
+        "\"object_count\":{},\"scene_bounds\":{{\"min\":[{:.4},{:.4},{:.4}],\"max\":[{:.4},{:.4},{:.4}],\"center\":[{:.4},{:.4},{:.4}],\"size\":[{:.4},{:.4},{:.4}]}},\"objects\":[{}]",
+        items.len(),
+        smn.x, smn.y, smn.z, smx.x, smx.y, smx.z,
+        scenter.x, scenter.y, scenter.z, ssize.x, ssize.y, ssize.z,
+        items.join(",")
+    ))
+}
+
+fn cmd_frame_scene(st: &mut AppState, req: &JsonVal) -> String {
+    let bounds = if let Some(id) = req.get_u64("id").filter(|&v| v > 0) {
+        match st.scene.objects.iter().find(|o| o.id == id) {
+            Some(o) => st.scene.object_world_bounds(o, None),
+            None => return err_json("Object not found"),
+        }
+    } else {
+        st.scene.scene_world_bounds(None)
+    };
+    let (mn, mx) = match bounds {
+        Some(b) => b,
+        None => (Vec3::new(-1.0, -1.0, -1.0), Vec3::new(1.0, 1.0, 1.0)),
+    };
+    let center = (mn + mx) * 0.5;
+    let size = mx - mn;
+    let radius = (size.length() * 0.5).max(0.25);
+    let padding = req.get_f32("padding").unwrap_or(1.25).clamp(0.7, 3.5);
+    let half_fov = (st.camera.fov_deg.clamp(20.0, 90.0) * 0.5).to_radians();
+    let dist = (radius / half_fov.sin().max(0.15) * padding).clamp(0.8, 60.0);
+
+    st.camera.target = center;
+    st.camera.distance = dist;
+    if let Some(y) = req.get_f32("yaw_deg") {
+        st.camera.yaw_deg = y;
+    }
+    if let Some(p) = req.get_f32("pitch_deg") {
+        st.camera.pitch_deg = p.clamp(-88.0, 88.0);
+    }
+
+    ok_json(format!(
+        "\"yaw_deg\":{:.2},\"pitch_deg\":{:.2},\"distance\":{:.3},\"target\":[{:.4},{:.4},{:.4}],\"bounds_min\":[{:.4},{:.4},{:.4}],\"bounds_max\":[{:.4},{:.4},{:.4}],\"bounds_size\":[{:.4},{:.4},{:.4}]",
+        st.camera.yaw_deg, st.camera.pitch_deg, st.camera.distance,
+        center.x, center.y, center.z,
+        mn.x, mn.y, mn.z, mx.x, mx.y, mx.z,
+        size.x, size.y, size.z
+    ))
+}
+
+fn cmd_set_parent(st: &mut AppState, req: &JsonVal) -> String {
+    let id = match find_target_id(st, req, "id") {
+        Some(v) => v,
+        None => return err_json("No target object selected"),
+    };
+    let parent_id = req.get_u64("parent_id").filter(|&v| v > 0);
+    st.scene.push_undo("Set Parent");
+    if let Err(e) = st.scene.set_parent(id, parent_id) {
+        return err_json(&e);
+    }
+    let children: Vec<String> = st.scene.children_of(id).into_iter().map(|c| c.to_string()).collect();
+    let pid_json = parent_id.map(|p| p.to_string()).unwrap_or_else(|| "null".into());
+    st.rebuild_buffers();
+    ok_json(format!(
+        "\"id\":{},\"parent_id\":{},\"children_ids\":[{}]",
+        id, pid_json, children.join(",")
+    ))
+}
+
 pub fn execute_json_command(raw: &str) -> String {
     let req = match JsonVal::parse(raw) {
         Ok(v) => v,
@@ -872,6 +1108,10 @@ pub fn execute_json_command(raw: &str) -> String {
         "set_camera_exact" => cmd_set_camera_exact(&mut st, &req),
         "paint_uv" => cmd_paint_uv(&mut st, &req),
         "voxel_ops" => cmd_voxel_ops(&mut st, &req),
+        "create_sdf_sculpt" => cmd_create_sdf_sculpt(&mut st, &req),
+        "inspect_bounds" => cmd_inspect_bounds(&st, &req),
+        "frame_scene" => cmd_frame_scene(&mut st, &req),
+        "set_parent" => cmd_set_parent(&mut st, &req),
         other => err_json(&format!("Unknown native cmd '{}'", other)),
     }
 }
