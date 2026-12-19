@@ -8,7 +8,11 @@ import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.net.Uri;
 import android.provider.OpenableColumns;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.util.Base64;
+import android.widget.SeekBar;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
@@ -18,6 +22,9 @@ import android.os.Looper;
 import android.text.InputType;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.RadialGradient;
+import android.graphics.Shader;
+import android.graphics.SweepGradient;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -53,6 +60,8 @@ import org.json.JSONObject;
  */
 public class MainActivity extends Activity {
     private static final int REQ_OPEN_OBJ = 101;
+    private static final int REQ_OPEN_TEX = 102;
+    private long pendingTexObjId = -1;
     private ForgeWgpuView glView;
     private FrameLayout rootLayout;
     private View editorChrome;
@@ -2019,18 +2028,26 @@ public class MainActivity extends Activity {
 
             final long selId = selectedObj.getLong("id");
             final String selObjName = selectedObj.getString("name");
+            final String selKind = selectedObj.optString("kind", "mesh");
             final JSONArray pos = selectedObj.getJSONArray("pos");
             final JSONArray rot = selectedObj.getJSONArray("rot");
             final JSONArray scl = selectedObj.getJSONArray("scale");
             final JSONArray col = selectedObj.getJSONArray("color");
+            final JSONArray emCol = selectedObj.optJSONArray("emissive");
             final float met = (float) selectedObj.optDouble("metallic", 0.1);
             final float rough = (float) selectedObj.optDouble("roughness", 0.45);
+            final float camFov = (float) selectedObj.optDouble("fov", 42.0);
+            final float lightInt = (float) selectedObj.optDouble("intensity", 2.0);
             final boolean smooth = selectedObj.optBoolean("smooth", false);
+            final boolean hasTex = selectedObj.optBoolean("has_texture", false);
 
             final float px = (float) pos.getDouble(0), py = (float) pos.getDouble(1), pz = (float) pos.getDouble(2);
             final float rx = (float) rot.getDouble(0), ry = (float) rot.getDouble(1), rz = (float) rot.getDouble(2);
             final float sx = (float) scl.getDouble(0), sy = (float) scl.getDouble(1), sz = (float) scl.getDouble(2);
             final float cr = (float) col.getDouble(0), cg = (float) col.getDouble(1), cb = (float) col.getDouble(2);
+            final float er = emCol != null ? (float) emCol.optDouble(0, 0.0) : 0.0f;
+            final float eg = emCol != null ? (float) emCol.optDouble(1, 0.0) : 0.0f;
+            final float eb = emCol != null ? (float) emCol.optDouble(2, 0.0) : 0.0f;
 
             LinearLayout actRow = new LinearLayout(this);
             actRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -2048,37 +2065,122 @@ public class MainActivity extends Activity {
             alp.bottomMargin = dp(4);
             inspectorContainer.addView(actRow, alp);
 
-            inspectorContainer.addView(makePropStepper("X", px, 0.25f, val -> applyTransform(selId, val, py, pz, rx, ry, rz, sx, sy, sz)));
-            inspectorContainer.addView(makePropStepper("Y", py, 0.25f, val -> applyTransform(selId, px, val, pz, rx, ry, rz, sx, sy, sz)));
-            inspectorContainer.addView(makePropStepper("Z", pz, 0.25f, val -> applyTransform(selId, px, py, val, rx, ry, rz, sx, sy, sz)));
-            inspectorContainer.addView(makePropStepper("Rot", ry, 15.0f, val -> applyTransform(selId, px, py, pz, rx, val, rz, sx, sy, sz)));
-            inspectorContainer.addView(makePropStepper("Scl", sx, 0.20f, val -> {
-                float s = Math.max(0.1f, val);
-                applyTransform(selId, px, py, pz, rx, ry, rz, s, s, s);
-            }));
-            inspectorContainer.addView(makePropStepper("Met", met, 0.15f, val -> applyMaterial(selId, cr, cg, cb, clamp01(val), rough)));
-            inspectorContainer.addView(makePropStepper("Rgh", rough, 0.15f, val -> applyMaterial(selId, cr, cg, cb, met, Math.max(0.05f, clamp01(val)))));
+            inspectorContainer.addView(makePropStepper("Pos X", px, 0.25f, val -> applyTransform(selId, val, py, pz, rx, ry, rz, sx, sy, sz)));
+            inspectorContainer.addView(makePropStepper("Pos Y", py, 0.25f, val -> applyTransform(selId, px, val, pz, rx, ry, rz, sx, sy, sz)));
+            inspectorContainer.addView(makePropStepper("Pos Z", pz, 0.25f, val -> applyTransform(selId, px, py, val, rx, ry, rz, sx, sy, sz)));
+            inspectorContainer.addView(makePropStepper("Rot X", rx, 15.0f, val -> applyTransform(selId, px, py, pz, val, ry, rz, sx, sy, sz)));
+            inspectorContainer.addView(makePropStepper("Rot Y", ry, 15.0f, val -> applyTransform(selId, px, py, pz, rx, val, rz, sx, sy, sz)));
+            inspectorContainer.addView(makePropStepper("Rot Z", rz, 15.0f, val -> applyTransform(selId, px, py, pz, rx, ry, val, sx, sy, sz)));
 
-            LinearLayout swatchRow = new LinearLayout(this);
-            swatchRow.setOrientation(LinearLayout.HORIZONTAL);
-            swatchRow.setPadding(0, dp(4), 0, dp(4));
-            float[][] swatches = {
-                {0.82f, 0.84f, 0.88f}, {0.30f, 0.32f, 0.36f}, {0.90f, 0.28f, 0.30f},
-                {0.24f, 0.72f, 0.44f}, {0.26f, 0.56f, 0.94f}, {0.94f, 0.76f, 0.24f}
-            };
-            for (float[] sw : swatches) {
-                View dot = new View(this);
-                GradientDrawable db = new GradientDrawable();
-                db.setColor(Color.rgb((int)(sw[0]*255), (int)(sw[1]*255), (int)(sw[2]*255)));
-                db.setCornerRadius(dp(6));
-                db.setStroke(dp(1), Color.parseColor("#888888"));
-                dot.setBackground(db);
-                LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(24), dp(20));
-                dlp.rightMargin = dp(6);
-                dot.setOnClickListener(v -> applyMaterial(selId, sw[0], sw[1], sw[2], met, rough));
-                swatchRow.addView(dot, dlp);
+            if ("camera".equals(selKind)) {
+                inspectorContainer.addView(makePropStepper("FOV", camFov, 5.0f, val -> {
+                    float f = Math.max(15.0f, Math.min(120.0f, val));
+                    execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"set_material_ex\",\"id\":%d,\"fov_deg\":%.2f}", selId, f));
+                }));
+                LinearLayout camRow = new LinearLayout(this);
+                camRow.setOrientation(LinearLayout.HORIZONTAL);
+                camRow.setPadding(0, dp(4), 0, dp(4));
+                camRow.addView(makeMiniChip("Toggle POV", v -> dispatchAndNotify("cam_pov")));
+                camRow.addView(makeSpacer(dp(4)));
+                camRow.addView(makeMiniChip("Align View", v -> dispatchAndNotify("cam_align_view")));
+                inspectorContainer.addView(camRow);
+            } else if (selKind.startsWith("light_")) {
+                inspectorContainer.addView(makePropStepper("Power", lightInt, 0.5f, val -> {
+                    float p = Math.max(0.0f, Math.min(20.0f, val));
+                    execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"set_material_ex\",\"id\":%d,\"intensity\":%.2f}", selId, p));
+                }));
+            } else {
+                inspectorContainer.addView(makePropStepper("Scl X", sx, 0.15f, val -> applyTransform(selId, px, py, pz, rx, ry, rz, Math.max(0.05f, val), sy, sz)));
+                inspectorContainer.addView(makePropStepper("Scl Y", sy, 0.15f, val -> applyTransform(selId, px, py, pz, rx, ry, rz, sx, Math.max(0.05f, val), sz)));
+                inspectorContainer.addView(makePropStepper("Scl Z", sz, 0.15f, val -> applyTransform(selId, px, py, pz, rx, ry, rz, sx, sy, Math.max(0.05f, val))));
+                inspectorContainer.addView(makePropStepper("Metal", met, 0.10f, val -> applyMaterial(selId, cr, cg, cb, clamp01(val), rough)));
+                inspectorContainer.addView(makePropStepper("Rough", rough, 0.10f, val -> applyMaterial(selId, cr, cg, cb, met, Math.max(0.05f, clamp01(val)))));
             }
-            inspectorContainer.addView(swatchRow);
+
+            // Color Palette (12 Swatches + Advanced HSV/RGB/Hex Picker)
+            if (!"camera".equals(selKind)) {
+                TextView colHdr = new TextView(this);
+                colHdr.setText(selKind.startsWith("light_") ? "LIGHT COLOR" : "COLOR & PALETTE");
+                colHdr.setTextSize(9.5f);
+                colHdr.setTextColor(Color.parseColor("#888888"));
+                colHdr.setPadding(0, dp(6), 0, dp(3));
+                inspectorContainer.addView(colHdr);
+
+                float[][] swatches = {
+                    {0.92f, 0.93f, 0.96f}, {0.58f, 0.60f, 0.65f}, {0.22f, 0.24f, 0.28f},
+                    {0.92f, 0.24f, 0.26f}, {0.96f, 0.54f, 0.16f}, {0.95f, 0.80f, 0.22f},
+                    {0.22f, 0.76f, 0.42f}, {0.16f, 0.74f, 0.82f}, {0.26f, 0.54f, 0.96f},
+                    {0.62f, 0.34f, 0.92f}, {0.92f, 0.36f, 0.66f}, {0.62f, 0.42f, 0.26f}
+                };
+                for (int rowIdx = 0; rowIdx < 2; rowIdx++) {
+                    LinearLayout swatchRow = new LinearLayout(this);
+                    swatchRow.setOrientation(LinearLayout.HORIZONTAL);
+                    swatchRow.setPadding(0, dp(2), 0, dp(2));
+                    for (int ci = 0; ci < 6; ci++) {
+                        final float[] sw = swatches[rowIdx * 6 + ci];
+                        View dot = new View(this);
+                        GradientDrawable db = new GradientDrawable();
+                        db.setColor(Color.rgb((int)(sw[0]*255), (int)(sw[1]*255), (int)(sw[2]*255)));
+                        db.setCornerRadius(dp(5));
+                        db.setStroke(dp(1), Color.parseColor("#777777"));
+                        dot.setBackground(db);
+                        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(0, dp(20), 1f);
+                        dlp.rightMargin = (ci < 5) ? dp(4) : 0;
+                        dot.setOnClickListener(v -> applyMaterial(selId, sw[0], sw[1], sw[2], met, rough));
+                        swatchRow.addView(dot, dlp);
+                    }
+                    inspectorContainer.addView(swatchRow);
+                }
+
+                LinearLayout pickRow = new LinearLayout(this);
+                pickRow.setOrientation(LinearLayout.HORIZONTAL);
+                pickRow.setPadding(0, dp(4), 0, dp(4));
+                pickRow.addView(makeMiniChip("Pick Color...", v -> showColorPickerModal(
+                    selKind.startsWith("light_") ? "Light Color" : "Base Color",
+                    cr, cg, cb, (nr, ng, nb) -> applyMaterial(selId, nr, ng, nb, met, rough))));
+                if (!selKind.startsWith("light_")) {
+                    pickRow.addView(makeSpacer(dp(4)));
+                    pickRow.addView(makeMiniChip("Glow Color...", v -> showColorPickerModal(
+                        "Emissive Glow",
+                        (er + eg + eb > 0.01f) ? er : cr,
+                        (er + eg + eb > 0.01f) ? eg : cg,
+                        (er + eg + eb > 0.01f) ? eb : cb,
+                        (nr, ng, nb) -> execJsonAndRefresh(String.format(
+                            Locale.US, "{\"cmd\":\"set_material_ex\",\"id\":%d,\"emissive\":[%.4f,%.4f,%.4f]}", selId, nr, ng, nb)))));
+                }
+                inspectorContainer.addView(pickRow);
+            }
+
+            // Texture Image & Procedural UV Map Section (v4.7.0)
+            if ("mesh".equals(selKind)) {
+                TextView texHdr = new TextView(this);
+                texHdr.setText(hasTex ? "TEXTURE (IMAGE ACTIVE)" : "TEXTURE MAP");
+                texHdr.setTextSize(9.5f);
+                texHdr.setTextColor(hasTex ? Color.parseColor("#6CE6A0") : Color.parseColor("#888888"));
+                texHdr.setPadding(0, dp(6), 0, dp(3));
+                inspectorContainer.addView(texHdr);
+
+                LinearLayout texRow1 = new LinearLayout(this);
+                texRow1.setOrientation(LinearLayout.HORIZONTAL);
+                texRow1.addView(makeMiniChip("Load Image...", v -> launchTexturePicker(selId)));
+                texRow1.addView(makeSpacer(dp(4)));
+                texRow1.addView(makeMiniChip("Clear Tex", v -> execJsonAndRefresh(
+                    String.format(Locale.US, "{\"cmd\":\"set_texture_image\",\"id\":%d,\"clear\":true}", selId))));
+                inspectorContainer.addView(texRow1);
+
+                LinearLayout texRow2 = new LinearLayout(this);
+                texRow2.setOrientation(LinearLayout.HORIZONTAL);
+                texRow2.setPadding(0, dp(4), 0, dp(2));
+                texRow2.addView(makeMiniChip("Checker", v -> execJsonAndRefresh(String.format(
+                    Locale.US, "{\"cmd\":\"paint_uv\",\"id\":%d,\"op\":\"checker\",\"resolution\":128,\"cells\":8,\"color\":[%.3f,%.3f,%.3f],\"color_b\":[0.15,0.16,0.20]}", selId, cr, cg, cb))));
+                texRow2.addView(makeSpacer(dp(3)));
+                texRow2.addView(makeMiniChip("Gradient", v -> execJsonAndRefresh(String.format(
+                    Locale.US, "{\"cmd\":\"paint_uv\",\"id\":%d,\"op\":\"gradient\",\"resolution\":128,\"color\":[%.3f,%.3f,%.3f],\"color_b\":[0.12,0.14,0.22]}", selId, cr, cg, cb))));
+                texRow2.addView(makeSpacer(dp(3)));
+                texRow2.addView(makeMiniChip("Noise", v -> execJsonAndRefresh(String.format(
+                    Locale.US, "{\"cmd\":\"paint_uv\",\"id\":%d,\"op\":\"noise\",\"resolution\":128,\"scale\":10.0,\"color\":[%.3f,%.3f,%.3f],\"color_b\":[0.18,0.20,0.24]}", selId, cr, cg, cb))));
+                inspectorContainer.addView(texRow2);
+            }
 
             // Bone Outliner & Live Pose Inspector (v2.5.0)
             JSONObject rigJson = new JSONObject(NativeBridge.getRigJson());
@@ -2466,7 +2568,8 @@ public class MainActivity extends Activity {
         showCustomMenu(anchor, "File", new MenuEntry[]{
             new MenuEntry("menu", "Projects", "", () -> { saveCurrentProjectSilently(); showMainMenu(); }),
             new MenuEntry("add_cube", "New", "", this::createInstantDefaultCubeProject),
-            new MenuEntry("export_obj", "Save", ".obj", () -> saveExport("export_obj", activeProjectName + ".obj")),
+            new MenuEntry("export_obj", "Save Project", ".fmproj", () -> saveExport("save_project", activeProjectName + ".fmproj")),
+            new MenuEntry("export_obj", "Export OBJ", ".obj", () -> saveExport("export_obj", activeProjectName + ".obj")),
             new MenuEntry("open", "Import 3D", "obj/glb/fbx+", this::launchModelPicker),
             new MenuEntry("settings", "Settings", "", this::showSettingsModal),
             new MenuEntry("graph", "MCP Tunnel", "remote", this::showMcpTunnelModal),
@@ -2930,11 +3033,11 @@ public class MainActivity extends Activity {
     // ==================== PROJECT STORAGE & IO ====================
 
     private void saveCurrentProjectSilently() {
-        if (!autoSaveProjects) return;
-        NativeBridge.dispatchAction("export_obj");
+        if (!autoSaveProjects || !hasActiveSession) return;
+        NativeBridge.dispatchAction("save_project");
         byte[] data = NativeBridge.getLastExportBytes();
         if (data != null && data.length > 0) {
-            try (FileOutputStream fos = new FileOutputStream(new File(getProjectsDir(), activeProjectName + ".obj"))) {
+            try (FileOutputStream fos = new FileOutputStream(new File(getProjectsDir(), activeProjectName + ".fmproj"))) {
                 fos.write(data);
             } catch (Exception ignored) {}
         }
@@ -2993,7 +3096,7 @@ public class MainActivity extends Activity {
             iv.setLayoutParams(new LinearLayout.LayoutParams(dp(22), dp(22)));
             String fn = f.getName();
             String iconKey = (fn.endsWith(".glb") || fn.endsWith(".fbx") || fn.endsWith(".usda"))
-                ? "mode_animate" : (fn.endsWith(".obj") ? "mode_poly" : "file");
+                ? "mode_animate" : ((fn.endsWith(".fmproj") || fn.endsWith(".obj")) ? "mode_poly" : "file");
             iv.setImageDrawable(new OutlineIconDrawable(this, iconKey, true));
             card.addView(iv);
 
@@ -3068,7 +3171,7 @@ public class MainActivity extends Activity {
     private static boolean isSupported3DModel(String filename) {
         if (filename == null) return false;
         String lower = filename.toLowerCase(Locale.US);
-        return lower.endsWith(".obj") || lower.endsWith(".glb") || lower.endsWith(".gltf")
+        return lower.endsWith(".fmproj") || lower.endsWith(".obj") || lower.endsWith(".glb") || lower.endsWith(".gltf")
             || lower.endsWith(".fbx") || lower.endsWith(".stl") || lower.endsWith(".ply")
             || lower.endsWith(".dae") || lower.endsWith(".off") || lower.endsWith(".usda")
             || lower.endsWith(".usd");
@@ -3106,10 +3209,13 @@ public class MainActivity extends Activity {
             byte[] buf = new byte[16384];
             int n;
             while ((n = fis.read(buf)) > 0) bos.write(buf, 0, n);
-            NativeBridge.dispatchAction("new_default_cube");
-            NativeBridge.dispatchAction("delete_obj");
             String fn = f.getName();
-            String msg = NativeBridge.importModel(fn, bos.toByteArray(), autoFitImports);
+            boolean isProj = fn.toLowerCase(Locale.US).endsWith(".fmproj");
+            if (!isProj) {
+                NativeBridge.dispatchAction("new_default_cube");
+                NativeBridge.dispatchAction("delete_obj");
+            }
+            String msg = NativeBridge.importModel(fn, bos.toByteArray(), !isProj && autoFitImports);
             int dot = fn.lastIndexOf('.');
             activeProjectName = dot > 0 ? fn.substring(0, dot) : fn;
             hasActiveSession = true;
@@ -3146,7 +3252,404 @@ public class MainActivity extends Activity {
             } catch (Exception e) {
                 showStudioToast("Import failed: " + e.getMessage());
             }
+        } else if (req == REQ_OPEN_TEX && res == RESULT_OK && data != null && data.getData() != null) {
+            applyTextureFromUri(data.getData(), pendingTexObjId);
         }
+    }
+
+    private void launchTexturePicker(long objId) {
+        pendingTexObjId = objId;
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("image/*");
+        startActivityForResult(intent, REQ_OPEN_TEX);
+    }
+
+    private void applyTextureFromUri(Uri uri, long objId) {
+        try (InputStream is = getContentResolver().openInputStream(uri)) {
+            if (is == null) { showStudioToast("Cannot open image"); return; }
+            Bitmap bmp = BitmapFactory.decodeStream(is);
+            if (bmp == null) { showStudioToast("Unsupported image format"); return; }
+            int maxDim = 256;
+            int w = bmp.getWidth();
+            int h = bmp.getHeight();
+            if (w > maxDim || h > maxDim) {
+                float scale = Math.min((float) maxDim / w, (float) maxDim / h);
+                int nw = Math.max(1, Math.round(w * scale));
+                int nh = Math.max(1, Math.round(h * scale));
+                Bitmap scaled = Bitmap.createScaledBitmap(bmp, nw, nh, true);
+                if (scaled != bmp) bmp.recycle();
+                bmp = scaled;
+                w = nw;
+                h = nh;
+            }
+            int[] pixels = new int[w * h];
+            bmp.getPixels(pixels, 0, w, 0, 0, w, h);
+            bmp.recycle();
+            byte[] rgb = new byte[w * h * 3];
+            for (int i = 0; i < pixels.length; i++) {
+                int p = pixels[i];
+                rgb[i * 3] = (byte) ((p >> 16) & 0xFF);
+                rgb[i * 3 + 1] = (byte) ((p >> 8) & 0xFF);
+                rgb[i * 3 + 2] = (byte) (p & 0xFF);
+            }
+            String b64 = Base64.encodeToString(rgb, Base64.NO_WRAP);
+            JSONObject cmd = new JSONObject();
+            cmd.put("cmd", "set_texture_image");
+            if (objId > 0) cmd.put("id", objId);
+            cmd.put("width", w);
+            cmd.put("height", h);
+            cmd.put("rgb_b64", b64);
+            String resStr = NativeBridge.execJson(cmd.toString());
+            glView.reloadMesh();
+            refreshSceneUi();
+            if (resStr != null && resStr.contains("\"ok\":true")) {
+                showStudioToast("Applied texture (" + w + "x" + h + ")");
+            } else {
+                showStudioToast("Texture error: " + resStr);
+            }
+        } catch (Exception e) {
+            showStudioToast("Texture failed: " + e.getMessage());
+        }
+    }
+
+    private void execJsonAndRefresh(String json) {
+        NativeBridge.execJson(json);
+        glView.reloadMesh();
+        refreshSceneUi();
+    }
+
+    private interface ColorPickCallback {
+        void onPick(float r, float g, float b);
+    }
+
+    private interface WheelChangeListener {
+        void onWheelChanged(float hueDeg, float sat);
+    }
+
+    private final class ColorWheelView extends View {
+        private final Paint huePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint satPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint valDimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint thumbFill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint thumbWhite = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint thumbDark = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private float hueDeg = 0f;
+        private float sat = 0f;
+        private float val = 1f;
+        private float cx, cy, radius;
+        private WheelChangeListener listener;
+
+        ColorWheelView(android.content.Context ctx) {
+            super(ctx);
+            borderPaint.setStyle(Paint.Style.STROKE);
+            borderPaint.setStrokeWidth(dp(2));
+            borderPaint.setColor(Color.parseColor("#555555"));
+            thumbFill.setStyle(Paint.Style.FILL);
+            thumbWhite.setStyle(Paint.Style.STROKE);
+            thumbWhite.setStrokeWidth(dp(2));
+            thumbWhite.setColor(Color.WHITE);
+            thumbDark.setStyle(Paint.Style.STROKE);
+            thumbDark.setStrokeWidth(dp(4));
+            thumbDark.setColor(Color.argb(200, 0, 0, 0));
+            valDimPaint.setStyle(Paint.Style.FILL);
+        }
+
+        void setListener(WheelChangeListener l) { this.listener = l; }
+
+        void setHsv(float h, float sVal, float vVal) {
+            this.hueDeg = ((h % 360f) + 360f) % 360f;
+            this.sat = Math.max(0f, Math.min(1f, sVal));
+            this.val = Math.max(0f, Math.min(1f, vVal));
+            invalidate();
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            cx = w * 0.5f;
+            cy = h * 0.5f;
+            radius = Math.max(dp(20), Math.min(w, h) * 0.5f - dp(10));
+            int[] wheelColors = new int[]{
+                0xFFFF0000, 0xFFFFFF00, 0xFF00FF00, 0xFF00FFFF,
+                0xFF0000FF, 0xFFFF00FF, 0xFFFF0000
+            };
+            huePaint.setShader(new SweepGradient(cx, cy, wheelColors, null));
+            satPaint.setShader(new RadialGradient(
+                cx, cy, radius, 0xFFFFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            if (radius <= 0f) return;
+            canvas.drawCircle(cx, cy, radius, huePaint);
+            canvas.drawCircle(cx, cy, radius, satPaint);
+            int dimAlpha = Math.max(0, Math.min(220, Math.round((1f - val) * 210f)));
+            if (dimAlpha > 0) {
+                valDimPaint.setColor(Color.argb(dimAlpha, 0, 0, 0));
+                canvas.drawCircle(cx, cy, radius, valDimPaint);
+            }
+            canvas.drawCircle(cx, cy, radius, borderPaint);
+
+            double rad = Math.toRadians(hueDeg);
+            float tx = cx + (float) Math.cos(rad) * (sat * radius);
+            float ty = cy + (float) Math.sin(rad) * (sat * radius);
+            float thumbR = dp(10);
+            thumbFill.setColor(Color.HSVToColor(new float[]{hueDeg, sat, val}));
+            canvas.drawCircle(tx, ty, thumbR, thumbFill);
+            canvas.drawCircle(tx, ty, thumbR, thumbDark);
+            canvas.drawCircle(tx, ty, thumbR, thumbWhite);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            int act = event.getActionMasked();
+            if (act == MotionEvent.ACTION_DOWN || act == MotionEvent.ACTION_MOVE) {
+                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+                float dx = event.getX() - cx;
+                float dy = event.getY() - cy;
+                float dist = (float) Math.hypot(dx, dy);
+                float newSat = Math.max(0f, Math.min(1f, dist / Math.max(1f, radius)));
+                float deg = (float) Math.toDegrees(Math.atan2(dy, dx));
+                if (deg < 0f) deg += 360f;
+                this.hueDeg = deg;
+                this.sat = newSat;
+                invalidate();
+                if (listener != null) listener.onWheelChanged(hueDeg, sat);
+                return true;
+            }
+            return super.onTouchEvent(event);
+        }
+    }
+
+    private void showColorPickerModal(String title, float initR, float initG, float initB, ColorPickCallback cb) {
+        dismissPopovers();
+        dismissModal();
+
+        final float[] hsv = new float[3];
+        Color.RGBToHSV(
+            Math.max(0, Math.min(255, Math.round(initR * 255f))),
+            Math.max(0, Math.min(255, Math.round(initG * 255f))),
+            Math.max(0, Math.min(255, Math.round(initB * 255f))),
+            hsv
+        );
+        final int[] rgb = new int[]{
+            Math.max(0, Math.min(255, Math.round(initR * 255f))),
+            Math.max(0, Math.min(255, Math.round(initG * 255f))),
+            Math.max(0, Math.min(255, Math.round(initB * 255f)))
+        };
+        final boolean[] syncing = new boolean[]{false};
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(16), dp(14), dp(16), dp(14));
+        GradientDrawable cBg = new GradientDrawable();
+        cBg.setColor(Color.parseColor("#181818"));
+        cBg.setCornerRadius(dp(16));
+        cBg.setStroke(dp(1), Color.parseColor("#3C3C3C"));
+        card.setBackground(cBg);
+        card.setClickable(true);
+
+        // Header row with title + live color swatch preview
+        LinearLayout topRow = new LinearLayout(this);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView tTitle = new TextView(this);
+        tTitle.setText(title);
+        tTitle.setTextSize(15f);
+        tTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        tTitle.setTextColor(Color.WHITE);
+        topRow.addView(tTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final View preview = new View(this);
+        final GradientDrawable prevBg = new GradientDrawable();
+        prevBg.setCornerRadius(dp(8));
+        prevBg.setStroke(dp(1), Color.parseColor("#777777"));
+        prevBg.setColor(Color.rgb(rgb[0], rgb[1], rgb[2]));
+        preview.setBackground(prevBg);
+        topRow.addView(preview, new LinearLayout.LayoutParams(dp(58), dp(26)));
+        card.addView(topRow);
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setGravity(Gravity.CENTER_HORIZONTAL);
+        body.setPadding(0, dp(8), 0, dp(4));
+
+        // Interactive Circle Color Wheel (Hue + Saturation)
+        final ColorWheelView wheel = new ColorWheelView(this);
+        wheel.setHsv(hsv[0], hsv[1], hsv[2]);
+        LinearLayout.LayoutParams wLp = new LinearLayout.LayoutParams(dp(190), dp(190));
+        wLp.bottomMargin = dp(8);
+        body.addView(wheel, wLp);
+
+        // Hex input row
+        LinearLayout hexRow = new LinearLayout(this);
+        hexRow.setOrientation(LinearLayout.HORIZONTAL);
+        hexRow.setGravity(Gravity.CENTER_VERTICAL);
+        final EditText hexInput = new EditText(this);
+        hexInput.setText(String.format(Locale.US, "#%02X%02X%02X", rgb[0], rgb[1], rgb[2]));
+        hexInput.setTextColor(Color.WHITE);
+        hexInput.setTextSize(12.5f);
+        hexInput.setSingleLine(true);
+        hexInput.setPadding(dp(10), dp(6), dp(10), dp(6));
+        GradientDrawable hBg = new GradientDrawable();
+        hBg.setColor(Color.parseColor("#242424"));
+        hBg.setCornerRadius(dp(8));
+        hBg.setStroke(dp(1), Color.parseColor("#444444"));
+        hexInput.setBackground(hBg);
+        hexRow.addView(hexInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        hexRow.addView(makeSpacer(dp(6)));
+
+        final SeekBar[] bars = new SeekBar[4]; // 0=Brightness(V), 1=R, 2=G, 3=B
+        final TextView[] vals = new TextView[4];
+        final Runnable refreshAll = () -> {
+            int colInt = Color.rgb(rgb[0], rgb[1], rgb[2]);
+            prevBg.setColor(colInt);
+            wheel.setHsv(hsv[0], hsv[1], hsv[2]);
+            if (!syncing[0]) {
+                hexInput.setText(String.format(Locale.US, "#%02X%02X%02X", rgb[0], rgb[1], rgb[2]));
+            }
+            vals[0].setText(String.valueOf(Math.round(hsv[2] * 100f)) + "%");
+            vals[1].setText(String.valueOf(rgb[0]));
+            vals[2].setText(String.valueOf(rgb[1]));
+            vals[3].setText(String.valueOf(rgb[2]));
+        };
+
+        hexRow.addView(makeMiniChip("Apply Hex", v -> {
+            try {
+                String txt = hexInput.getText().toString().trim();
+                if (!txt.startsWith("#")) txt = "#" + txt;
+                int parsed = Color.parseColor(txt);
+                syncing[0] = true;
+                rgb[0] = Color.red(parsed);
+                rgb[1] = Color.green(parsed);
+                rgb[2] = Color.blue(parsed);
+                Color.RGBToHSV(rgb[0], rgb[1], rgb[2], hsv);
+                bars[0].setProgress(Math.round(hsv[2] * 100f));
+                bars[1].setProgress(rgb[0]);
+                bars[2].setProgress(rgb[1]);
+                bars[3].setProgress(rgb[2]);
+                syncing[0] = false;
+                refreshAll.run();
+            } catch (Exception ignored) {
+                showStudioToast("Invalid hex (use #RRGGBB)");
+            }
+        }));
+        LinearLayout.LayoutParams hrLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hrLp.bottomMargin = dp(6);
+        body.addView(hexRow, hrLp);
+
+        String[] labels = {"Val", "R", "G", "B"};
+        int[] maxes = {100, 255, 255, 255};
+        int[] inits = {Math.round(hsv[2] * 100f), rgb[0], rgb[1], rgb[2]};
+
+        for (int i = 0; i < 4; i++) {
+            final int idx = i;
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(0, dp(2), 0, dp(2));
+
+            TextView lbl = new TextView(this);
+            lbl.setText(labels[i]);
+            lbl.setTextSize(11f);
+            lbl.setTextColor(Color.parseColor("#B0B0B0"));
+            row.addView(lbl, new LinearLayout.LayoutParams(dp(26), ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            SeekBar sb = new SeekBar(this);
+            sb.setMax(maxes[i]);
+            sb.setProgress(inits[i]);
+            bars[i] = sb;
+            row.addView(sb, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView vt = new TextView(this);
+            vt.setTextSize(10.5f);
+            vt.setTextColor(Color.WHITE);
+            vt.setGravity(Gravity.END);
+            vals[i] = vt;
+            row.addView(vt, new LinearLayout.LayoutParams(dp(36), ViewGroup.LayoutParams.WRAP_CONTENT));
+            body.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                    if (!fromUser || syncing[0]) return;
+                    syncing[0] = true;
+                    if (idx == 0) {
+                        hsv[2] = bars[0].getProgress() / 100f;
+                        int c = Color.HSVToColor(hsv);
+                        rgb[0] = Color.red(c);
+                        rgb[1] = Color.green(c);
+                        rgb[2] = Color.blue(c);
+                        bars[1].setProgress(rgb[0]);
+                        bars[2].setProgress(rgb[1]);
+                        bars[3].setProgress(rgb[2]);
+                    } else {
+                        rgb[0] = bars[1].getProgress();
+                        rgb[1] = bars[2].getProgress();
+                        rgb[2] = bars[3].getProgress();
+                        Color.RGBToHSV(rgb[0], rgb[1], rgb[2], hsv);
+                        bars[0].setProgress(Math.round(hsv[2] * 100f));
+                    }
+                    syncing[0] = false;
+                    refreshAll.run();
+                }
+                @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+                @Override public void onStopTrackingTouch(SeekBar seekBar) {}
+            });
+        }
+
+        wheel.setListener((newH, newS) -> {
+            syncing[0] = true;
+            hsv[0] = newH;
+            hsv[1] = newS;
+            if (hsv[2] < 0.05f) {
+                hsv[2] = 0.85f;
+                bars[0].setProgress(85);
+            }
+            int c = Color.HSVToColor(hsv);
+            rgb[0] = Color.red(c);
+            rgb[1] = Color.green(c);
+            rgb[2] = Color.blue(c);
+            bars[1].setProgress(rgb[0]);
+            bars[2].setProgress(rgb[1]);
+            bars[3].setProgress(rgb[2]);
+            syncing[0] = false;
+            refreshAll.run();
+        });
+        refreshAll.run();
+
+        scroll.addView(body);
+        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        card.addView(scroll, sLp);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setGravity(Gravity.END);
+        btnRow.setPadding(0, dp(8), 0, 0);
+        btnRow.addView(makeMiniChip("Cancel", v -> dismissModal()));
+        btnRow.addView(makeSpacer(dp(8)));
+        TextView okBtn = makeMiniChip("Apply Color", v -> {
+            dismissModal();
+            cb.onPick(rgb[0] / 255f, rgb[1] / 255f, rgb[2] / 255f);
+        });
+        okBtn.setTextColor(Color.BLACK);
+        GradientDrawable okBg = new GradientDrawable();
+        okBg.setColor(Color.WHITE);
+        okBg.setCornerRadius(dp(8));
+        okBtn.setBackground(okBg);
+        btnRow.addView(okBtn);
+        card.addView(btnRow);
+
+        int maxH = Math.min(dp(460), Math.round(getResources().getDisplayMetrics().heightPixels * 0.88f));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(340), maxH, Gravity.CENTER);
+        modalOverlay.addView(card, lp);
+        modalOverlay.setVisibility(View.VISIBLE);
     }
 
     // ==================== MONOCHROME STUDIO SETTINGS MODAL ====================
@@ -3586,7 +4089,7 @@ public class MainActivity extends Activity {
     @Override protected void onDestroy() { super.onDestroy(); if (mcpBridge != null) mcpBridge.shutdown(); }
 
     @Override protected void onResume() { super.onResume(); applyImmersiveFullscreen(); if (glView != null) glView.onResume(); }
-    @Override protected void onPause() { super.onPause(); uiHandler.removeCallbacks(playbackUiTicker); if (glView != null) glView.onPause(); }
+    @Override protected void onPause() { saveCurrentProjectSilently(); super.onPause(); uiHandler.removeCallbacks(playbackUiTicker); if (glView != null) glView.onPause(); }
 
     private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
 }
