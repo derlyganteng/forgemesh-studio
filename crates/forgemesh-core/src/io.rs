@@ -20,7 +20,7 @@ pub fn export_obj(scene: &Scene, mtl_filename: Option<&str>) -> String {
     let mut vn_offset = 1usize;
 
     for obj in &scene.objects {
-        if !obj.visible { continue; }
+        if !obj.visible || !obj.is_renderable_mesh() { continue; }
         let wm = scene.object_world_mesh(obj, None);
         let normals = wm.compute_vertex_normals();
         out.push_str(&format!("o {}\n", obj.name.replace(' ', "_")));
@@ -104,7 +104,7 @@ pub fn import_obj(src: &str) -> Result<Mesh, String> {
 pub fn export_stl_binary(scene: &Scene) -> Vec<u8> {
     let mut all_tris: Vec<(Vec3, Vec3, Vec3)> = Vec::new();
     for obj in &scene.objects {
-        if !obj.visible { continue; }
+        if !obj.visible || !obj.is_renderable_mesh() { continue; }
         let wm = scene.object_world_mesh(obj, None);
         for [a, b, c] in wm.triangulate() {
             all_tris.push((wm.vertices[a], wm.vertices[b], wm.vertices[c]));
@@ -152,7 +152,7 @@ pub fn export_glb(scene: &Scene) -> Vec<u8> {
     let start_f = scene.timeline.start_frame;
 
     for obj in &scene.objects {
-        if !obj.visible || obj.mesh.vertices.is_empty() { continue; }
+        if !obj.visible || !obj.is_renderable_mesh() { continue; }
         let local_m = &obj.mesh;
         let normals = local_m.compute_vertex_normals();
         let tris = local_m.triangulate();
@@ -408,7 +408,7 @@ pub fn export_fbx_ascii(scene: &Scene) -> String {
     conns.push_str(&format!("\tC: \"OO\",{},{}\n", layer_id, stack_id));
 
     for obj in &scene.objects {
-        if !obj.visible || obj.mesh.vertices.is_empty() { continue; }
+        if !obj.visible || !obj.is_renderable_mesh() { continue; }
         let geo_id = alloc_id();
         let mdl_id = alloc_id();
         let clean_name = obj.name.replace('"', "_");
@@ -501,7 +501,7 @@ pub fn export_usda(scene: &Scene) -> String {
     out.push_str("    upAxis = \"Y\"\n)\n\ndef Xform \"World\"\n{\n");
 
     for obj in &scene.objects {
-        if !obj.visible || obj.mesh.vertices.is_empty() { continue; }
+        if !obj.visible || !obj.is_renderable_mesh() { continue; }
         let safe = obj.name.chars().map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' }).collect::<String>();
         let counts: Vec<String> = obj.mesh.faces.iter().map(|f| f.len().to_string()).collect();
         let indices: Vec<String> = obj.mesh.faces.iter().flat_map(|f| f.iter().map(|i| i.to_string())).collect();
