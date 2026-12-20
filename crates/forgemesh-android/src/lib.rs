@@ -1926,6 +1926,83 @@ pub extern "C" fn forgemesh_viewport_touch(
         return 1;
     }
 
+    // 1c. Edit Mode & Paint Mode Live 3D Painting (Bucket Fill, Brush, Smudge, Erase, Eyedropper)
+    let is_edit_paint_tool = matches!(
+        tool.as_str(),
+        "edit_paint_bucket" | "edit_paint_brush" | "edit_paint_smudge" | "edit_paint_erase" | "edit_paint_eyedrop"
+    );
+    if (mode == "edit" || mode == "paint") && is_edit_paint_tool {
+        if let Some((hit_id, fi, hit_pt, _)) = app.raycast_scene_face(orig, dir) {
+            let col = app.paint_color;
+            let rad = app.brush_radius;
+            match tool.as_str() {
+                "edit_paint_bucket" if phase == 0 => {
+                    let use_sel = mode == "edit"
+                        && app.scene.selected_id == Some(hit_id)
+                        && app.selected_faces.contains(&fi);
+                    let sel_faces: Vec<usize> = if use_sel {
+                        app.selected_faces.iter().copied().collect()
+                    } else {
+                        Vec::new()
+                    };
+                    app.scene.selected_id = Some(hit_id);
+                    app.scene.push_undo("Bucket Paint Faces");
+                    if let Some(obj) = app.scene.objects.iter_mut().find(|o| o.id == hit_id) {
+                        if use_sel && !sel_faces.is_empty() {
+                            material::paint_faces(&mut obj.mesh, &sel_faces, col, 1.0, true);
+                        } else {
+                            material::paint_bucket_flood(&mut obj.mesh, fi, col, 1.0, 45.0, 0.18);
+                        }
+                        app.rebuild_buffers();
+                    }
+                    return 1;
+                }
+                "edit_paint_eyedrop" if phase == 0 => {
+                    if let Some(obj) = app.scene.objects.iter().find(|o| o.id == hit_id) {
+                        if let Some(vc) = material::sample_face_color(&obj.mesh, fi) {
+                            let bc = obj.material.base_color;
+                            app.paint_color = Color::rgb(
+                                (vc.r * bc.r).clamp(0.0, 1.0),
+                                (vc.g * bc.g).clamp(0.0, 1.0),
+                                (vc.b * bc.b).clamp(0.0, 1.0),
+                            );
+                        }
+                    }
+                    return 1;
+                }
+                "edit_paint_brush" | "edit_paint_smudge" | "edit_paint_erase" if phase == 0 || phase == 1 => {
+                    if phase == 0 {
+                        app.scene.selected_id = Some(hit_id);
+                        let label = match tool.as_str() {
+                            "edit_paint_smudge" => "Smudge Paint Stroke",
+                            "edit_paint_erase" => "Erase Paint Stroke",
+                            _ => "Brush Paint Stroke",
+                        };
+                        app.scene.push_undo(label);
+                    }
+                    if let Some(obj) = app.scene.objects.iter_mut().find(|o| o.id == hit_id) {
+                        let local_hit = hit_pt - obj.transform.position;
+                        match tool.as_str() {
+                            "edit_paint_smudge" => {
+                                material::paint_smudge_vertices(&mut obj.mesh, local_hit, rad, 0.55);
+                            }
+                            "edit_paint_erase" => {
+                                material::paint_erase_vertices(&mut obj.mesh, local_hit, rad, 0.80);
+                            }
+                            _ => {
+                                material::paint_vertices(&mut obj.mesh, local_hit, rad, col, 0.72);
+                            }
+                        }
+                        app.rebuild_buffers();
+                    }
+                    return 1;
+                }
+                _ => return 1,
+            }
+        }
+        return 0;
+    }
+
     // 2. Edit Mode Real Per-Element Selection (Face / Edge / Vertex)
     if mode == "edit" && phase == 0 {
         match app.sub_select_mode.as_str() {
@@ -3050,13 +3127,110 @@ pub unsafe extern "C" fn forgemesh_dispatch_action(action_id: *const c_char) -> 
         "cad_subtract" => { app.clear_sub_selection(); dispatch(&mut app.scene, EditorAction::BooleanSelectedWithLast(BooleanOp::Subtract)) }
         "cad_intersect" => { app.clear_sub_selection(); dispatch(&mut app.scene, EditorAction::BooleanSelectedWithLast(BooleanOp::Intersect)) }
 
-        // Paint Swatches
-        "paint_white" => { app.active_tool = id.into(); app.paint_color = Color::rgb(0.95, 0.96, 0.98); Ok("Paint: White".into()) }
-        "paint_silver" => { app.active_tool = id.into(); app.paint_color = Color::rgb(0.68, 0.71, 0.76); Ok("Paint: Silver".into()) }
-        "paint_charcoal" => { app.active_tool = id.into(); app.paint_color = Color::rgb(0.22, 0.24, 0.28); Ok("Paint: Charcoal".into()) }
-        "paint_red" => { app.active_tool = id.into(); app.paint_color = Color::rgb(0.90, 0.28, 0.30); Ok("Paint: Crimson".into()) }
-        "paint_teal" => { app.active_tool = id.into(); app.paint_color = Color::rgb(0.20, 0.76, 0.72); Ok("Paint: Teal".into()) }
-        "paint_gold" => { app.active_tool = id.into(); app.paint_color = Color::rgb(0.94, 0.76, 0.26); Ok("Paint: Gold".into()) }
+        // Paint Swatches & Pure-Rust Edit-Mode / Paint-Mode Painting Tools (v6.1.0)
+        "paint_white" | "paint_silver" | "paint_charcoal" | "paint_red" | "paint_teal" | "paint_gold" => {
+            let (col, name) = match id {
+                "paint_white" => (Color::rgb(0.95, 0.96, 0.98), "White"),
+                "paint_silver" => (Color::rgb(0.68, 0.71, 0.76), "Silver"),
+                "paint_charcoal" => (Color::rgb(0.22, 0.24, 0.28), "Charcoal"),
+                "paint_red" => (Color::rgb(0.90, 0.28, 0.30), "Crimson"),
+                "paint_teal" => (Color::rgb(0.20, 0.76, 0.72), "Teal"),
+                _ => (Color::rgb(0.94, 0.76, 0.26), "Gold"),
+            };
+            app.paint_color = col;
+            if !app.active_tool.starts_with("edit_paint_") {
+                app.active_tool = "edit_paint_brush".into();
+            }
+            Ok(format!("Paint Color: {}", name))
+        }
+        "edit_paint_color" => {
+            const PALETTE: &[(&str, Color)] = &[
+                ("Crimson",  Color { r: 0.92, g: 0.24, b: 0.28, a: 1.0 }),
+                ("Coral",    Color { r: 0.96, g: 0.48, b: 0.24, a: 1.0 }),
+                ("Gold",     Color { r: 0.95, g: 0.78, b: 0.22, a: 1.0 }),
+                ("Emerald",  Color { r: 0.22, g: 0.78, b: 0.44, a: 1.0 }),
+                ("Teal",     Color { r: 0.18, g: 0.76, b: 0.74, a: 1.0 }),
+                ("Sky Blue", Color { r: 0.24, g: 0.62, b: 0.96, a: 1.0 }),
+                ("Cobalt",   Color { r: 0.26, g: 0.36, b: 0.88, a: 1.0 }),
+                ("Violet",   Color { r: 0.68, g: 0.34, b: 0.92, a: 1.0 }),
+                ("White",    Color { r: 0.96, g: 0.97, b: 0.99, a: 1.0 }),
+                ("Charcoal", Color { r: 0.20, g: 0.22, b: 0.26, a: 1.0 }),
+            ];
+            let cur = app.paint_color;
+            let best_i = PALETTE
+                .iter()
+                .enumerate()
+                .min_by(|(_, (_, a)), (_, (_, b))| {
+                    let da = (a.r - cur.r).powi(2) + (a.g - cur.g).powi(2) + (a.b - cur.b).powi(2);
+                    let db = (b.r - cur.r).powi(2) + (b.g - cur.g).powi(2) + (b.b - cur.b).powi(2);
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let next_i = (best_i + 1) % PALETTE.len();
+            app.paint_color = PALETTE[next_i].1;
+            Ok(format!("Paint Color: {}", PALETTE[next_i].0))
+        }
+        "edit_paint_bucket" => {
+            app.active_tool = "edit_paint_bucket".into();
+            if app.workspace_mode == "edit" && !app.selected_faces.is_empty() {
+                let faces: Vec<usize> = app.selected_faces.iter().copied().collect();
+                let c = app.paint_color;
+                app.scene.push_undo("Bucket Paint Selected Faces");
+                if let Some(o) = app.scene.selected_mut() {
+                    let n = material::paint_faces(&mut o.mesh, &faces, c, 1.0, true);
+                    Ok(format!("Bucket painted {} selected face(s) (tap any face to flood-fill)", n))
+                } else {
+                    Ok("Bucket Paint active (tap any face to flood-fill)".into())
+                }
+            } else {
+                Ok("Bucket Paint active (tap any face to flood-fill)".into())
+            }
+        }
+        "edit_paint_brush" => {
+            app.active_tool = "edit_paint_brush".into();
+            Ok(format!("Paint Brush (size {:.2}) — drag on mesh", app.brush_radius))
+        }
+        "edit_paint_smudge" => {
+            app.active_tool = "edit_paint_smudge".into();
+            Ok(format!("Smudge Brush (size {:.2}) — drag to blend colors", app.brush_radius))
+        }
+        "edit_paint_erase" => {
+            app.active_tool = "edit_paint_erase".into();
+            if app.workspace_mode == "edit" && !app.selected_faces.is_empty() {
+                let faces: Vec<usize> = app.selected_faces.iter().copied().collect();
+                app.scene.push_undo("Erase Selected Face Paint");
+                if let Some(o) = app.scene.selected_mut() {
+                    let n = material::paint_erase_faces(&mut o.mesh, &faces);
+                    Ok(format!("Erased paint on {} face(s) (drag to erase)", n))
+                } else {
+                    Ok("Paint Eraser active (drag on mesh)".into())
+                }
+            } else {
+                Ok("Paint Eraser active (drag on mesh)".into())
+            }
+        }
+        "edit_paint_eyedrop" => {
+            app.active_tool = "edit_paint_eyedrop".into();
+            Ok("Eyedropper active (tap any face to pick color)".into())
+        }
+        "edit_paint_grad" => {
+            let c_top = app.paint_color;
+            let c_bot = Color::rgb(c_top.r * 0.28, c_top.g * 0.28, c_top.b * 0.32);
+            let faces: Vec<usize> = if app.workspace_mode == "edit" {
+                app.selected_faces.iter().copied().collect()
+            } else {
+                Vec::new()
+            };
+            app.scene.push_undo("Gradient Paint");
+            if let Some(o) = app.scene.selected_mut() {
+                let f_opt = if faces.is_empty() { None } else { Some(faces.as_slice()) };
+                let n = material::paint_gradient_mesh(&mut o.mesh, c_bot, c_top, 1, f_opt);
+                Ok(format!("Applied vertical gradient ({} verts)", n))
+            } else {
+                Err("No object selected".into())
+            }
+        }
         "paint_fill" => { let c = app.paint_color; dispatch(&mut app.scene, EditorAction::SetMaterialColor(c)) }
 
         // Bone Making, Armature & Skinning (v2.5.0)
@@ -3914,6 +4088,9 @@ pub extern "C" fn forgemesh_dock_tools_json() -> *mut c_char {
         "edit" => &[
             ("sub_vert", "Vert"), ("sub_edge", "Edge"), ("sub_face", "Face"), ("select_all", "All"),
             ("gizmo", "Gizmo"), ("move", "Move"), ("scale", "Scale"), ("knife", "Knife"),
+            ("edit_paint_bucket", "Bucket"), ("edit_paint_brush", "Brush"), ("edit_paint_smudge", "Smudge"),
+            ("edit_paint_erase", "Erase"), ("edit_paint_eyedrop", "PickCol"), ("edit_paint_grad", "Grad"),
+            ("edit_paint_color", "Color"), ("brush_size_down", "Size-"), ("brush_size_up", "Size+"),
             ("extrude", "Extrude"), ("inset", "Inset"), ("bevel", "Bevel"), ("loop_cut", "LoopCut"),
             ("subdivide", "Subdiv"), ("poke", "Poke"), ("triangulate", "Triang"), ("smooth", "Smooth"),
             ("deform_twist", "Twist"), ("deform_taper", "Taper"), ("deform_bend", "Bend"),
@@ -3928,8 +4105,11 @@ pub extern "C" fn forgemesh_dock_tools_json() -> *mut c_char {
             ("voxel_add", "Place"), ("voxel_remove", "Erase"), ("stud_brick", "Stud 2x4"),
         ],
         "paint" => &[
+            ("edit_paint_brush", "Brush"), ("edit_paint_bucket", "Bucket"), ("edit_paint_smudge", "Smudge"),
+            ("edit_paint_erase", "Erase"), ("edit_paint_eyedrop", "PickCol"), ("edit_paint_grad", "Grad"),
+            ("paint_fill", "FillAll"), ("brush_size_down", "Size-"), ("brush_size_up", "Size+"),
             ("paint_white", "White"), ("paint_silver", "Silver"), ("paint_charcoal", "Dark"),
-            ("paint_red", "Crimson"), ("paint_teal", "Teal"), ("paint_gold", "Gold"), ("paint_fill", "Fill"),
+            ("paint_red", "Crimson"), ("paint_teal", "Teal"), ("paint_gold", "Gold"),
         ],
         "animate" => &[
             ("select", "Select"), ("gizmo", "Gizmo"), ("move", "Move"), ("rotate", "Rotate"), ("scale", "Scale"),
