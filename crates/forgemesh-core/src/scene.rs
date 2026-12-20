@@ -1,5 +1,6 @@
 //! Multi-object 3D Scene, Editor Modes, Flat/Smooth Shading, PBR Attributes, and Undo/Redo HistoryStack.
 
+use crate::physics::{PhysicsWorld, RigidBodyProps};
 use crate::anim::{ObjectAnimTrack, TimelineState};
 use crate::material::{Material, TextureCanvas};
 use crate::math::{Color, Mat4, Vec3};
@@ -204,6 +205,7 @@ pub struct SceneObject {
     pub camera_fov_deg: f32,
     pub light_intensity: f32,
     pub has_custom_texture: bool,
+    pub physics: RigidBodyProps,
 }
 
 impl SceneObject {
@@ -227,6 +229,7 @@ impl SceneObject {
             camera_fov_deg: 45.0,
             light_intensity: 2.5,
             has_custom_texture: false,
+            physics: RigidBodyProps::default(),
         };
         obj.mesh.ensure_attributes();
         obj
@@ -472,6 +475,7 @@ pub struct Scene {
     pub timeline: TimelineState,
     pub lighting: SceneLighting,
     pub render_settings: RenderSettings,
+    pub physics: PhysicsWorld,
     undo_stack: Vec<HistoryEntry>,
     redo_stack: Vec<HistoryEntry>,
 }
@@ -493,6 +497,7 @@ impl Scene {
             timeline: TimelineState::default(),
             lighting: SceneLighting::default(),
             render_settings: RenderSettings::default(),
+            physics: PhysicsWorld::default(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
