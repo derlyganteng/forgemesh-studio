@@ -63,6 +63,8 @@ public class MainActivity extends Activity {
     private static final int REQ_OPEN_TEX = 102;
     private static final int REQ_ASSET_MODEL = 103;
     private static final int REQ_ASSET_TEX = 104;
+    private static final int REQ_VFX_TEX = 105;
+    private static final int REQ_VFX_FLIPBOOK = 106;
     private long pendingTexObjId = -1;
     private int assetManagerTab = 0; // 0=Textures, 1=Models, 2=Materials, 3=Projects
     private String assetSearchQuery = "";
@@ -3050,12 +3052,7 @@ public class MainActivity extends Activity {
             new MenuEntry("light_sun", "Point Light", "Movable", () -> dispatchAndNotify("add_light_point")),
             new MenuEntry("light_sun", "Spot Light", "Movable", () -> dispatchAndNotify("add_light_spot")),
             new MenuEntry("light_sun", "Area Light", "Movable", () -> dispatchAndNotify("add_light_area")),
-            new MenuEntry("light_sun", "VFX: Fire", "VFX Node", () -> addVfxNodeAndSelect("fire")),
-            new MenuEntry("light_sun", "VFX: Magic Nova", "VFX Node", () -> addVfxNodeAndSelect("nova")),
-            new MenuEntry("light_sun", "VFX: Sparks", "VFX Node", () -> addVfxNodeAndSelect("sparks")),
-            new MenuEntry("light_sun", "VFX: Smoke", "VFX Node", () -> addVfxNodeAndSelect("smoke")),
-            new MenuEntry("light_sun", "VFX: Slash Trail", "VFX Node", () -> addVfxNodeAndSelect("slash")),
-            new MenuEntry("light_sun", "VFX: Snow", "VFX Node", () -> addVfxNodeAndSelect("snow")),
+            new MenuEntry("light_sun", "ParticleEmitter", "VFX Node", () -> addVfxNodeAndSelect("default")),
         });
     }
 
@@ -3695,6 +3692,10 @@ public class MainActivity extends Activity {
             importAssetModelFromUri(data.getData());
         } else if (req == REQ_ASSET_TEX && res == RESULT_OK && data != null && data.getData() != null) {
             importAssetTextureFromUri(data.getData());
+        } else if (req == REQ_VFX_TEX && res == RESULT_OK && data != null && data.getData() != null) {
+            applyVfxTextureFromUri(data.getData(), false);
+        } else if (req == REQ_VFX_FLIPBOOK && res == RESULT_OK && data != null && data.getData() != null) {
+            applyVfxTextureFromUri(data.getData(), true);
         }
     }
 
@@ -5231,15 +5232,135 @@ public class MainActivity extends Activity {
     // =========================================================================
     private void addVfxNodeAndSelect(String preset) {
         NativeBridge.execJson("{\"cmd\":\"vfx_update\",\"action\":\"add_emitter\",\"preset\":\"" + preset + "\"}");
-        NativeBridge.execJson("{\"cmd\":\"vfx_update\",\"action\":\"burst\",\"count\":28}");
+        NativeBridge.execJson("{\"cmd\":\"vfx_update\",\"action\":\"burst\",\"count\":16}");
         vfxNodeSelected = true;
+        vfxStudioTab = 0;
         if (!explorerOpen) {
             explorerOpen = true;
             explorerDrawer.setVisibility(View.VISIBLE);
             setTopTabHighlight(explorerTabIcon, explorerTabLabel, "explorer", true);
         }
         refreshSceneUi();
-        showStudioToast("Added VFX Node (" + preset + ")");
+        showStudioToast("Added ParticleEmitter");
+    }
+
+    private void launchVfxTexturePicker(boolean isFlipbookSheet) {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("image/*");
+        startActivityForResult(intent, isFlipbookSheet ? REQ_VFX_FLIPBOOK : REQ_VFX_TEX);
+    }
+
+    private void applyVfxTextureFromUri(Uri uri, boolean isFlipbookSheet) {
+        try (InputStream is = getContentResolver().openInputStream(uri)) {
+            if (is == null) { showStudioToast("Cannot open image"); return; }
+            Bitmap bmp = BitmapFactory.decodeStream(is);
+            if (bmp == null) { showStudioToast("Unsupported image"); return; }
+            String texName = sanitizeAssetFilename(getDisplayNameFromUri(uri), isFlipbookSheet ? "flipbook.png" : "particle_tex.png");
+            if (!texName.toLowerCase(Locale.US).endsWith(".png")) {
+                int d = texName.lastIndexOf('.');
+                texName = (d > 0 ? texName.substring(0, d) : texName) + ".png";
+            }
+            saveBitmapToAssetTextures(bmp, texName);
+            applyVfxTextureBitmap(bmp, texName, isFlipbookSheet);
+            bmp.recycle();
+        } catch (Exception e) {
+            showStudioToast("VFX texture failed: " + e.getMessage());
+        }
+    }
+
+    private void applyVfxTextureBitmap(Bitmap bmp, String label, boolean isFlipbookSheet) {
+        try {
+            int maxDim = 256;
+            int w = bmp.getWidth();
+            int h = bmp.getHeight();
+            Bitmap src = bmp;
+            boolean created = false;
+            if (w > maxDim || h > maxDim) {
+                float scale = Math.min((float) maxDim / w, (float) maxDim / h);
+                int nw = Math.max(1, Math.round(w * scale));
+                int nh = Math.max(1, Math.round(h * scale));
+                src = Bitmap.createScaledBitmap(bmp, nw, nh, true);
+                created = (src != bmp);
+                w = nw;
+                h = nh;
+            }
+            int[] pixels = new int[w * h];
+            src.getPixels(pixels, 0, w, 0, 0, w, h);
+            if (created) src.recycle();
+            byte[] rgba = new byte[w * h * 4];
+            for (int i = 0; i < pixels.length; i++) {
+                int p = pixels[i];
+                rgba[i * 4]     = (byte) ((p >> 16) & 0xFF);
+                rgba[i * 4 + 1] = (byte) ((p >> 8) & 0xFF);
+                rgba[i * 4 + 2] = (byte) (p & 0xFF);
+                rgba[i * 4 + 3] = (byte) ((p >>> 24) & 0xFF);
+            }
+            String b64 = Base64.encodeToString(rgba, Base64.NO_WRAP);
+            JSONObject cmd = new JSONObject();
+            cmd.put("cmd", "vfx_set_texture");
+            cmd.put("width", w);
+            cmd.put("height", h);
+            cmd.put("name", label);
+            cmd.put("auto_flipbook", isFlipbookSheet);
+            cmd.put("rgba_b64", b64);
+            String resStr = NativeBridge.execJson(cmd.toString());
+            glView.reloadMesh();
+            refreshSceneUi();
+            if (resStr != null && resStr.contains("\"ok\":true")) {
+                showStudioToast((isFlipbookSheet ? "Flipbook: " : "Texture: ") + label + " (" + w + "x" + h + ")");
+            } else {
+                showStudioToast("VFX texture error");
+            }
+        } catch (Exception e) {
+            showStudioToast("VFX texture failed: " + e.getMessage());
+        }
+    }
+
+    private void showPickVfxAssetTextureModal(boolean isFlipbookSheet) {
+        File dir = getAssetSubDir("textures");
+        File[] files = dir.listFiles((d, nm) -> {
+            String lo = nm.toLowerCase(Locale.US);
+            return lo.endsWith(".png") || lo.endsWith(".jpg") || lo.endsWith(".jpeg") || lo.endsWith(".webp");
+        });
+        if (files == null || files.length == 0) {
+            showStudioToast("No saved textures yet — tap Import Image");
+            return;
+        }
+        java.util.Arrays.sort(files, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+        modalOverlay.removeAllViews();
+        LinearLayout card = makeModalCard(isFlipbookSheet ? "Pick Flipbook Sheet" : "Pick Particle Texture");
+
+        ScrollView sv = new ScrollView(this);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        for (File f : files) {
+            final File tf = f;
+            TextView row = makeMiniActionChip(tf.getName(), false, v -> {
+                dismissModal();
+                Bitmap bmp = BitmapFactory.decodeFile(tf.getAbsolutePath());
+                if (bmp != null) {
+                    applyVfxTextureBitmap(bmp, tf.getName(), isFlipbookSheet);
+                    bmp.recycle();
+                } else {
+                    showStudioToast("Cannot decode " + tf.getName());
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.bottomMargin = dp(6);
+            list.addView(row, lp);
+        }
+        sv.addView(list);
+        card.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(220)));
+
+        LinearLayout foot = new LinearLayout(this);
+        foot.setGravity(Gravity.END);
+        foot.setPadding(0, dp(8), 0, 0);
+        foot.addView(makeMiniActionChip("Cancel", false, v -> dismissModal()));
+        card.addView(foot);
+        modalOverlay.addView(card, new FrameLayout.LayoutParams(dp(295), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+        modalOverlay.setVisibility(View.VISIBLE);
     }
 
     private void showRenameVfxNodeModal(String currentName) {
@@ -5385,59 +5506,249 @@ public class MainActivity extends Activity {
             () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"pos\":[%.2f,%.2f,%.2f]}", px, py, pz - 0.5), true),
             () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"pos\":[%.2f,%.2f,%.2f]}", px, py, pz + 0.5), true)));
 
-        // 4. 8 Inline VFX Sub-Tabs inside the Explorer Inspector
-        String[] tabNames = new String[]{"Particles", "Curve", "NumSeq", "ColorSeq", "Flipbook", "Nodes", "Sim", "Comp"};
+        // 4. 9 Inline Roblox ParticleEmitter + Blender VFX Sub-Tabs inside the Explorer Inspector
+        String[] tabNames = new String[]{"Emitter", "Texture", "Flipbook", "Curve", "NumSeq", "ColorSeq", "Nodes", "Sim", "Comp"};
         box.addView(makeVfxChipRow(tabNames, vfxStudioTab, idx -> {
             vfxStudioTab = idx;
             refreshSceneUi();
         }));
 
         if (vfxStudioTab == 0) {
-            // TAB 0: PARTICLES & PRESETS
-            String[] presets = new String[]{"Fire", "Smoke", "Sparks", "Nova", "Slash", "Snow"};
+            // TAB 0: ROBLOX PARTICLE EMITTER PROPERTIES & OPTIONAL PRESETS
+            TextView preLbl = new TextView(this);
+            preLbl.setText("PRESETS (OPTIONAL)");
+            preLbl.setTextColor(Color.parseColor("#888892"));
+            preLbl.setTextSize(8.5f);
+            preLbl.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            box.addView(preLbl);
+
+            String[] presets = new String[]{"Default", "Fire", "Smoke", "Sparks", "Nova", "Slash", "Snow"};
             box.addView(makeVfxChipRow(presets, -1, idx -> {
                 String p = presets[idx].toLowerCase(Locale.US);
                 sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"action\":\"preset\",\"preset\":\"" + p + "\"}", false);
-                sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"action\":\"burst\",\"count\":24}", true);
+                sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"action\":\"burst\",\"count\":20}", true);
             }));
 
-            String[] shapes = new String[]{"Point", "Sphere", "Cone", "Box", "Ring"};
-            String curShape = sel.optString("shape", "Cone");
+            // EmissionDirection (Roblox-style)
+            String[] dirs = new String[]{"Top", "Bottom", "Front", "Back", "Left", "Right"};
+            String curDir = sel.optString("emission_dir", "Top");
+            int dirIdx = 0;
+            for (int i = 0; i < dirs.length; i++) if (dirs[i].equalsIgnoreCase(curDir)) dirIdx = i;
+            box.addView(makeVfxChipRow(dirs, dirIdx, idx ->
+                sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"emission_dir\":\"" + dirs[idx] + "\"}", true)));
+
+            // Shape + ShapeStyle + LockedToPart
+            String[] shapes = new String[]{"Box", "Sphere", "Cone", "Ring", "Point"};
+            String curShape = sel.optString("shape", "Box");
             int shIdx = 0;
             for (int i = 0; i < shapes.length; i++) if (shapes[i].equalsIgnoreCase(curShape)) shIdx = i;
             box.addView(makeVfxChipRow(shapes, shIdx, idx ->
                 sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"shape\":\"" + shapes[idx] + "\"}", true)));
 
-            final double rate = sel.optDouble("rate", 35.0);
-            final double life = sel.optDouble("lifetime", 1.2);
-            final double speed = sel.optDouble("speed", 2.2);
-            final double spread = sel.optDouble("spread", 28.0);
-            final double size = sel.optDouble("size", 0.35);
-            final double glow = sel.optDouble("glow", 1.8);
+            final String shStyle = sel.optString("shape_style", "Volume");
+            final boolean locked = sel.optBoolean("locked_to_part", false);
+            LinearLayout optRow = new LinearLayout(this);
+            optRow.setOrientation(LinearLayout.HORIZONTAL);
+            optRow.setPadding(0, dp(2), 0, dp(4));
+            optRow.addView(makeMiniActionChip("Style: " + shStyle, true, v -> {
+                String next = "Volume".equalsIgnoreCase(shStyle) ? "Surface" : "Volume";
+                sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"shape_style\":\"" + next + "\"}", true);
+            }));
+            optRow.addView(makeSpacer(dp(5)));
+            optRow.addView(makeMiniActionChip(locked ? "LockedToPart: ON" : "LockedToPart: OFF", locked, v ->
+                sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"locked_to_part\":" + (!locked) + "}", true)));
+            box.addView(optRow);
+
+            final double rate = sel.optDouble("rate", 20.0);
+            final double life = sel.optDouble("lifetime", 1.8);
+            final double speed = sel.optDouble("speed", 3.0);
+            final double spread = sel.optDouble("spread", 18.0);
+            final double size = sel.optDouble("size", 0.55);
+            final double rotSpd = sel.optDouble("rot_speed", 0.0);
+            final double timeScale = sel.optDouble("time_scale", 1.0);
             final double radius = sel.optDouble("radius", 0.35);
 
             box.addView(makeVfxStepperRow("Rate (/s)", String.format(Locale.US, "%.0f", rate),
-                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"rate\":%.1f}", Math.max(1, rate - 10)), true),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"rate\":%.1f}", Math.max(0, rate - 10)), true),
                 () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"rate\":%.1f}", Math.min(200, rate + 10)), true)));
-            box.addView(makeVfxStepperRow("Life (s)", String.format(Locale.US, "%.2f", life),
+            box.addView(makeVfxStepperRow("Lifetime (s)", String.format(Locale.US, "%.2f", life),
                 () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"lifetime\":%.2f}", Math.max(0.2, life - 0.2)), true),
                 () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"lifetime\":%.2f}", Math.min(10.0, life + 0.2)), true)));
             box.addView(makeVfxStepperRow("Speed", String.format(Locale.US, "%.2f", speed),
                 () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"speed\":%.2f}", Math.max(0.0, speed - 0.5)), true),
                 () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"speed\":%.2f}", Math.min(20.0, speed + 0.5)), true)));
-            box.addView(makeVfxStepperRow("Spread", String.format(Locale.US, "%.0f°", spread),
+            box.addView(makeVfxStepperRow("SpreadAngle", String.format(Locale.US, "%.0f°", spread),
                 () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"spread\":%.1f}", Math.max(0.0, spread - 15.0)), true),
                 () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"spread\":%.1f}", Math.min(180.0, spread + 15.0)), true)));
             box.addView(makeVfxStepperRow("Size", String.format(Locale.US, "%.2f", size),
                 () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"size\":%.2f}", Math.max(0.05, size - 0.1)), true),
                 () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"size\":%.2f}", Math.min(5.0, size + 0.1)), true)));
-            box.addView(makeVfxStepperRow("Glow", String.format(Locale.US, "%.2f", glow),
-                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"glow\":%.2f}", Math.max(0.2, glow - 0.25)), true),
-                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"glow\":%.2f}", Math.min(4.0, glow + 0.25)), true)));
-            box.addView(makeVfxStepperRow("Radius", String.format(Locale.US, "%.2f", radius),
+            box.addView(makeVfxStepperRow("RotSpeed", String.format(Locale.US, "%.0f°/s", rotSpd),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"rot_speed\":%.1f}", Math.max(-360.0, rotSpd - 30.0)), true),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"rot_speed\":%.1f}", Math.min(360.0, rotSpd + 30.0)), true)));
+            box.addView(makeVfxStepperRow("TimeScale", String.format(Locale.US, "%.2fx", timeScale),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"time_scale\":%.2f}", Math.max(0.0, timeScale - 0.25)), true),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"time_scale\":%.2f}", Math.min(3.0, timeScale + 0.25)), true)));
+            box.addView(makeVfxStepperRow("ShapeRadius", String.format(Locale.US, "%.2f", radius),
                 () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"radius\":%.2f}", Math.max(0.05, radius - 0.15)), true),
                 () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"radius\":%.2f}", Math.min(10.0, radius + 0.15)), true)));
         } else if (vfxStudioTab == 1) {
+            // TAB 1: TEXTURE & ROBLOX APPEARANCE SETTINGS
+            String texName = sel.optString("texture_name", "SoftGlow");
+            boolean hasCustom = sel.optBoolean("has_custom_texture", false);
+            int tw = sel.optInt("tex_w", 0);
+            int th = sel.optInt("tex_h", 0);
+
+            TextView texInfo = new TextView(this);
+            texInfo.setText("Texture: " + texName + (hasCustom ? " (" + tw + "x" + th + " Custom)" : " (Procedural)"));
+            texInfo.setTextColor(Color.parseColor("#E0E0E8"));
+            texInfo.setTextSize(9.5f);
+            texInfo.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            texInfo.setPadding(0, dp(2), 0, dp(4));
+            box.addView(texInfo);
+
+            HorizontalScrollView tActHs = new HorizontalScrollView(this);
+            tActHs.setHorizontalScrollBarEnabled(false);
+            LinearLayout tAct = new LinearLayout(this);
+            tAct.setOrientation(LinearLayout.HORIZONTAL);
+            tAct.setPadding(0, 0, 0, dp(5));
+            tAct.addView(makeMiniActionChip("Import Image", true, v -> launchVfxTexturePicker(false)));
+            tAct.addView(makeSpacer(dp(4)));
+            tAct.addView(makeMiniActionChip("From Assets", false, v -> showPickVfxAssetTextureModal(false)));
+            if (hasCustom) {
+                tAct.addView(makeSpacer(dp(4)));
+                tAct.addView(makeMiniActionChip("Clear Custom", false, v -> {
+                    NativeBridge.execJson("{\"cmd\":\"vfx_set_texture\",\"clear\":true}");
+                    glView.reloadMesh();
+                    refreshSceneUi();
+                }));
+            }
+            tActHs.addView(tAct);
+            box.addView(tActHs);
+
+            TextView builtLbl = new TextView(this);
+            builtLbl.setText("BUILT-IN TEXTURES");
+            builtLbl.setTextColor(Color.parseColor("#888892"));
+            builtLbl.setTextSize(8.5f);
+            builtLbl.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            box.addView(builtLbl);
+
+            String[] styles = new String[]{"SoftGlow", "Fireball", "SmokePuff", "SparkStar", "EnergyRing", "ElectricBolt"};
+            int stIdx = -1;
+            if (!hasCustom) {
+                for (int i = 0; i < styles.length; i++) if (styles[i].equalsIgnoreCase(texName)) stIdx = i;
+            }
+            box.addView(makeVfxChipRow(styles, stIdx, idx -> {
+                sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"texture_style\":\"" + styles[idx] + "\"}", true);
+                glView.reloadMesh();
+            }));
+
+            final double lightEm = sel.optDouble("light_emission", 0.6);
+            final double brightness = sel.optDouble("glow", 1.5);
+            final double squash = sel.optDouble("squash", 0.0);
+            String curOri = sel.optString("orientation", "FacingCamera");
+            String[] oris = new String[]{"FacingCamera", "WorldUp", "VelParallel", "VelPerp"};
+            int oriIdx = 0;
+            for (int i = 0; i < oris.length; i++) if (oris[i].equalsIgnoreCase(curOri)) oriIdx = i;
+
+            box.addView(makeVfxStepperRow("LightEmission", String.format(Locale.US, "%.2f", lightEm),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"light_emission\":%.2f}", Math.max(0.0, lightEm - 0.15)), true),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"light_emission\":%.2f}", Math.min(1.0, lightEm + 0.15)), true)));
+            box.addView(makeVfxStepperRow("Brightness", String.format(Locale.US, "%.2f", brightness),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"glow\":%.2f}", Math.max(0.2, brightness - 0.25)), true),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"glow\":%.2f}", Math.min(6.0, brightness + 0.25)), true)));
+            box.addView(makeVfxStepperRow("Squash", String.format(Locale.US, "%.2f", squash),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"squash\":%.2f}", Math.max(-2.0, squash - 0.25)), true),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"squash\":%.2f}", Math.min(2.0, squash + 0.25)), true)));
+
+            TextView oriLbl = new TextView(this);
+            oriLbl.setText("ORIENTATION");
+            oriLbl.setTextColor(Color.parseColor("#888892"));
+            oriLbl.setTextSize(8.5f);
+            oriLbl.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            oriLbl.setPadding(0, dp(3), 0, 0);
+            box.addView(oriLbl);
+            box.addView(makeVfxChipRow(oris, oriIdx, idx ->
+                sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"orientation\":\"" + oris[idx] + "\"}", true)));
+        } else if (vfxStudioTab == 2) {
+            // TAB 2: ROBLOX FLIPBOOK TEXTURE & SPRITESHEET SETTINGS
+            JSONObject fb = sel.optJSONObject("flipbook");
+            String style = fb != null ? fb.optString("style", "SoftGlow") : "SoftGlow";
+            String layout = fb != null ? fb.optString("layout", "None") : "None";
+            String mode = fb != null ? fb.optString("mode", "Loop") : "Loop";
+            int rows = fb != null ? fb.optInt("rows", 1) : 1;
+            int cols = fb != null ? fb.optInt("cols", 1) : 1;
+            double fps = fb != null ? fb.optDouble("fps", 16.0) : 16.0;
+            boolean startRand = fb != null && fb.optBoolean("start_random", false);
+            String texName = sel.optString("texture_name", style);
+            boolean hasCustom = sel.optBoolean("has_custom_texture", false);
+
+            TextView fbInfo = new TextView(this);
+            fbInfo.setText("Sheet: " + texName + " · " + layout + " (" + rows + "x" + cols + ")");
+            fbInfo.setTextColor(Color.parseColor("#E0E0E8"));
+            fbInfo.setTextSize(9.4f);
+            fbInfo.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            fbInfo.setPadding(0, dp(2), 0, dp(4));
+            box.addView(fbInfo);
+
+            HorizontalScrollView fbActHs = new HorizontalScrollView(this);
+            fbActHs.setHorizontalScrollBarEnabled(false);
+            LinearLayout fbAct = new LinearLayout(this);
+            fbAct.setOrientation(LinearLayout.HORIZONTAL);
+            fbAct.setPadding(0, 0, 0, dp(5));
+            fbAct.addView(makeMiniActionChip("Import Flipbook Sheet", true, v -> launchVfxTexturePicker(true)));
+            fbAct.addView(makeSpacer(dp(4)));
+            fbAct.addView(makeMiniActionChip("Sheet from Assets", false, v -> showPickVfxAssetTextureModal(true)));
+            if (hasCustom) {
+                fbAct.addView(makeSpacer(dp(4)));
+                fbAct.addView(makeMiniActionChip("Clear", false, v -> {
+                    NativeBridge.execJson("{\"cmd\":\"vfx_set_texture\",\"clear\":true}");
+                    glView.reloadMesh();
+                    refreshSceneUi();
+                }));
+            }
+            fbActHs.addView(fbAct);
+            box.addView(fbActHs);
+
+            VfxEditorsView.FlipbookPreviewView fpv = new VfxEditorsView.FlipbookPreviewView(this);
+            fpv.configure(style, Math.max(1, rows), Math.max(1, cols), (float) fps);
+            box.addView(fpv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(96)));
+
+            TextView lyLbl = new TextView(this);
+            lyLbl.setText("FLIPBOOK LAYOUT");
+            lyLbl.setTextColor(Color.parseColor("#888892"));
+            lyLbl.setTextSize(8.5f);
+            lyLbl.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            lyLbl.setPadding(0, dp(3), 0, 0);
+            box.addView(lyLbl);
+            String[] layouts = new String[]{"None", "Grid2x2", "Grid4x4", "Grid8x8"};
+            int lyIdx = 0;
+            for (int i = 0; i < layouts.length; i++) if (layouts[i].equalsIgnoreCase(layout)) lyIdx = i;
+            box.addView(makeVfxChipRow(layouts, lyIdx, idx ->
+                sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"flipbook\":{\"layout\":\"" + layouts[idx] + "\"}}", true)));
+
+            TextView mdLbl = new TextView(this);
+            mdLbl.setText("FLIPBOOK MODE");
+            mdLbl.setTextColor(Color.parseColor("#888892"));
+            mdLbl.setTextSize(8.5f);
+            mdLbl.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            box.addView(mdLbl);
+            String[] modes = new String[]{"Loop", "OneShot", "PingPong", "Random"};
+            int mdIdx = 0;
+            for (int i = 0; i < modes.length; i++) if (modes[i].equalsIgnoreCase(mode)) mdIdx = i;
+            box.addView(makeVfxChipRow(modes, mdIdx, idx ->
+                sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"flipbook\":{\"mode\":\"" + modes[idx] + "\"}}", true)));
+
+            box.addView(makeVfxStepperRow("Framerate", String.format(Locale.US, "%.0f fps", fps),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"flipbook\":{\"fps\":%.1f}}", Math.max(1, fps - 4)), true),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"flipbook\":{\"fps\":%.1f}}", Math.min(60, fps + 4)), true)));
+
+            LinearLayout srRow = new LinearLayout(this);
+            srRow.setPadding(0, dp(2), 0, dp(2));
+            srRow.addView(makeMiniActionChip(startRand ? "StartRandom: ON" : "StartRandom: OFF", startRand, v ->
+                sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"flipbook\":{\"start_random\":" + (!startRand) + "}}", true)));
+            box.addView(srRow);
+        } else if (vfxStudioTab == 3) {
             // TAB 1: VFX CURVE EDITOR
             GraphEditorView gev = new GraphEditorView(this);
             gev.setMode(GraphEditorView.MODE_CURVE);
@@ -5469,8 +5780,8 @@ public class MainActivity extends Activity {
                     "{\"cmd\":\"vfx_update\",\"curve\":[%.3f,%.3f,%.3f,%.3f]}", p[0], p[1], p[2], p[3]));
             }));
             box.addView(gev, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(148)));
-        } else if (vfxStudioTab == 2) {
-            // TAB 2: NUMBER SEQUENCE EDITOR
+        } else if (vfxStudioTab == 4) {
+            // TAB 4: NUMBER SEQUENCE EDITOR
             String[] chNames = new String[]{"Size", "Speed", "Opacity"};
             String[] chFields = new String[]{"size_seq", "speed_seq", "opacity_seq"};
             float[] chMax = new float[]{2.5f, 2.5f, 1.2f};
@@ -5505,8 +5816,8 @@ public class MainActivity extends Activity {
             sHs.addView(seqRow);
             box.addView(sHs);
             box.addView(nsv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(126)));
-        } else if (vfxStudioTab == 3) {
-            // TAB 3: COLOR SEQUENCE (COLORRAMP) EDITOR
+        } else if (vfxStudioTab == 5) {
+            // TAB 5: COLOR SEQUENCE (COLORRAMP) EDITOR
             final VfxEditorsView.ColorSequenceView csv = new VfxEditorsView.ColorSequenceView(this);
             csv.setFromJson(sel.optJSONArray("color_seq"));
             csv.setListener(new VfxEditorsView.ColorSequenceView.OnColorSeqListener() {
@@ -5533,46 +5844,8 @@ public class MainActivity extends Activity {
             box.addView(csv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(62)));
             String[] pals = new String[]{"Fire", "Plasma", "Ice", "Toxic", "Gold"};
             box.addView(makeVfxChipRow(pals, -1, idx -> csv.applyPalette(pals[idx].toLowerCase(Locale.US))));
-        } else if (vfxStudioTab == 4) {
-            // TAB 4: PROCEDURAL FLIPBOOK ATLAS
-            JSONObject fb = sel.optJSONObject("flipbook");
-            String style = fb != null ? fb.optString("style", "Fireball") : "Fireball";
-            int rows = fb != null ? fb.optInt("rows", 4) : 4;
-            int cols = fb != null ? fb.optInt("cols", 4) : 4;
-            double fps = fb != null ? fb.optDouble("fps", 16.0) : 16.0;
-            boolean overLife = fb != null && fb.optBoolean("over_life", true);
-
-            String[] styles = new String[]{"SoftGlow", "Fireball", "Smoke", "Spark", "Ring", "Bolt"};
-            int stIdx = 0;
-            for (int i = 0; i < styles.length; i++) if (styles[i].equalsIgnoreCase(style)) stIdx = i;
-            box.addView(makeVfxChipRow(styles, stIdx, idx ->
-                sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"flipbook\":{\"style\":\"" + styles[idx] + "\"}}", true)));
-
-            VfxEditorsView.FlipbookPreviewView fpv = new VfxEditorsView.FlipbookPreviewView(this);
-            fpv.configure(style, rows, cols, (float) fps);
-            box.addView(fpv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(104)));
-
-            LinearLayout fRow = new LinearLayout(this);
-            fRow.setOrientation(LinearLayout.HORIZONTAL);
-            fRow.setPadding(0, dp(4), 0, dp(2));
-            fRow.addView(makeMiniActionChip("2x2", rows == 2, v -> sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"flipbook\":{\"rows\":2,\"cols\":2}}", true)));
-            fRow.addView(makeSpacer(dp(4)));
-            fRow.addView(makeMiniActionChip("4x4", rows == 4, v -> sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"flipbook\":{\"rows\":4,\"cols\":4}}", true)));
-            fRow.addView(makeSpacer(dp(4)));
-            fRow.addView(makeMiniActionChip("6x6", rows == 6, v -> sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"flipbook\":{\"rows\":6,\"cols\":6}}", true)));
-            fRow.addView(makeSpacer(dp(4)));
-            fRow.addView(makeMiniActionChip(overLife ? "OverLife" : "Loop FPS", true, v ->
-                sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"flipbook\":{\"over_life\":" + (!overLife) + "}}", true)));
-            HorizontalScrollView fHs = new HorizontalScrollView(this);
-            fHs.setHorizontalScrollBarEnabled(false);
-            fHs.addView(fRow);
-            box.addView(fHs);
-
-            box.addView(makeVfxStepperRow("FPS", String.format(Locale.US, "%.0f", fps),
-                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"flipbook\":{\"fps\":%.1f}}", Math.max(2, fps - 4)), true),
-                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"flipbook\":{\"fps\":%.1f}}", Math.min(60, fps + 4)), true)));
-        } else if (vfxStudioTab == 5) {
-            // TAB 5: BLENDER-STYLE VFX NODE GRAPH
+        } else if (vfxStudioTab == 6) {
+            // TAB 6: BLENDER-STYLE VFX NODE GRAPH
             TextView hint = new TextView(this);
             hint.setText("Drag nodes · Tap node to bypass");
             hint.setTextColor(Color.parseColor("#9A9AA4"));
@@ -5593,8 +5866,8 @@ public class MainActivity extends Activity {
                 }
             });
             box.addView(ngv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(168)));
-        } else if (vfxStudioTab == 6) {
-            // TAB 6: SIMULATION FORCE FIELDS
+        } else if (vfxStudioTab == 7) {
+            // TAB 7: SIMULATION FORCE FIELDS
             JSONObject ff = sel.optJSONObject("forces");
             JSONArray gv = ff != null ? ff.optJSONArray("grav") : null;
             JSONArray wd = ff != null ? ff.optJSONArray("wind") : null;
