@@ -2193,6 +2193,17 @@ public class MainActivity extends Activity {
                 multiSelectMode = !multiSelectMode;
                 refreshSceneUi();
             }));
+            if (selectedObj != null || vfxNodeSelected || selCount > 0) {
+                grpBar.addView(makeSpacer(dp(4)));
+                grpBar.addView(makeMiniActionChip("Deselect", false, v -> {
+                    vfxNodeSelected = false;
+                    multiSelectMode = false;
+                    NativeBridge.clearSelection();
+                    glView.reloadMesh();
+                    refreshSceneUi();
+                    showStudioToast("Deselected");
+                }));
+            }
             grpHs.addView(grpBar);
             explorerTreeContainer.addView(grpHs);
 
@@ -5300,9 +5311,12 @@ public class MainActivity extends Activity {
         row.addView(eyeBtn, new LinearLayout.LayoutParams(dp(24), dp(24)));
 
         row.setOnClickListener(v -> {
+            boolean wasVfx = vfxNodeSelected;
             vfxNodeSelected = false;
             if (multiSelectMode) {
                 NativeBridge.toggleSelectObject(id);
+            } else if (sel && !wasVfx && selCount <= 1) {
+                NativeBridge.clearSelection();
             } else {
                 NativeBridge.selectObject(id);
             }
@@ -5375,6 +5389,11 @@ public class MainActivity extends Activity {
         vRow.addView(vEye, new LinearLayout.LayoutParams(dp(24), dp(24)));
 
         vRow.setOnClickListener(v -> {
+            if (vSel) {
+                vfxNodeSelected = false;
+                refreshSceneUi();
+                return;
+            }
             vfxNodeSelected = true;
             NativeBridge.execJson("{\"cmd\":\"vfx_update\",\"action\":\"select_emitter\",\"idx\":" + emIdx + "}");
             refreshSceneUi();
