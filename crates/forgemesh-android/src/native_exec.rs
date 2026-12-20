@@ -2155,6 +2155,153 @@ fn cmd_vfx_update(st: &mut crate::AppState, req: &JsonVal) -> String {
     ok_json(format!("\"vfx\":{}", st.scene.vfx.to_json()))
 }
 
+// ============================================================================
+// PURE-RUST EDIT-MODE / 3D FACE PAINTING MCP COMMAND (v6.1.0)
+// ============================================================================
+
+fn cmd_paint_faces(st: &mut AppState, req: &JsonVal) -> String {
+    let tid = match find_target_id(st, req, "id") {
+        Some(i) => i,
+        None => return err_json("No target object selected or specified"),
+    };
+    let op = req
+        .get_str("operation")
+        .or_else(|| req.get_str("op"))
+        .unwrap_or("fill_faces")
+        .trim()
+        .to_ascii_lowercase();
+    let col = req
+        .get_vec3("color")
+        .map(|c| Color::rgb(c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0)))
+        .unwrap_or(st.paint_color);
+    let col_b = req
+        .get_vec3("color_b")
+        .map(|c| Color::rgb(c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0)))
+        .unwrap_or(Color::rgb(col.r * 0.25, col.g * 0.25, col.b * 0.30));
+    let opacity = req.get_f32("opacity").unwrap_or(1.0).clamp(0.0, 1.0);
+    let strength = req.get_f32("strength").unwrap_or(0.75).clamp(0.05, 1.0);
+    let radius = req.get_f32("radius").unwrap_or(st.brush_radius).clamp(0.02, 20.0);
+    let sharp = req.get_bool("sharp_edges").unwrap_or(true);
+    let angle_deg = req.get_f32("angle_deg").unwrap_or(45.0);
+    let color_tol = req.get_f32("color_tol").unwrap_or(0.18);
+
+    let mut faces: Vec<usize> = req
+        .get("faces")
+        .and_then(|v| v.as_arr())
+        .map(|arr| arr.iter().filter_map(|x| x.as_usize()).collect())
+        .unwrap_or_default();
+    if faces.is_empty() && st.scene.selected_id == Some(tid) && !st.selected_faces.is_empty() {
+        faces = st.selected_faces.iter().copied().collect();
+    }
+
+    if op == "eyedropper" || op == "sample" {
+        let fi = req.get_u64("seed_face").map(|x| x as usize).or_else(|| faces.first().copied()).unwrap_or(0);
+        let obj = match st.scene.objects.iter().find(|o| o.id == tid) {
+            Some(o) => o,
+            None => return err_json("Target object not found"),
+        };
+        let c = forgemesh_core::material::sample_face_color(&obj.mesh, fi).unwrap_or(Color::WHITE);
+        st.paint_color = c;
+        return ok_json(format!(
+            "\"id\":{},\"operation\":\"eyedropper\",\"face\":{},\"color\":[{:.4},{:.4},{:.4}]",
+            tid, fi, c.r, c.g, c.b
+        ));
+    }
+
+    st.scene.push_undo(&format!("Paint {}", op));
+    let affected = {
+        let obj = match st.scene.objects.iter_mut().find(|o| o.id == tid) {
+            Some(o) => o,
+            None => return err_json("Target object not found"),
+        };
+        match op.as_str() {
+            "bucket_flood" | "bucket" | "flood" => {
+                let seed = req
+                    .get_u64("seed_face")
+                    .map(|x| x as usize)
+                    .or_else(|| faces.first().copied())
+                    .unwrap_or(0);
+                forgemesh_core::material::paint_bucket_flood(
+                    &mut obj.mesh,
+                    seed,
+                    col,
+                    opacity,
+                    angle_deg,
+                    color_tol,
+                )
+            }
+            "fill_faces" | "faces" => {
+                if faces.is_empty() {
+                    faces = (0..obj.mesh.faces.len()).collect();
+                }
+                forgemesh_core::material::paint_faces(&mut obj.mesh, &faces, col, opacity, sharp)
+            }
+            "brush" | "dab" => {
+                let world_pt = req
+                    .get_vec3("center")
+                    .map(|p| Vec3::new(p[0], p[1], p[2]))
+                    .unwrap_or(obj.transform.position);
+                let local_pt = world_pt - obj.transform.position;
+                forgemesh_core::material::paint_vertices(&mut obj.mesh, local_pt, radius, col, strength)
+            }
+            "smudge" | "blur" => {
+                let world_pt = req
+                    .get_vec3("center")
+                    .map(|p| Vec3::new(p[0], p[1], p[2]))
+                    .unwrap_or(obj.transform.position);
+                let local_pt = world_pt - obj.transform.position;
+                forgemesh_core::material::paint_smudge_vertices(&mut obj.mesh, local_pt, radius, strength)
+            }
+            "erase" | "clear" => {
+                if let Some(p) = req.get_vec3("center") {
+                    let world_pt = Vec3::new(p[0], p[1], p[2]);
+                    let local_pt = world_pt - obj.transform.position;
+                    forgemesh_core::material::paint_erase_vertices(&mut obj.mesh, local_pt, radius, strength)
+                } else {
+                    if faces.is_empty() {
+                        faces = (0..obj.mesh.faces.len()).collect();
+                    }
+                    forgemesh_core::material::paint_erase_faces(&mut obj.mesh, &faces)
+                }
+            }
+            "gradient" => {
+                let axis = req.get("axis").map(parse_axis).unwrap_or(1);
+                let f_opt = if faces.is_empty() { None } else { Some(faces.as_slice()) };
+                forgemesh_core::material::paint_gradient_mesh(&mut obj.mesh, col_b, col, axis, f_opt)
+            }
+            other => return err_json(&format!("Unknown paint_faces operation '{}'", other)),
+        }
+    };
+    st.paint_color = col;
+    st.rebuild_buffers();
+    ok_json(format!(
+        "\"id\":{},\"operation\":\"{}\",\"affected\":{}",
+        tid, escape_json(&op), affected
+    ))
+}
+
+/// Returns all Rust-hosted MCP tool definitions so McpBridgeService.java stays thin and frozen.
+fn cmd_mcp_extra_tools() -> String {
+    const TOOLS_JSON: &str = r#"[
+  {"name":"paint_faces","description":"Edit-Mode 3D painting: bucket flood-fill contiguous faces, crisp face fill, 3D brush, smudge/blur, erase, gradient, or eyedropper.","inputSchema":{"type":"object","properties":{"id":{"type":"integer","description":"Target object ID (defaults to selected)"},"operation":{"type":"string","description":"bucket_flood | fill_faces | brush | smudge | erase | gradient | eyedropper"},"faces":{"type":"array","description":"Optional list of face indices"},"seed_face":{"type":"integer","description":"Seed face index for bucket_flood or eyedropper"},"color":{"type":"array","description":"Primary RGB color [r,g,b] in 0..1"},"color_b":{"type":"array","description":"Secondary RGB color [r,g,b] for gradient"},"axis":{"type":"string","description":"Gradient axis: x, y, or z"},"center":{"type":"array","description":"World-space [x,y,z] center for brush, smudge, or erase"},"radius":{"type":"number","description":"Brush radius in world units"},"strength":{"type":"number","description":"Brush/smudge/erase strength 0.05..1.0"},"opacity":{"type":"number","description":"Paint opacity 0..1"},"angle_deg":{"type":"number","description":"Bucket flood dihedral angle threshold in degrees (default 45)"},"color_tol":{"type":"number","description":"Bucket flood color tolerance (default 0.18)"},"sharp_edges":{"type":"boolean","description":"Split boundary vertices for razor-sharp face edges (default true)"}}}},
+  {"name":"texture_get_settings","description":"Inspect all 10 categories of Blender Texture Settings & active procedural node for an object.","inputSchema":{"type":"object","properties":{"id":{"type":"integer","description":"Target object ID (defaults to selected)"}}}},
+  {"name":"texture_update","description":"Update Blender Texture Settings: mapping/tiling, coordinates, projection, interpolation, color space, filtering, transform, PBR channels, preview mode, and UV overlay.","inputSchema":{"type":"object","properties":{"id":{"type":"integer","description":"Target object ID (defaults to selected)"},"wrap":{"type":"string","description":"repeat | tile | stretch | clip | extend | mirror"},"seamless":{"type":"boolean","description":"Enable seamless tiling"},"coord":{"type":"string","description":"uv | generated | object | camera | window | normal | reflection | position | geometry"},"projection":{"type":"string","description":"flat | box | sphere | tube"},"interpolation":{"type":"string","description":"linear | closest | cubic"},"color_space":{"type":"string","description":"srgb | non_color | linear"},"mipmap":{"type":"boolean","description":"Enable mipmaps"},"anisotropy":{"type":"integer","description":"Anisotropic filtering 1..16"},"filter_size":{"type":"number","description":"Filter size 0.1..10.0"},"resolution":{"type":"integer","description":"Texture resolution 64..2048"},"bit_depth":{"type":"integer","description":"8, 16, or 32"},"alpha_mode":{"type":"string","description":"straight | premultiplied | channel_packed | none"},"compression":{"type":"string","description":"none | fast | high"},"filtering":{"type":"string","description":"bilinear | trilinear | nearest | anisotropic"},"location":{"type":"array","description":"Texture transform location [x,y,z]"},"rotation_deg":{"type":"array","description":"Texture transform rotation [rx,ry,rz] in degrees"},"scale":{"type":"array","description":"Texture transform scale [sx,sy,sz]"},"offset":{"type":"array","description":"UV offset [u,v]"},"pivot":{"type":"array","description":"UV pivot [u,v]"},"mapping_type":{"type":"string","description":"point | texture | vector | normal"},"transform_orientation":{"type":"string","description":"uv | object | world | local"},"channel":{"type":"string","description":"base_color | roughness | metallic | normal | bump | displacement | alpha | emission | ao | height | specular"},"preview_mode":{"type":"string","description":"material | texture | rendered"},"uv_overlay":{"type":"boolean","description":"Show UV wireframe overlay"}}}},
+  {"name":"texture_node","description":"Generate and bake any of the 11 Blender procedural Texture Nodes directly onto an object's texture.","inputSchema":{"type":"object","properties":{"id":{"type":"integer","description":"Target object ID (defaults to selected)"},"node":{"type":"string","description":"image | environment | noise | voronoi | musgrave | gradient | wave | checker | brick | white_noise | magic"},"scale":{"type":"number","description":"Pattern scale"},"detail":{"type":"number","description":"Octave detail 1..16"},"roughness":{"type":"number","description":"Fractal roughness 0..1"},"distortion":{"type":"number","description":"Domain warp distortion 0..10"},"color_a":{"type":"array","description":"Primary RGB color [r,g,b]"},"color_b":{"type":"array","description":"Secondary RGB color [r,g,b]"},"resolution":{"type":"integer","description":"Optional texture resolution 64..1024"}}}},
+  {"name":"texture_image_op","description":"Run any of the 13 Blender Texture Image Operations on an object's texture.","inputSchema":{"type":"object","properties":{"id":{"type":"integer","description":"Target object ID (defaults to selected)"},"op":{"type":"string","description":"new | open | save | pack | unpack | reload | replace | generate | resize | flip_h | flip_v | rotate_90 | invert | convert"},"width":{"type":"integer","description":"Image width for new/generate/resize"},"height":{"type":"integer","description":"Image height for new/generate/resize"},"pattern":{"type":"string","description":"Pattern for generate: uv_grid | color_grid | blank | noise"},"color":{"type":"array","description":"Fill color [r,g,b] for new/blank"},"base64_data":{"type":"string","description":"Base64 PNG/JPEG/TGA/BMP/PPM bytes for open/replace"},"mode":{"type":"string","description":"Target mode for convert: grayscale | normal_map | bump | srgb | linear"}}}},
+  {"name":"uv_edit_pro","description":"Run any of the 18 Blender UV Editing operations (unwrap, projections, pack/average/minimize stretch, pin/unpin, stitch, seams, reset, align, mirror).","inputSchema":{"type":"object","properties":{"id":{"type":"integer","description":"Target object ID (defaults to selected)"},"op":{"type":"string","description":"unwrap | smart_uv_project | cube_projection | cylinder_projection | sphere_projection | project_from_view | pack_islands | average_islands_scale | minimize_stretch | pin | unpin | stitch | mark_seam | clear_seam | reset | align | mirror_u | mirror_v"},"verts":{"type":"array","description":"Optional vertex indices for pin/unpin/seams"},"axis":{"type":"string","description":"Alignment axis x or y for align"}}}},
+  {"name":"create_group","description":"Create a new Explorer Group/Folder node in the scene hierarchy and optionally attach children.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Group name"},"parent_id":{"type":"integer","description":"Optional parent group/object ID"},"children_ids":{"type":"array","description":"Optional list of child object IDs to move into the group"}}}},
+  {"name":"group_selected","description":"Group the currently selected objects (or specified IDs) into a new Explorer Group.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Group name"},"ids":{"type":"array","description":"Optional list of object IDs to group"}}}},
+  {"name":"ungroup","description":"Dissolve an Explorer Group and reparent its children up one level.","inputSchema":{"type":"object","properties":{"id":{"type":"integer","description":"Group ID to ungroup (defaults to selected)"}}}},
+  {"name":"set_physics","description":"Configure rigid-body physics properties on an object.","inputSchema":{"type":"object","properties":{"id":{"type":"integer","description":"Target object ID (defaults to selected)"},"enabled":{"type":"boolean","description":"Enable physics on this object"},"body_type":{"type":"string","description":"dynamic | static | kinematic"},"mass":{"type":"number","description":"Rigid body mass > 0"},"restitution":{"type":"number","description":"Bounciness 0..1"},"friction":{"type":"number","description":"Surface friction 0..2"},"gravity_scale":{"type":"number","description":"Gravity multiplier"},"collider":{"type":"string","description":"box | sphere | capsule | mesh"}}}},
+  {"name":"physics_control","description":"Control live rigid-body physics simulation (play, pause, step, reset).","inputSchema":{"type":"object","properties":{"operation":{"type":"string","description":"play | pause | step | reset"},"dt":{"type":"number","description":"Step delta time in seconds (default 0.0166)"},"steps":{"type":"integer","description":"Number of simulation steps for step (default 1)"}}}},
+  {"name":"vfx_get_state","description":"Inspect the Roblox-style ParticleEmitter VFX system and post-processing compositor state.","inputSchema":{"type":"object","properties":{}}},
+  {"name":"vfx_update","description":"Configure Roblox-style ParticleEmitter VFX presets, emission, forces, and post-processing compositor.","inputSchema":{"type":"object","properties":{"preset":{"type":"string","description":"fire | smoke | sparks | magic | snow | rain | plasma | explosion | dust | clear"},"enabled":{"type":"boolean","description":"Enable/disable VFX"},"rate":{"type":"number","description":"Particles per second"},"lifetime":{"type":"number","description":"Particle lifetime in seconds"},"speed":{"type":"number","description":"Initial speed"},"size":{"type":"number","description":"Particle size"},"color_start":{"type":"array","description":"Start RGB [r,g,b]"},"color_end":{"type":"array","description":"End RGB [r,g,b]"},"forces":{"type":"object","description":"Force fields: {gravity, wind, turbulence, drag, attract, floor_bounce}"},"compositor":{"type":"object","description":"Post-process: {enabled, exposure, contrast, saturation, bloom, vignette, tint}"}}}},
+  {"name":"vfx_set_texture","description":"Upload a custom sprite/flipbook texture for the VFX particle emitter from base64 image bytes.","inputSchema":{"type":"object","properties":{"base64_data":{"type":"string","description":"Base64-encoded PNG/JPEG/TGA/BMP/PPM sprite image"},"emitter_index":{"type":"integer","description":"Emitter index (default 0)"}}}},
+  {"name":"set_keyframe_curve","description":"Set animation keyframe interpolation and easing curve on an object's timeline track.","inputSchema":{"type":"object","properties":{"id":{"type":"integer","description":"Target object ID (defaults to selected)"},"frame":{"type":"integer","description":"Keyframe frame number"},"interpolation":{"type":"string","description":"linear | bezier | constant | ease_in | ease_out | ease_in_out | bounce | elastic"}}}}
+]"#;
+    format!("{{\"ok\":true,\"tools\":{}}}", TOOLS_JSON)
+}
+
 pub fn execute_json_command(raw: &str) -> String {
     let req = match JsonVal::parse(raw) {
         Ok(v) => v,
@@ -2195,7 +2342,9 @@ pub fn execute_json_command(raw: &str) -> String {
         "texture_update" => cmd_texture_update(&mut st, &req),
         "texture_node" => cmd_texture_node(&mut st, &req),
         "texture_image_op" => cmd_texture_image_op(&mut st, &req),
-        "uv_edit" => cmd_uv_edit(&mut st, &req),
+        "uv_edit" | "uv_edit_pro" => cmd_uv_edit(&mut st, &req),
+        "paint_faces" => cmd_paint_faces(&mut st, &req),
+        "mcp_extra_tools" => cmd_mcp_extra_tools(),
         "set_ai_watch" => cmd_set_ai_watch(&mut st, &req),
         "flush_tweens" => cmd_flush_tweens(&mut st),
         "ai_focus" => cmd_ai_focus(&mut st, &req),
@@ -2221,4 +2370,66 @@ pub unsafe extern "C" fn forgemesh_exec_json(cmd_json: *const c_char) -> *mut c_
     CString::new(res)
         .unwrap_or_else(|_| CString::new("{\"ok\":false,\"error\":\"null byte\"}").unwrap())
         .into_raw()
+}
+
+#[cfg(test)]
+mod v61_paint_and_mcp_tests {
+    use super::*;
+
+    #[test]
+    fn test_edit_mode_paint_faces_and_mcp_extra_tools() {
+        let extra = execute_json_command(r#"{"cmd":"mcp_extra_tools"}"#);
+        let parsed = JsonVal::parse(&extra).expect("mcp_extra_tools must be valid JSON");
+        let tools = parsed.get("tools").and_then(|v| v.as_arr()).expect("tools array");
+        assert_eq!(tools.len(), 15);
+        let names: Vec<&str> = tools.iter().filter_map(|t| t.get_str("name")).collect();
+        for req_name in [
+            "paint_faces", "texture_get_settings", "texture_update", "texture_node",
+            "texture_image_op", "uv_edit_pro", "create_group", "group_selected",
+            "ungroup", "set_physics", "physics_control", "vfx_get_state",
+            "vfx_update", "vfx_set_texture", "set_keyframe_curve",
+        ] {
+            assert!(names.contains(&req_name), "missing MCP tool {}", req_name);
+        }
+
+        let r_fill = execute_json_command(
+            r#"{"cmd":"paint_faces","operation":"fill_faces","faces":[0],"color":[1.0,0.0,0.0],"sharp_edges":true}"#
+        );
+        assert!(r_fill.contains("\"ok\":true"), "fill_faces failed: {}", r_fill);
+
+        let r_eye = execute_json_command(
+            r#"{"cmd":"paint_faces","operation":"eyedropper","seed_face":0}"#
+        );
+        assert!(r_eye.contains("\"ok\":true") && r_eye.contains("1.0000"), "eyedropper failed: {}", r_eye);
+
+        let r_eye1 = execute_json_command(
+            r#"{"cmd":"paint_faces","operation":"eyedropper","seed_face":1}"#
+        );
+        assert!(r_eye1.contains("1.0000,1.0000,1.0000"), "face 1 bled color: {}", r_eye1);
+
+        let r_bucket = execute_json_command(
+            r#"{"cmd":"paint_faces","operation":"bucket_flood","seed_face":1,"color":[0.0,0.5,1.0]}"#
+        );
+        assert!(r_bucket.contains("\"ok\":true"), "bucket_flood failed: {}", r_bucket);
+
+        let r_brush = execute_json_command(
+            r#"{"cmd":"paint_faces","operation":"brush","center":[0.0,0.8,0.0],"radius":1.5,"color":[0.2,0.9,0.3]}"#
+        );
+        assert!(r_brush.contains("\"ok\":true"), "brush failed: {}", r_brush);
+
+        let r_smudge = execute_json_command(
+            r#"{"cmd":"paint_faces","operation":"smudge","center":[0.0,0.8,0.0],"radius":1.5}"#
+        );
+        assert!(r_smudge.contains("\"ok\":true"), "smudge failed: {}", r_smudge);
+
+        let r_grad = execute_json_command(
+            r#"{"cmd":"paint_faces","operation":"gradient","color":[1.0,0.8,0.2],"color_b":[0.1,0.1,0.4],"axis":"y"}"#
+        );
+        assert!(r_grad.contains("\"ok\":true"), "gradient failed: {}", r_grad);
+
+        let r_erase = execute_json_command(
+            r#"{"cmd":"paint_faces","operation":"erase","faces":[0]}"#
+        );
+        assert!(r_erase.contains("\"ok\":true"), "erase failed: {}", r_erase);
+    }
 }
