@@ -66,6 +66,8 @@ public class MainActivity extends Activity {
     private static final int REQ_VFX_TEX = 105;
     private static final int REQ_VFX_FLIPBOOK = 106;
     private long pendingTexObjId = -1;
+    private int activeTextureTab = 0;
+    private final java.util.HashMap<Long, File> lastTextureFiles = new java.util.HashMap<>();
     private int assetManagerTab = 0; // 0=Textures, 1=Models, 2=Materials, 3=Projects
     private String assetSearchQuery = "";
     private ForgeWgpuView glView;
@@ -2400,35 +2402,9 @@ public class MainActivity extends Activity {
                 inspectorContainer.addView(pickRow);
             }
 
-            // Texture Image & Procedural UV Map Section (v4.7.0)
+            // Blender Texture Settings & Tools Suite — All 10 Categories (v6.0.0)
             if ("mesh".equals(selKind)) {
-                TextView texHdr = new TextView(this);
-                texHdr.setText(hasTex ? "TEXTURE (IMAGE ACTIVE)" : "TEXTURE MAP");
-                texHdr.setTextSize(9.5f);
-                texHdr.setTextColor(hasTex ? Color.parseColor("#6CE6A0") : Color.parseColor("#888888"));
-                texHdr.setPadding(0, dp(6), 0, dp(3));
-                inspectorContainer.addView(texHdr);
-
-                LinearLayout texRow1 = new LinearLayout(this);
-                texRow1.setOrientation(LinearLayout.HORIZONTAL);
-                texRow1.addView(makeMiniChip("Load Image...", v -> launchTexturePicker(selId)));
-                texRow1.addView(makeSpacer(dp(4)));
-                texRow1.addView(makeMiniChip("Clear Tex", v -> execJsonAndRefresh(
-                    String.format(Locale.US, "{\"cmd\":\"set_texture_image\",\"id\":%d,\"clear\":true}", selId))));
-                inspectorContainer.addView(texRow1);
-
-                LinearLayout texRow2 = new LinearLayout(this);
-                texRow2.setOrientation(LinearLayout.HORIZONTAL);
-                texRow2.setPadding(0, dp(4), 0, dp(2));
-                texRow2.addView(makeMiniChip("Checker", v -> execJsonAndRefresh(String.format(
-                    Locale.US, "{\"cmd\":\"paint_uv\",\"id\":%d,\"op\":\"checker\",\"resolution\":128,\"cells\":8,\"color\":[%.3f,%.3f,%.3f],\"color_b\":[0.15,0.16,0.20]}", selId, cr, cg, cb))));
-                texRow2.addView(makeSpacer(dp(3)));
-                texRow2.addView(makeMiniChip("Gradient", v -> execJsonAndRefresh(String.format(
-                    Locale.US, "{\"cmd\":\"paint_uv\",\"id\":%d,\"op\":\"gradient\",\"resolution\":128,\"color\":[%.3f,%.3f,%.3f],\"color_b\":[0.12,0.14,0.22]}", selId, cr, cg, cb))));
-                texRow2.addView(makeSpacer(dp(3)));
-                texRow2.addView(makeMiniChip("Noise", v -> execJsonAndRefresh(String.format(
-                    Locale.US, "{\"cmd\":\"paint_uv\",\"id\":%d,\"op\":\"noise\",\"resolution\":128,\"scale\":10.0,\"color\":[%.3f,%.3f,%.3f],\"color_b\":[0.18,0.20,0.24]}", selId, cr, cg, cb))));
-                inspectorContainer.addView(texRow2);
+                buildBlenderTextureSuite(inspectorContainer, selId, hasTex, cr, cg, cb);
             }
 
             // Bone Outliner & Live Pose Inspector (v2.5.0)
@@ -4260,7 +4236,7 @@ public class MainActivity extends Activity {
             String info = NativeBridge.wgpuBackendInfo();
             if (info != null && !info.trim().isEmpty()) backend = info.trim();
         } catch (Exception ignored) {}
-        engInfo.setText("ForgeMesh Studio v5.5.2  •  " + backend);
+        engInfo.setText("ForgeMesh Studio v6.0.0  •  " + backend);
         engInfo.setTextSize(10.5f);
         engInfo.setTypeface(Typeface.MONOSPACE);
         engInfo.setTextColor(Color.parseColor("#9C9C9C"));
@@ -4552,6 +4528,471 @@ public class MainActivity extends Activity {
         }
     }
 
+    // =========================================================================
+    // BLENDER TEXTURE SETTINGS & TOOLS SUITE — ALL 10 CATEGORIES (v6.0.0)
+    // =========================================================================
+
+    private void addTexChipGrid(LinearLayout parent, String[] labels, String[] values, String activeVal, java.util.function.Consumer<String> onPick) {
+        int cols = 3;
+        for (int i = 0; i < labels.length; i += cols) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setPadding(0, dp(2), 0, dp(2));
+            for (int c = 0; c < cols && (i + c) < labels.length; c++) {
+                final int idx = i + c;
+                boolean on = activeVal != null && activeVal.equalsIgnoreCase(values[idx]);
+                TextView chip = makeStudioToggleChip(labels[idx], on, v -> onPick.accept(values[idx]));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                if (c > 0) lp.leftMargin = dp(3);
+                row.addView(chip, lp);
+            }
+            parent.addView(row);
+        }
+    }
+
+    private void addTexSlider(LinearLayout parent, String label, float curVal, float minVal, float maxVal, String fmt, java.util.function.Consumer<Float> onCommit) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(2), 0, dp(2));
+
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextSize(9.5f);
+        tv.setTextColor(Color.parseColor("#B0B4BC"));
+        row.addView(tv, new LinearLayout.LayoutParams(dp(64), ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView valTv = new TextView(this);
+        valTv.setText(String.format(Locale.US, fmt, curVal));
+        valTv.setTextSize(9.5f);
+        valTv.setTextColor(Color.parseColor("#E6E8EC"));
+        valTv.setGravity(Gravity.END);
+
+        SeekBar sb = new SeekBar(this);
+        sb.setMax(100);
+        int prog = Math.round(((curVal - minVal) / Math.max(1e-4f, maxVal - minVal)) * 100f);
+        sb.setProgress(Math.max(0, Math.min(100, prog)));
+        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar seekBar, int p, boolean fromUser) {
+                if (fromUser) {
+                    float v = minVal + (p / 100f) * (maxVal - minVal);
+                    valTv.setText(String.format(Locale.US, fmt, v));
+                }
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {
+                float v = minVal + (seekBar.getProgress() / 100f) * (maxVal - minVal);
+                onCommit.accept(v);
+            }
+        });
+        row.addView(sb, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(valTv, new LinearLayout.LayoutParams(dp(40), ViewGroup.LayoutParams.WRAP_CONTENT));
+        parent.addView(row);
+    }
+
+    private void saveObjectTextureToAssets(long selId, boolean unpack) {
+        try {
+            if (unpack) {
+                NativeBridge.execJson(String.format(Locale.US, "{\"cmd\":\"texture_image_op\",\"id\":%d,\"op\":\"unpack\"}", selId));
+            }
+            String raw = NativeBridge.execJson(String.format(Locale.US, "{\"cmd\":\"texture_image_op\",\"id\":%d,\"op\":\"export_rgb\"}", selId));
+            JSONObject jo = new JSONObject(raw);
+            if (!jo.optBoolean("ok", false)) {
+                showStudioToast("Save failed: " + jo.optString("error", "unknown"));
+                return;
+            }
+            int w = jo.optInt("width", 64);
+            int h = jo.optInt("height", 64);
+            String imgName = jo.optString("image_name", "tex_" + selId);
+            byte[] rgb = Base64.decode(jo.optString("rgb_b64", ""), Base64.DEFAULT);
+            if (rgb.length < w * h * 3) {
+                showStudioToast("Invalid texture buffer");
+                return;
+            }
+            int[] pixels = new int[w * h];
+            for (int i = 0; i < w * h; i++) {
+                int r = rgb[i * 3] & 0xFF;
+                int g = rgb[i * 3 + 1] & 0xFF;
+                int b = rgb[i * 3 + 2] & 0xFF;
+                pixels[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
+            }
+            Bitmap bmp = Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888);
+            String fname = sanitizeAssetFilename(imgName + ".png", "tex_" + selId + ".png");
+            File saved = saveBitmapToAssetTextures(bmp, fname);
+            bmp.recycle();
+            if (saved != null) {
+                lastTextureFiles.put(selId, saved);
+                showStudioToast((unpack ? "Unpacked " : "Saved ") + saved.getName() + " (" + w + "x" + h + ")");
+            } else {
+                showStudioToast("Could not write PNG to Assets");
+            }
+            refreshSceneUi();
+        } catch (Exception e) {
+            showStudioToast("Save texture error: " + e.getMessage());
+        }
+    }
+
+    private void reloadObjectTexture(long selId) {
+        File f = lastTextureFiles.get(selId);
+        if (f == null || !f.exists()) {
+            showStudioToast("No previous image file to reload — use Open Image");
+            return;
+        }
+        Bitmap bmp = BitmapFactory.decodeFile(f.getAbsolutePath());
+        if (bmp != null) {
+            applyTextureBitmapToObject(bmp, selId, f.getName());
+            bmp.recycle();
+        } else {
+            showStudioToast("Failed to decode " + f.getName());
+        }
+    }
+
+    private void buildBlenderTextureSuite(LinearLayout parent, long selId, boolean hasTex, double cr, double cg, double cb) {
+        JSONObject ts = new JSONObject();
+        try {
+            String raw = NativeBridge.execJson(String.format(Locale.US, "{\"cmd\":\"texture_get_settings\",\"id\":%d}", selId));
+            if (raw != null && raw.startsWith("{")) ts = new JSONObject(raw);
+        } catch (Exception ignored) {}
+
+        int tw = ts.optInt("width", 64);
+        int th = ts.optInt("height", 64);
+        String imgName = ts.optString("image_name", "Untitled");
+        boolean packed = ts.optBoolean("packed", true);
+
+        TextView texHdr = new TextView(this);
+        texHdr.setText(hasTex
+            ? String.format(Locale.US, "TEXTURE • %s (%dx%d%s)", imgName, tw, th, packed ? " • Packed" : "")
+            : "TEXTURE SUITE (BLENDER 10-TAB)");
+        texHdr.setTextSize(9.5f);
+        texHdr.setTextColor(hasTex ? Color.parseColor("#6CE6A0") : Color.parseColor("#9BA0A8"));
+        texHdr.setPadding(0, dp(8), 0, dp(4));
+        parent.addView(texHdr);
+
+        String[] tabNames = {"Map", "Coord", "Image", "UV", "Filter", "Xform", "Mat", "Ops", "Nodes", "View"};
+        HorizontalScrollView hsv = new HorizontalScrollView(this);
+        hsv.setHorizontalScrollBarEnabled(false);
+        LinearLayout tabRow = new LinearLayout(this);
+        tabRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < tabNames.length; i++) {
+            final int tabIdx = i;
+            TextView tChip = makeStudioToggleChip(tabNames[i], activeTextureTab == i, v -> {
+                activeTextureTab = tabIdx;
+                refreshSceneUi();
+            });
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) tlp.leftMargin = dp(3);
+            tabRow.addView(tChip, tlp);
+        }
+        hsv.addView(tabRow);
+        LinearLayout.LayoutParams hsvLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hsvLp.bottomMargin = dp(4);
+        parent.addView(hsv, hsvLp);
+
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(dp(4), dp(4), dp(4), dp(4));
+        GradientDrawable bbg = new GradientDrawable();
+        bbg.setColor(Color.parseColor("#181A1F"));
+        bbg.setCornerRadius(dp(6));
+        bbg.setStroke(dp(1), Color.parseColor("#2E323A"));
+        body.setBackground(bbg);
+        parent.addView(body);
+
+        if (activeTextureTab == 0) {
+            String wrap = ts.optString("wrap_mode", "repeat");
+            addTexChipGrid(body,
+                new String[]{"Repeat", "Tile", "Stretch", "Clip", "Extend", "Mirror"},
+                new String[]{"repeat", "tile", "stretch", "clip", "extend", "mirror"},
+                wrap,
+                val -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"wrap_mode\":\"%s\"}", selId, val)));
+
+            boolean mapOn = ts.optBoolean("mapping_enabled", true);
+            boolean seamless = ts.optBoolean("seamless_tiling", false);
+            LinearLayout togRow = new LinearLayout(this);
+            togRow.setOrientation(LinearLayout.HORIZONTAL);
+            togRow.setPadding(0, dp(3), 0, dp(3));
+            TextView mChip = makeStudioToggleChip(mapOn ? "Mapping: ON" : "Mapping: OFF", mapOn, v ->
+                execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"mapping_enabled\":%b}", selId, !mapOn)));
+            TextView sChip = makeStudioToggleChip(seamless ? "Seamless: ON" : "Seamless Tile", seamless, v ->
+                execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"seamless_tiling\":%b}", selId, !seamless)));
+            togRow.addView(mChip, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            slp.leftMargin = dp(4);
+            togRow.addView(sChip, slp);
+            body.addView(togRow);
+
+            JSONArray off = ts.optJSONArray("offset");
+            JSONArray scl = ts.optJSONArray("scale");
+            JSONArray til = ts.optJSONArray("tiling");
+            JSONArray trn = ts.optJSONArray("translation");
+            float offU = off != null ? (float) off.optDouble(0, 0.0) : 0f;
+            float offV = off != null ? (float) off.optDouble(1, 0.0) : 0f;
+            float rotD = (float) ts.optDouble("rotation_deg", 0.0);
+            float sclU = scl != null ? (float) scl.optDouble(0, 1.0) : 1f;
+            float sclV = scl != null ? (float) scl.optDouble(1, 1.0) : 1f;
+            float tilU = til != null ? (float) til.optDouble(0, 1.0) : 1f;
+            float tilV = til != null ? (float) til.optDouble(1, 1.0) : 1f;
+            float trnX = trn != null ? (float) trn.optDouble(0, 0.0) : 0f;
+
+            addTexSlider(body, "Offset U", offU, -2f, 2f, "%.2f", v -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"offset_u\":%.3f}", selId, v)));
+            addTexSlider(body, "Offset V", offV, -2f, 2f, "%.2f", v -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"offset_v\":%.3f}", selId, v)));
+            addTexSlider(body, "Rotation", rotD, -180f, 180f, "%.0f°", v -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"rotation_deg\":%.2f}", selId, v)));
+            addTexSlider(body, "Scale U", sclU, 0.1f, 8f, "%.2f", v -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"scale_u\":%.3f}", selId, v)));
+            addTexSlider(body, "Scale V", sclV, 0.1f, 8f, "%.2f", v -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"scale_v\":%.3f}", selId, v)));
+            addTexSlider(body, "Tiling U", tilU, 1f, 12f, "%.1fx", v -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"tiling_u\":%.3f}", selId, v)));
+            addTexSlider(body, "Tiling V", tilV, 1f, 12f, "%.1fx", v -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"tiling_v\":%.3f}", selId, v)));
+            addTexSlider(body, "Translate", trnX, -2f, 2f, "%.2f", v -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"translation\":[%.3f,0.0,0.0]}", selId, v)));
+        } else if (activeTextureTab == 1) {
+            String coord = ts.optString("coord_mode", "uv");
+            addTexChipGrid(body,
+                new String[]{"UV", "Generated", "Object", "Camera", "Window", "Normal", "Reflection", "Position", "Geometry"},
+                new String[]{"uv", "generated", "object", "camera", "window", "normal", "reflection", "position", "geometry"},
+                coord,
+                val -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"coord_mode\":\"%s\"}", selId, val)));
+        } else if (activeTextureTab == 2) {
+            TextView pLbl = new TextView(this); pLbl.setText("Projection"); pLbl.setTextSize(9f); pLbl.setTextColor(Color.parseColor("#8C929C")); body.addView(pLbl);
+            addTexChipGrid(body,
+                new String[]{"Flat", "Box", "Sphere", "Tube"},
+                new String[]{"flat", "box", "sphere", "tube"},
+                ts.optString("projection", "flat"),
+                val -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"projection\":\"%s\"}", selId, val)));
+
+            TextView iLbl = new TextView(this); iLbl.setText("Interpolation"); iLbl.setTextSize(9f); iLbl.setTextColor(Color.parseColor("#8C929C")); iLbl.setPadding(0, dp(4), 0, 0); body.addView(iLbl);
+            addTexChipGrid(body,
+                new String[]{"Linear", "Closest", "Cubic"},
+                new String[]{"linear", "closest", "cubic"},
+                ts.optString("interpolation", "linear"),
+                val -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"interpolation\":\"%s\"}", selId, val)));
+
+            TextView cLbl = new TextView(this); cLbl.setText("Color Space"); cLbl.setTextSize(9f); cLbl.setTextColor(Color.parseColor("#8C929C")); cLbl.setPadding(0, dp(4), 0, 0); body.addView(cLbl);
+            addTexChipGrid(body,
+                new String[]{"sRGB", "Non-Color", "Linear"},
+                new String[]{"srgb", "non_color", "linear"},
+                ts.optString("color_space", "srgb"),
+                val -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"color_space\":\"%s\"}", selId, val)));
+        } else if (activeTextureTab == 3) {
+            int seams = ts.optInt("seam_count", 0);
+            int pins = ts.optInt("pinned_count", 0);
+            TextView uvInfo = new TextView(this);
+            uvInfo.setText(String.format(Locale.US, "Seams: %d  •  Pinned UVs: %d", seams, pins));
+            uvInfo.setTextSize(9f);
+            uvInfo.setTextColor(Color.parseColor("#8C929C"));
+            uvInfo.setPadding(0, 0, 0, dp(3));
+            body.addView(uvInfo);
+
+            addTexChipGrid(body,
+                new String[]{
+                    "Unwrap", "Smart UV", "Cube Proj",
+                    "Cylinder", "Sphere", "Proj View",
+                    "Pack Isl.", "Avg Scale", "Min Stretch",
+                    "Pin", "Unpin", "Stitch",
+                    "Mark Seam", "Clear Seam", "Reset UV",
+                    "Align U", "Align V", "Align Ctr",
+                    "Mirror U", "Mirror V"
+                },
+                new String[]{
+                    "unwrap", "smart_project", "cube_project",
+                    "cylinder_project", "sphere_project", "project_from_view",
+                    "pack_islands", "average_islands_scale", "minimize_stretch",
+                    "pin", "unpin", "stitch",
+                    "mark_seam", "clear_seam", "reset",
+                    "align_u", "align_v", "align_center",
+                    "mirror_u", "mirror_v"
+                },
+                null,
+                op -> {
+                    String r = NativeBridge.execJson(String.format(Locale.US, "{\"cmd\":\"uv_edit\",\"id\":%d,\"op\":\"%s\"}", selId, op));
+                    if (glView != null) glView.reloadMesh();
+                    refreshSceneUi();
+                    try {
+                        JSONObject jo = new JSONObject(r);
+                        if (jo.has("message")) showStudioToast(jo.getString("message"));
+                    } catch (Exception ignored) {}
+                });
+        } else if (activeTextureTab == 4) {
+            boolean mip = ts.optBoolean("mipmap", true);
+            int aniso = ts.optInt("anisotropic", 4);
+            float fSize = (float) ts.optDouble("filter_size", 1.0);
+            int res = ts.optInt("resolution", 256);
+            int bDepth = ts.optInt("bit_depth", 8);
+
+            LinearLayout mipRow = new LinearLayout(this);
+            mipRow.setOrientation(LinearLayout.HORIZONTAL);
+            TextView mipChip = makeStudioToggleChip(mip ? "Mipmap: ON" : "Mipmap: OFF", mip, v ->
+                execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"mipmap\":%b}", selId, !mip)));
+            mipRow.addView(mipChip, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            body.addView(mipRow);
+
+            addTexSlider(body, "Filter Size", fSize, 0.1f, 4.0f, "%.2f", v ->
+                execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"filter_size\":%.2f}", selId, v)));
+
+            TextView aLbl = new TextView(this); aLbl.setText("Anisotropic Filtering"); aLbl.setTextSize(9f); aLbl.setTextColor(Color.parseColor("#8C929C")); body.addView(aLbl);
+            addTexChipGrid(body, new String[]{"1x", "2x", "4x", "8x", "16x"}, new String[]{"1", "2", "4", "8", "16"}, String.valueOf(aniso),
+                val -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"anisotropic\":%s}", selId, val)));
+
+            TextView rLbl = new TextView(this); rLbl.setText("Image Resolution & Bit Depth"); rLbl.setTextSize(9f); rLbl.setTextColor(Color.parseColor("#8C929C")); rLbl.setPadding(0, dp(3), 0, 0); body.addView(rLbl);
+            addTexChipGrid(body, new String[]{"64px", "128px", "256px", "512px"}, new String[]{"64", "128", "256", "512"}, String.valueOf(res),
+                val -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"resolution\":%s}", selId, val)));
+            addTexChipGrid(body, new String[]{"8-bit", "16-bit", "32-bit"}, new String[]{"8", "16", "32"}, String.valueOf(bDepth),
+                val -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"bit_depth\":%s}", selId, val)));
+
+            TextView alLbl = new TextView(this); alLbl.setText("Alpha / Compression / Filtering"); alLbl.setTextSize(9f); alLbl.setTextColor(Color.parseColor("#8C929C")); alLbl.setPadding(0, dp(3), 0, 0); body.addView(alLbl);
+            addTexChipGrid(body, new String[]{"Straight", "Premult", "Packed", "No Alpha"}, new String[]{"straight", "premultiplied", "channel_packed", "none"}, ts.optString("alpha_mode", "straight"),
+                val -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"alpha_mode\":\"%s\"}", selId, val)));
+            addTexChipGrid(body, new String[]{"No Comp", "ETC2", "ASTC", "BC7"}, new String[]{"none", "etc2", "astc", "bc7"}, ts.optString("compression", "none"),
+                val -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"compression\":\"%s\"}", selId, val)));
+            addTexChipGrid(body, new String[]{"Linear", "Nearest", "Trilinear", "Aniso"}, new String[]{"linear", "nearest", "trilinear", "anisotropic"}, ts.optString("filtering", "linear"),
+                val -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"filtering\":\"%s\"}", selId, val)));
+        } else if (activeTextureTab == 5) {
+            JSONArray loc = ts.optJSONArray("location");
+            JSONArray rot3 = ts.optJSONArray("rotation_xyz");
+            JSONArray tscl = ts.optJSONArray("transform_scale");
+            JSONArray piv = ts.optJSONArray("pivot");
+            float lx = loc != null ? (float) loc.optDouble(0, 0.0) : 0f;
+            float ly = loc != null ? (float) loc.optDouble(1, 0.0) : 0f;
+            float rz = rot3 != null ? (float) rot3.optDouble(2, 0.0) : 0f;
+            float sx = tscl != null ? (float) tscl.optDouble(0, 1.0) : 1f;
+            float sy = tscl != null ? (float) tscl.optDouble(1, 1.0) : 1f;
+            float pu = piv != null ? (float) piv.optDouble(0, 0.5) : 0.5f;
+            float pv = piv != null ? (float) piv.optDouble(1, 0.5) : 0.5f;
+
+            addTexSlider(body, "Location X", lx, -2f, 2f, "%.2f", v -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"loc_x\":%.3f}", selId, v)));
+            addTexSlider(body, "Location Y", ly, -2f, 2f, "%.2f", v -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"loc_y\":%.3f}", selId, v)));
+            addTexSlider(body, "Rotation Z", rz, -180f, 180f, "%.0f°", v -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"rot_z\":%.2f}", selId, v)));
+            addTexSlider(body, "Scale X", sx, 0.1f, 8f, "%.2f", v -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"transform_scale\":[%.3f,%.3f,1.0]}", selId, v, sy)));
+            addTexSlider(body, "Scale Y", sy, 0.1f, 8f, "%.2f", v -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"transform_scale\":[%.3f,%.3f,1.0]}", selId, sx, v)));
+            addTexSlider(body, "Pivot U", pu, 0f, 1f, "%.2f", v -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"pivot_u\":%.3f}", selId, v)));
+            addTexSlider(body, "Pivot V", pv, 0f, 1f, "%.2f", v -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"pivot_v\":%.3f}", selId, v)));
+
+            TextView mtLbl = new TextView(this); mtLbl.setText("Mapping Type"); mtLbl.setTextSize(9f); mtLbl.setTextColor(Color.parseColor("#8C929C")); mtLbl.setPadding(0, dp(3), 0, 0); body.addView(mtLbl);
+            addTexChipGrid(body, new String[]{"Point", "Texture", "Vector", "Normal"}, new String[]{"point", "texture", "vector", "normal"}, ts.optString("mapping_type", "point"),
+                val -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"mapping_type\":\"%s\"}", selId, val)));
+
+            TextView toLbl = new TextView(this); toLbl.setText("Transform Orientation"); toLbl.setTextSize(9f); toLbl.setTextColor(Color.parseColor("#8C929C")); toLbl.setPadding(0, dp(3), 0, 0); body.addView(toLbl);
+            addTexChipGrid(body, new String[]{"Local", "Global", "Normal", "View"}, new String[]{"local", "global", "normal", "view"}, ts.optString("transform_orientation", "local"),
+                val -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"transform_orientation\":\"%s\"}", selId, val)));
+        } else if (activeTextureTab == 6) {
+            String activeCh = ts.optString("active_channel", "base_color");
+            addTexChipGrid(body,
+                new String[]{"Base Color", "Roughness", "Metallic", "Normal", "Bump", "Displace", "Alpha", "Emission", "AO", "Height", "Specular"},
+                new String[]{"base_color", "roughness", "metallic", "normal", "bump", "displacement", "alpha", "emission", "ao", "height", "specular"},
+                activeCh,
+                val -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"active_channel\":\"%s\"}", selId, val)));
+
+            String key = activeCh + "_strength";
+            float chMin = "displacement".equals(activeCh) ? -1f : 0f;
+            float chMax = ("normal".equals(activeCh) || "bump".equals(activeCh) || "displacement".equals(activeCh) || "emission".equals(activeCh) || "height".equals(activeCh)) ? 2f : 1f;
+            float chVal = (float) ts.optDouble(key, "base_color".equals(activeCh) ? 1.0 : ("specular".equals(activeCh) ? 0.5 : 0.0));
+            addTexSlider(body, "Strength", chVal, chMin, chMax, "%.2f", v ->
+                execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"%s\":%.3f}", selId, key, v)));
+        } else if (activeTextureTab == 7) {
+            addTexChipGrid(body,
+                new String[]{
+                    "New Image", "Open Image", "Save Image",
+                    "Pack Img", "Unpack Img", "Reload Img",
+                    "Replace", "Gen UV Grid", "Gen Color",
+                    "Resize 128", "Resize 256", "Resize 512",
+                    "Flip H", "Flip V", "Rotate CW",
+                    "Rotate CCW", "Invert RGB", "To Gray",
+                    "To Normal", "To Height", "Clear Tex"
+                },
+                new String[]{
+                    "new", "open", "save",
+                    "pack", "unpack", "reload",
+                    "replace", "generate_uv_grid", "generate_color_grid",
+                    "resize_128", "resize_256", "resize_512",
+                    "flip_h", "flip_v", "rotate_cw",
+                    "rotate_ccw", "invert", "convert_grayscale",
+                    "convert_normal", "convert_height", "clear"
+                },
+                null,
+                op -> {
+                    if ("open".equals(op) || "replace".equals(op)) {
+                        launchTexturePicker(selId);
+                    } else if ("save".equals(op)) {
+                        saveObjectTextureToAssets(selId, false);
+                    } else if ("unpack".equals(op)) {
+                        saveObjectTextureToAssets(selId, true);
+                    } else if ("reload".equals(op)) {
+                        reloadObjectTexture(selId);
+                    } else if ("clear".equals(op)) {
+                        execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"set_texture_image\",\"id\":%d,\"clear\":true}", selId));
+                    } else if (op.startsWith("resize_")) {
+                        String rSz = op.substring("resize_".length());
+                        execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_image_op\",\"id\":%d,\"op\":\"resize\",\"resolution\":%s}", selId, rSz));
+                    } else {
+                        execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_image_op\",\"id\":%d,\"op\":\"%s\"}", selId, op));
+                    }
+                });
+        } else if (activeTextureTab == 8) {
+            String activeNode = ts.optString("active_node", "image");
+            float nScale = (float) ts.optDouble("node_scale", 6.0);
+            float nDetail = (float) ts.optDouble("node_detail", 4.0);
+            float nDist = (float) ts.optDouble("node_distortion", 0.25);
+
+            addTexChipGrid(body,
+                new String[]{
+                    "Image Tex", "Environment", "Noise",
+                    "Voronoi", "Musgrave", "Gradient",
+                    "Wave", "Checker", "Brick",
+                    "White Noise", "Magic"
+                },
+                new String[]{
+                    "image", "environment", "noise",
+                    "voronoi", "musgrave", "gradient",
+                    "wave", "checker", "brick",
+                    "white_noise", "magic"
+                },
+                activeNode,
+                node -> {
+                    if ("image".equals(node)) {
+                        launchTexturePicker(selId);
+                    } else {
+                        execJsonAndRefresh(String.format(Locale.US,
+                            "{\"cmd\":\"texture_node\",\"id\":%d,\"node\":\"%s\",\"scale\":%.2f,\"detail\":%.2f,\"distortion\":%.2f,\"color_a\":[%.3f,%.3f,%.3f],\"color_b\":[0.14,0.16,0.22]}",
+                            selId, node, nScale, nDetail, nDist, cr, cg, cb));
+                    }
+                });
+
+            addTexSlider(body, "Scale", nScale, 1f, 32f, "%.1f", v -> execJsonAndRefresh(String.format(Locale.US,
+                "{\"cmd\":\"texture_node\",\"id\":%d,\"node\":\"%s\",\"scale\":%.2f,\"detail\":%.2f,\"distortion\":%.2f}", selId, activeNode, v, nDetail, nDist)));
+            addTexSlider(body, "Detail", nDetail, 1f, 6f, "%.1f", v -> execJsonAndRefresh(String.format(Locale.US,
+                "{\"cmd\":\"texture_node\",\"id\":%d,\"node\":\"%s\",\"scale\":%.2f,\"detail\":%.2f,\"distortion\":%.2f}", selId, activeNode, nScale, v, nDist)));
+            addTexSlider(body, "Distort", nDist, 0f, 3f, "%.2f", v -> execJsonAndRefresh(String.format(Locale.US,
+                "{\"cmd\":\"texture_node\",\"id\":%d,\"node\":\"%s\",\"scale\":%.2f,\"detail\":%.2f,\"distortion\":%.2f}", selId, activeNode, nScale, nDetail, v)));
+        } else {
+            String prevMode = ts.optString("preview_mode", "material");
+            int prevRes = ts.optInt("preview_resolution", 256);
+            boolean uvOv = ts.optBoolean("uv_overlay", false);
+
+            TextView pmLbl = new TextView(this); pmLbl.setText("Viewport Texture Display"); pmLbl.setTextSize(9f); pmLbl.setTextColor(Color.parseColor("#8C929C")); body.addView(pmLbl);
+            addTexChipGrid(body,
+                new String[]{"Texture", "Material", "Rendered"},
+                new String[]{"texture", "material", "rendered"},
+                prevMode,
+                val -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"preview_mode\":\"%s\"}", selId, val)));
+
+            TextView prLbl = new TextView(this); prLbl.setText("Texture Resolution"); prLbl.setTextSize(9f); prLbl.setTextColor(Color.parseColor("#8C929C")); prLbl.setPadding(0, dp(3), 0, 0); body.addView(prLbl);
+            addTexChipGrid(body,
+                new String[]{"64px", "128px", "256px", "512px"},
+                new String[]{"64", "128", "256", "512"},
+                String.valueOf(prevRes),
+                val -> execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"preview_resolution\":%s,\"resolution\":%s}", selId, val, val)));
+
+            LinearLayout ovRow = new LinearLayout(this);
+            ovRow.setOrientation(LinearLayout.HORIZONTAL);
+            ovRow.setPadding(0, dp(4), 0, dp(2));
+            TextView ovChip = makeStudioToggleChip(uvOv ? "UV Overlay: ON" : "UV Overlay: OFF", uvOv, v ->
+                execJsonAndRefresh(String.format(Locale.US, "{\"cmd\":\"texture_update\",\"id\":%d,\"uv_overlay\":%b}", selId, !uvOv)));
+            TextView chkChip = makeStudioToggleChip("UV Checker", false, v -> dispatchAndNotify("uv_checker"));
+            ovRow.addView(ovChip, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            clp.leftMargin = dp(4);
+            ovRow.addView(chkChip, clp);
+            body.addView(ovRow);
+        }
+    }
+
     private void applyTextureBitmapToObject(Bitmap bmp, long objId, String label) {
         try {
             int maxDim = 256;
@@ -4589,6 +5030,10 @@ public class MainActivity extends Activity {
             glView.reloadMesh();
             refreshSceneUi();
             if (resStr != null && resStr.contains("\"ok\":true")) {
+                if (objId > 0) {
+                    File savedRef = saveBitmapToAssetTextures(bmp, "obj_" + objId + "_tex.png");
+                    if (savedRef != null) lastTextureFiles.put(objId, savedRef);
+                }
                 showStudioToast("Applied " + label + " (" + w + "x" + h + ")");
             } else {
                 showStudioToast("Texture error: " + resStr);
