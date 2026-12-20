@@ -34,11 +34,24 @@ impl Easing {
         }
     }
 
+    pub fn from_str_loose(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "linear" => Self::Linear,
+            "step" | "hold" => Self::Step,
+            "bounce" => Self::Bounce,
+            _ => Self::Bezier,
+        }
+    }
+
     pub fn eval(self, t: f32) -> f32 {
+        self.eval_with_curve(t, DEFAULT_BEZIER_CURVE)
+    }
+
+    pub fn eval_with_curve(self, t: f32, curve: [f32; 4]) -> f32 {
         let u = t.clamp(0.0, 1.0);
         match self {
             Self::Linear => u,
-            Self::Bezier => u * u * (3.0 - 2.0 * u), // Smooth cubic Hermite ease-in-out
+            Self::Bezier => eval_cubic_bezier(u, curve),
             Self::Step => if u >= 1.0 { 1.0 } else { 0.0 },
             Self::Bounce => {
                 let n1 = 7.5625;
@@ -60,6 +73,75 @@ impl Easing {
     }
 }
 
+/// Standard After Effects / CSS ease-in-out cubic bezier `[x1, y1, x2, y2]`.
+pub const DEFAULT_BEZIER_CURVE: [f32; 4] = [0.42, 0.0, 0.58, 1.0];
+
+/// Evaluates a 1D parametric cubic-bezier easing curve `(0,0) -> (x1,y1) -> (x2,y2) -> (1,1)`
+/// at normalized time `x in [0, 1]`. Supports overshoot/undershoot (`y1, y2` outside `[0, 1]`).
+pub fn eval_cubic_bezier(x: f32, curve: [f32; 4]) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let x1 = curve[0].clamp(0.0, 1.0);
+    let y1 = curve[1].clamp(-0.8, 1.8);
+    let x2 = curve[2].clamp(0.0, 1.0);
+    let y2 = curve[3].clamp(-0.8, 1.8);
+
+    let bx = |u: f32| -> f32 {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * u * x1 + 3.0 * inv * u * u * x2 + u * u * u
+    };
+    let dbx = |u: f32| -> f32 {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * x1 + 6.0 * inv * u * (x2 - x1) + 3.0 * u * u * (1.0 - x2)
+    };
+    let by = |u: f32| -> f32 {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * u * y1 + 3.0 * inv * u * u * y2 + u * u * u
+    };
+
+    let mut lo = 0.0f32;
+    let mut hi = 1.0f32;
+    let mut u = x;
+    for _ in 0..6 {
+        let fx = bx(u) - x;
+        if fx.abs() < 1e-5 {
+            return by(u);
+        }
+        if fx < 0.0 {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        let d = dbx(u);
+        if d.abs() > 1e-5 {
+            let next = u - fx / d;
+            if next > lo && next < hi {
+                u = next;
+                continue;
+            }
+        }
+        u = 0.5 * (lo + hi);
+    }
+    for _ in 0..10 {
+        let fx = bx(u) - x;
+        if fx.abs() < 1e-5 {
+            break;
+        }
+        if fx < 0.0 {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        u = 0.5 * (lo + hi);
+    }
+    by(u)
+}
+
 #[derive(Debug, Clone)]
 pub struct TransformKeyframe {
     pub frame: i32,
@@ -67,6 +149,7 @@ pub struct TransformKeyframe {
     pub rotation_deg: Vec3,
     pub scale: Vec3,
     pub easing: Easing,
+    pub curve: [f32; 4],
 }
 
 #[derive(Debug, Clone, Default)]
@@ -76,18 +159,56 @@ pub struct ObjectAnimTrack {
 
 impl ObjectAnimTrack {
     pub fn insert_or_update(&mut self, frame: i32, tr: &Transform, easing: Easing) {
-        let kf = TransformKeyframe {
-            frame,
-            position: tr.position,
-            rotation_deg: tr.rotation_deg,
-            scale: tr.scale,
-            easing,
-        };
         if let Some(existing) = self.keyframes.iter_mut().find(|k| k.frame == frame) {
-            *existing = kf;
+            existing.position = tr.position;
+            existing.rotation_deg = tr.rotation_deg;
+            existing.scale = tr.scale;
+            existing.easing = easing;
         } else {
-            self.keyframes.push(kf);
+            self.keyframes.push(TransformKeyframe {
+                frame,
+                position: tr.position,
+                rotation_deg: tr.rotation_deg,
+                scale: tr.scale,
+                easing,
+                curve: DEFAULT_BEZIER_CURVE,
+            });
             self.keyframes.sort_by_key(|k| k.frame);
+        }
+    }
+
+    pub fn set_keyframe_curve(&mut self, frame: i32, easing: Easing, curve: [f32; 4]) -> bool {
+        let clamped = [
+            curve[0].clamp(0.0, 1.0),
+            curve[1].clamp(-0.8, 1.8),
+            curve[2].clamp(0.0, 1.0),
+            curve[3].clamp(-0.8, 1.8),
+        ];
+        if let Some(existing) = self.keyframes.iter_mut().find(|k| k.frame == frame) {
+            existing.easing = easing;
+            existing.curve = clamped;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_keyframe_value(&mut self, frame: i32, channel: &str, axis: usize, value: f32) -> bool {
+        if let Some(k) = self.keyframes.iter_mut().find(|k| k.frame == frame) {
+            let v = match channel {
+                "rot" | "rotation" => &mut k.rotation_deg,
+                "scale" => &mut k.scale,
+                _ => &mut k.position,
+            };
+            match axis {
+                0 => v.x = value,
+                1 => v.y = value,
+                2 => v.z = value,
+                _ => return false,
+            }
+            true
+        } else {
+            false
         }
     }
 
@@ -125,7 +246,7 @@ impl ObjectAnimTrack {
             if frame >= a.frame as f32 && frame <= b.frame as f32 {
                 let span = (b.frame - a.frame).max(1) as f32;
                 let raw_t = (frame - a.frame as f32) / span;
-                let t = a.easing.eval(raw_t);
+                let t = a.easing.eval_with_curve(raw_t, a.curve);
                 return Some(Transform {
                     position: a.position.lerp(b.position, t),
                     rotation_deg: a.rotation_deg.lerp(b.rotation_deg, t),
@@ -196,6 +317,7 @@ pub struct CameraKeyframe {
     pub target: Vec3,
     pub fov_deg: f32,
     pub easing: Easing,
+    pub curve: [f32; 4],
 }
 
 #[derive(Debug, Clone, Default)]
@@ -205,20 +327,41 @@ pub struct CameraTrack {
 
 impl CameraTrack {
     pub fn insert_or_update(&mut self, frame: i32, cam: &OrbitCamera, easing: Easing) {
-        let kf = CameraKeyframe {
-            frame,
-            yaw_deg: cam.yaw_deg,
-            pitch_deg: cam.pitch_deg,
-            distance: cam.distance,
-            target: cam.target,
-            fov_deg: cam.fov_deg,
-            easing,
-        };
         if let Some(existing) = self.keyframes.iter_mut().find(|k| k.frame == frame) {
-            *existing = kf;
+            existing.yaw_deg = cam.yaw_deg;
+            existing.pitch_deg = cam.pitch_deg;
+            existing.distance = cam.distance;
+            existing.target = cam.target;
+            existing.fov_deg = cam.fov_deg;
+            existing.easing = easing;
         } else {
-            self.keyframes.push(kf);
+            self.keyframes.push(CameraKeyframe {
+                frame,
+                yaw_deg: cam.yaw_deg,
+                pitch_deg: cam.pitch_deg,
+                distance: cam.distance,
+                target: cam.target,
+                fov_deg: cam.fov_deg,
+                easing,
+                curve: DEFAULT_BEZIER_CURVE,
+            });
             self.keyframes.sort_by_key(|k| k.frame);
+        }
+    }
+
+    pub fn set_keyframe_curve(&mut self, frame: i32, easing: Easing, curve: [f32; 4]) -> bool {
+        let clamped = [
+            curve[0].clamp(0.0, 1.0),
+            curve[1].clamp(-0.8, 1.8),
+            curve[2].clamp(0.0, 1.0),
+            curve[3].clamp(-0.8, 1.8),
+        ];
+        if let Some(existing) = self.keyframes.iter_mut().find(|k| k.frame == frame) {
+            existing.easing = easing;
+            existing.curve = clamped;
+            true
+        } else {
+            false
         }
     }
 
@@ -247,7 +390,7 @@ impl CameraTrack {
             let b = &w[1];
             if frame >= a.frame as f32 && frame <= b.frame as f32 {
                 let span = (b.frame - a.frame).max(1) as f32;
-                let t = a.easing.eval((frame - a.frame as f32) / span);
+                let t = a.easing.eval_with_curve((frame - a.frame as f32) / span, a.curve);
                 return Some(OrbitCamera {
                     yaw_deg: a.yaw_deg + (b.yaw_deg - a.yaw_deg) * t,
                     pitch_deg: a.pitch_deg + (b.pitch_deg - a.pitch_deg) * t,
@@ -304,4 +447,32 @@ pub fn euler_deg_to_quat(rot_deg: Vec3) -> [f32; 4] {
     let z = cx * cy * sz - sx * sy * cz;
     let len = (x * x + y * y + z * z + w * w).sqrt().max(1e-6);
     [x / len, y / len, z / len, w / len]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cubic_bezier_presets_behave_accurately() {
+        for i in 0..=10 {
+            let t = i as f32 / 10.0;
+            let y = eval_cubic_bezier(t, [0.0, 0.0, 1.0, 1.0]);
+            assert!((y - t).abs() < 1e-3, "linear mismatch at {}: {}", t, y);
+        }
+        let mid = eval_cubic_bezier(0.5, DEFAULT_BEZIER_CURVE);
+        assert!((mid - 0.5).abs() < 1e-3, "ease midpoint {}", mid);
+        let over = eval_cubic_bezier(0.65, [0.34, 1.56, 0.64, 1.0]);
+        assert!(over > 1.05, "expected overshoot > 1.05, got {}", over);
+    }
+
+    #[test]
+    fn track_custom_curve_evaluation() {
+        let mut tr = ObjectAnimTrack::default();
+        tr.insert_or_update(1, &Transform { position: Vec3::ZERO, rotation_deg: Vec3::ZERO, scale: Vec3::ONE }, Easing::Bezier);
+        tr.insert_or_update(11, &Transform { position: Vec3::new(10.0, 0.0, 0.0), rotation_deg: Vec3::ZERO, scale: Vec3::ONE }, Easing::Bezier);
+        assert!(tr.set_keyframe_curve(1, Easing::Bezier, [0.16, 1.0, 0.30, 1.0]));
+        let s = tr.sample(6.0).unwrap();
+        assert!(s.position.x > 8.0, "expected fast ease-out > 8.0, got {}", s.position.x);
+    }
 }
