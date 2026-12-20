@@ -1149,15 +1149,41 @@ pub extern "C" fn forgemesh_set_frame(frame: f32) -> i32 {
 pub extern "C" fn forgemesh_timeline_json() -> *mut c_char {
     let app = state().lock().unwrap();
     let tl = &app.scene.timeline;
+    let selected_name = app
+        .scene
+        .selected()
+        .map(|o| o.name.replace('\\', "\\\\").replace('"', "\\\""))
+        .unwrap_or_default();
     let obj_keys: Vec<String> = app
         .scene
         .selected()
         .map(|o| o.anim_track.keyframe_frames().into_iter().map(|f| f.to_string()).collect())
         .unwrap_or_default();
+    let fcurves: Vec<String> = app
+        .scene
+        .selected()
+        .map(|o| {
+            o.anim_track
+                .keyframes
+                .iter()
+                .map(|k| {
+                    format!(
+                        r#"{{"f":{},"p":[{:.4},{:.4},{:.4}],"r":[{:.2},{:.2},{:.2}],"s":[{:.4},{:.4},{:.4}],"e":"{}","c":[{:.3},{:.3},{:.3},{:.3}]}}"#,
+                        k.frame,
+                        k.position.x, k.position.y, k.position.z,
+                        k.rotation_deg.x, k.rotation_deg.y, k.rotation_deg.z,
+                        k.scale.x, k.scale.y, k.scale.z,
+                        k.easing.as_str(),
+                        k.curve[0], k.curve[1], k.curve[2], k.curve[3],
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let cam_keys: Vec<String> = tl.camera_track.keyframe_frames().into_iter().map(|f| f.to_string()).collect();
     let total_tracks = app.scene.objects.iter().filter(|o| !o.anim_track.keyframes.is_empty()).count();
     let json = format!(
-        r#"{{"frame":{:.1},"start":{},"end":{},"fps":{:.0},"playing":{},"auto_key":{},"onion_skin":{},"cam_track":{},"easing":"{}","animated_objects":{},"obj_keys":[{}],"cam_keys":[{}]}}"#,
+        r#"{{"frame":{:.1},"start":{},"end":{},"fps":{:.0},"playing":{},"auto_key":{},"onion_skin":{},"cam_track":{},"easing":"{}","animated_objects":{},"selected_name":"{}","obj_keys":[{}],"cam_keys":[{}],"fcurves":[{}]}}"#,
         tl.current_frame,
         tl.start_frame,
         tl.end_frame,
@@ -1168,8 +1194,10 @@ pub extern "C" fn forgemesh_timeline_json() -> *mut c_char {
         tl.cam_track_enabled,
         tl.default_easing.as_str(),
         total_tracks,
+        selected_name,
         obj_keys.join(","),
         cam_keys.join(","),
+        fcurves.join(","),
     );
     CString::new(json).unwrap().into_raw()
 }
