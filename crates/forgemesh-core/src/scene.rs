@@ -3,7 +3,7 @@
 use crate::physics::{PhysicsWorld, RigidBodyProps};
 use crate::vfx::VfxSystem;
 use crate::anim::{ObjectAnimTrack, TimelineState};
-use crate::material::{Material, TextureCanvas};
+use crate::material::{Material, TextureCanvas, TextureCoordMode, TexturePreviewMode, TextureProjection, TextureSettings};
 use crate::math::{Color, Mat4, Vec3};
 use crate::mesh::Mesh;
 use crate::rig::{AnimationClip, Skeleton};
@@ -208,6 +208,7 @@ pub struct SceneObject {
     pub camera_fov_deg: f32,
     pub light_intensity: f32,
     pub has_custom_texture: bool,
+    pub tex_settings: TextureSettings,
     pub physics: RigidBodyProps,
 }
 
@@ -232,6 +233,7 @@ impl SceneObject {
             camera_fov_deg: 45.0,
             light_intensity: 2.5,
             has_custom_texture: false,
+            tex_settings: TextureSettings::default(),
             physics: RigidBodyProps::default(),
         };
         obj.mesh.ensure_attributes();
@@ -1177,11 +1179,18 @@ impl Scene {
                 if let Some(obj) = self.objects.iter().find(|o| o.id == oid) {
                     let tx = (slot % grid) * tile_px;
                     let ty = (slot / grid) * tile_px;
+                    let ts = &obj.tex_settings;
                     for py in 0..tile_px {
                         let v = (py as f32 + 0.5) / (tile_px as f32);
                         for px in 0..tile_px {
                             let u = (px as f32 + 0.5) / (tile_px as f32);
-                            let c = obj.texture.sample_bilinear(crate::math::Vec2::new(u, v));
+                            let mut c = obj.texture.sample_with_settings(crate::math::Vec2::new(u, v), ts);
+                            if ts.uv_overlay {
+                                let step = (tile_px / 8).max(4);
+                                if px % step == 0 || py % step == 0 {
+                                    c = c.lerp(Color::rgb(0.20, 0.95, 1.0), 0.72);
+                                }
+                            }
                             let idx = ((ty + py) * atlas_w + (tx + px)) * 4;
                             atlas[idx] = (c.r.clamp(0.0, 1.0) * 255.0).round() as u8;
                             atlas[idx + 1] = (c.g.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -1226,10 +1235,14 @@ impl Scene {
         for obj in &self.objects {
             if !self.is_effectively_visible(obj.id) || !obj.is_renderable_mesh() { continue; }
             let wm = self.object_world_mesh(obj, anim_time_sec);
+            let wb = wm.bounds();
+            let wb_size = wb.size();
+            let wb_center = wb.center();
             let smooth_normals = if obj.smooth_shaded { Some(wm.compute_vertex_normals()) } else { None };
             let base = obj.material.base_color;
             let met = obj.material.metallic.clamp(0.0, 1.0);
             let rough = obj.material.roughness.clamp(0.05, 1.0);
+            let ts = &obj.tex_settings;
             let is_sel_obj = self.selected_id == Some(obj.id);
             let tex_slot = if !uv_checker && obj.has_custom_texture {
                 tex_obj_ids.iter().position(|&id| id == obj.id)
@@ -1254,8 +1267,8 @@ impl Scene {
                     let pb = wm.vertices[b];
                     let pc = wm.vertices[c];
                     let flat_n = (pb - pa).cross(pc - pa).normalize();
-                    for (idx, p) in [(a, pa), (b, pb), (c, pc)] {
-                        let n = match &smooth_normals {
+                    for (idx, mut p) in [(a, pa), (b, pb), (c, pc)] {
+                        let mut n = match &smooth_normals {
                             Some(sn) => sn[idx],
                             None => flat_n,
                         };
@@ -1267,17 +1280,145 @@ impl Scene {
                         );
                         let mut v_met = met;
                         let mut v_rough = rough;
-                        let uv = wm.uvs.get(idx).copied().unwrap_or(crate::math::Vec2::ZERO);
-                        let (out_u, out_v) = if let Some(slot) = tex_slot {
+                        let mesh_uv = wm.uvs.get(idx).copied().unwrap_or(crate::math::Vec2::ZERO);
+
+                        // Category 2: Texture Coordinates
+                        let coord_uv = match ts.coord_mode {
+                            TextureCoordMode::Uv => mesh_uv,
+                            TextureCoordMode::Generated => crate::math::Vec2::new(
+                                (p.x - wb.min.x) / wb_size.x.max(1e-4),
+                                (p.y - wb.min.y) / wb_size.y.max(1e-4),
+                            ),
+                            TextureCoordMode::Object => crate::math::Vec2::new(
+                                (p.x - wb_center.x) * 0.5 + 0.5,
+                                (p.z - wb_center.z) * 0.5 + 0.5,
+                            ),
+                            TextureCoordMode::Camera | TextureCoordMode::Window => crate::math::Vec2::new(
+                                (p.x - wb_center.x) * 0.35 + 0.5,
+                                (p.y - wb_center.y) * 0.35 + 0.5,
+                            ),
+                            TextureCoordMode::Normal => crate::math::Vec2::new(
+                                n.x * 0.5 + 0.5,
+                                n.y * 0.5 + 0.5,
+                            ),
+                            TextureCoordMode::Reflection => {
+                                let view = Vec3::new(0.0, 0.35, 1.0).normalize();
+                                let refl = view - n * (2.0 * view.dot(n));
+                                crate::math::Vec2::new(refl.x * 0.5 + 0.5, refl.y * 0.5 + 0.5)
+                            }
+                            TextureCoordMode::Position => crate::math::Vec2::new(p.x * 0.5, p.z * 0.5),
+                            TextureCoordMode::Geometry => crate::math::Vec2::new(
+                                (p.x + p.z) * 0.35 + 0.5,
+                                p.y * 0.35 + 0.5,
+                            ),
+                        };
+
+                        // Category 3a: Image Projection (Flat / Box / Sphere / Tube)
+                        let proj_uv = match ts.projection {
+                            TextureProjection::Flat => coord_uv,
+                            TextureProjection::Box => {
+                                let (ax, ay, az) = (n.x.abs(), n.y.abs(), n.z.abs());
+                                if ay >= ax && ay >= az {
+                                    crate::math::Vec2::new(
+                                        (p.x - wb.min.x) / wb_size.x.max(1e-4),
+                                        (p.z - wb.min.z) / wb_size.z.max(1e-4),
+                                    )
+                                } else if ax >= az {
+                                    crate::math::Vec2::new(
+                                        (p.z - wb.min.z) / wb_size.z.max(1e-4),
+                                        (p.y - wb.min.y) / wb_size.y.max(1e-4),
+                                    )
+                                } else {
+                                    crate::math::Vec2::new(
+                                        (p.x - wb.min.x) / wb_size.x.max(1e-4),
+                                        (p.y - wb.min.y) / wb_size.y.max(1e-4),
+                                    )
+                                }
+                            }
+                            TextureProjection::Sphere => {
+                                let d = (p - wb_center).normalize();
+                                crate::math::Vec2::new(
+                                    d.x.atan2(d.z) / (2.0 * std::f32::consts::PI) + 0.5,
+                                    1.0 - d.y.clamp(-1.0, 1.0).acos() / std::f32::consts::PI,
+                                )
+                            }
+                            TextureProjection::Tube => {
+                                let d = p - wb_center;
+                                crate::math::Vec2::new(
+                                    d.x.atan2(d.z) / (2.0 * std::f32::consts::PI) + 0.5,
+                                    (p.y - wb.min.y) / wb_size.y.max(1e-4),
+                                )
+                            }
+                        };
+
+                        // Category 1 & 6: Mapping, Tiling, Transform & Wrap
+                        let wrapped_uv = ts.transform_and_wrap_uv(proj_uv);
+                        let uv = wrapped_uv.unwrap_or(crate::math::Vec2::ZERO);
+
+                        // Category 7: Material Texture Properties (Bump, Displacement, Roughness, Metallic, AO, Emission, Specular)
+                        if obj.has_custom_texture {
+                            if let Some(wuv) = wrapped_uv {
+                                let lum = obj.texture.luminance_at(wuv);
+                                if ts.displacement_strength.abs() > 0.001 || ts.height_strength.abs() > 0.001 {
+                                    let disp = (lum - 0.5) * (ts.displacement_strength + ts.height_strength * 0.5) * 0.25;
+                                    p += n * disp;
+                                }
+                                if ts.bump_strength.abs() > 0.001 || ts.normal_strength.abs() > 0.001 {
+                                    let eps = 1.0 / (obj.texture.width.max(16) as f32);
+                                    let lx = obj.texture.luminance_at(crate::math::Vec2::new(wuv.x + eps, wuv.y)) - lum;
+                                    let ly = obj.texture.luminance_at(crate::math::Vec2::new(wuv.x, wuv.y + eps)) - lum;
+                                    let b_str = (ts.bump_strength + ts.normal_strength) * 1.4;
+                                    n = (n + Vec3::new(lx * b_str, ly * b_str, 0.0)).normalize();
+                                }
+                                if ts.roughness_strength > 0.001 {
+                                    v_rough = (v_rough * (1.0 - ts.roughness_strength) + lum * ts.roughness_strength).clamp(0.05, 1.0);
+                                }
+                                if ts.metallic_strength > 0.001 {
+                                    v_met = (v_met * (1.0 - ts.metallic_strength) + lum * ts.metallic_strength).clamp(0.0, 1.0);
+                                }
+                                if ts.ao_strength > 0.001 {
+                                    let ao = (1.0 - ts.ao_strength) + lum * ts.ao_strength;
+                                    cr *= ao; cg *= ao; cb *= ao;
+                                }
+                                if ts.emission_strength > 0.001 {
+                                    let tc = obj.texture.sample_bilinear(wuv);
+                                    cr = (cr + tc.r * ts.emission_strength * 0.85).clamp(0.0, 1.0);
+                                    cg = (cg + tc.g * ts.emission_strength * 0.85).clamp(0.0, 1.0);
+                                    cb = (cb + tc.b * ts.emission_strength * 0.85).clamp(0.0, 1.0);
+                                }
+                                if ts.specular_strength != 0.5 {
+                                    let spec_adj = (0.5 - ts.specular_strength) * 0.35;
+                                    v_rough = (v_rough + spec_adj).clamp(0.05, 1.0);
+                                }
+                                if ts.base_color_strength < 0.999 {
+                                    let mix = ts.base_color_strength.clamp(0.0, 1.0);
+                                    cr = cr * (1.0 - mix) + mix;
+                                    cg = cg * (1.0 - mix) + mix;
+                                    cb = cb * (1.0 - mix) + mix;
+                                }
+                            }
+                        }
+
+                        // Category 10: Texture Display & Preview mode
+                        match ts.preview_mode {
+                            TexturePreviewMode::TexturePreview => {
+                                v_rough = 0.92;
+                                v_met = 0.0;
+                            }
+                            TexturePreviewMode::RenderedPreview => {
+                                v_rough = (v_rough * 0.85).clamp(0.05, 1.0);
+                            }
+                            TexturePreviewMode::MaterialPreview => {}
+                        }
+
+                        let (out_u, out_v) = if let (Some(slot), Some(wuv)) = (tex_slot, wrapped_uv) {
                             let gx = (slot % grid) as f32;
                             let gy = (slot / grid) as f32;
                             let inv_g = 1.0 / (grid as f32);
                             let pad = 0.5 / (atlas_w as f32);
-                            let lu = uv.x.rem_euclid(1.0);
-                            let lv = uv.y.rem_euclid(1.0);
                             (
-                                gx * inv_g + pad + lu * (inv_g - 2.0 * pad),
-                                gy * inv_g + pad + lv * (inv_g - 2.0 * pad),
+                                gx * inv_g + pad + wuv.x * (inv_g - 2.0 * pad),
+                                gy * inv_g + pad + wuv.y * (inv_g - 2.0 * pad),
                             )
                         } else {
                             (-1.0f32, -1.0f32)
