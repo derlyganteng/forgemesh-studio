@@ -847,27 +847,169 @@ public class MainActivity extends Activity {
         LinearLayout wrap = new LinearLayout(this);
         wrap.setOrientation(LinearLayout.VERTICAL);
 
-        LinearLayout legend = new LinearLayout(this);
-        legend.setOrientation(LinearLayout.HORIZONTAL);
-        legend.setGravity(Gravity.CENTER_VERTICAL);
-        legend.setPadding(dp(2), 0, dp(2), dp(4));
-        TextView lbl = new TextView(this);
-        lbl.setText("F-Curves  X(Red)  Y(Green)  Z(Blue)");
-        lbl.setTextSize(10f);
-        lbl.setTextColor(0xFFA8B0BC);
-        legend.addView(lbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        legend.addView(makeMiniChip("+Key (I)", v -> dispatchAndNotify("anim_insert_key")));
-        wrap.addView(legend);
+        // Top toolbar: [Curve | Values]  [< F1->F30 >] / [Pos|Rot|Scl]  [+Key] [-Key]
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(dp(2), 0, dp(2), dp(4));
+
+        TextView btnCurve = makeMiniChip("Curve", null);
+        TextView btnValues = makeMiniChip("Values", null);
+
+        LinearLayout segBox = new LinearLayout(this);
+        segBox.setOrientation(LinearLayout.HORIZONTAL);
+        segBox.setGravity(Gravity.CENTER_VERTICAL);
+        TextView segPrev = makeMiniChip("<", v -> {
+            if (graphEditorView != null) graphEditorView.stepSegment(-1);
+        });
+        TextView segLbl = new TextView(this);
+        segLbl.setText("No Keys");
+        segLbl.setTextSize(10f);
+        segLbl.setTextColor(0xFFD0D6E0);
+        segLbl.setPadding(dp(5), 0, dp(5), 0);
+        TextView segNext = makeMiniChip(">", v -> {
+            if (graphEditorView != null) graphEditorView.stepSegment(1);
+        });
+        segBox.addView(segPrev);
+        segBox.addView(segLbl);
+        segBox.addView(segNext);
+
+        LinearLayout chBox = new LinearLayout(this);
+        chBox.setOrientation(LinearLayout.HORIZONTAL);
+        chBox.setGravity(Gravity.CENTER_VERTICAL);
+        chBox.setVisibility(View.GONE);
+        TextView chPos = makeMiniChip("Pos", null);
+        TextView chRot = makeMiniChip("Rot", null);
+        TextView chScl = makeMiniChip("Scl", null);
+        Runnable refreshChStyle = () -> {
+            int ch = graphEditorView != null ? graphEditorView.getChannel() : GraphEditorView.CHANNEL_POS;
+            chPos.setTextColor(ch == GraphEditorView.CHANNEL_POS ? cAccent() : 0xFFA8B0BC);
+            chRot.setTextColor(ch == GraphEditorView.CHANNEL_ROT ? cAccent() : 0xFFA8B0BC);
+            chScl.setTextColor(ch == GraphEditorView.CHANNEL_SCALE ? cAccent() : 0xFFA8B0BC);
+        };
+        chPos.setOnClickListener(v -> { graphEditorView.setChannel(GraphEditorView.CHANNEL_POS); refreshChStyle.run(); });
+        chRot.setOnClickListener(v -> { graphEditorView.setChannel(GraphEditorView.CHANNEL_ROT); refreshChStyle.run(); });
+        chScl.setOnClickListener(v -> { graphEditorView.setChannel(GraphEditorView.CHANNEL_SCALE); refreshChStyle.run(); });
+        chBox.addView(chPos);
+        chBox.addView(makeSpacer(dp(3)));
+        chBox.addView(chRot);
+        chBox.addView(makeSpacer(dp(3)));
+        chBox.addView(chScl);
+
+        // Bottom preset strip (video-editor style easing presets)
+        HorizontalScrollView presetScroll = new HorizontalScrollView(this);
+        presetScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout presetRow = new LinearLayout(this);
+        presetRow.setOrientation(LinearLayout.HORIZONTAL);
+        presetRow.setGravity(Gravity.CENTER_VERTICAL);
+        presetRow.setPadding(dp(2), dp(4), dp(2), 0);
+
+        String[][] curvePresets = new String[][]{
+            {"Linear",    "Linear", "0.00", "0.00", "1.00", "1.00"},
+            {"Ease",      "Bezier", "0.42", "0.00", "0.58", "1.00"},
+            {"Ease Out",  "Bezier", "0.16", "1.00", "0.30", "1.00"},
+            {"Ease In",   "Bezier", "0.70", "0.00", "0.84", "0.00"},
+            {"Snappy",    "Bezier", "0.85", "0.00", "0.15", "1.00"},
+            {"Overshoot", "Bezier", "0.34", "1.56", "0.64", "1.00"},
+            {"Bounce",    "Bounce", "0.42", "0.00", "0.58", "1.00"},
+            {"Step",      "Step",   "0.00", "0.00", "1.00", "1.00"},
+        };
+        for (int i = 0; i < curvePresets.length; i++) {
+            final String label = curvePresets[i][0];
+            final String easeName = curvePresets[i][1];
+            final float x1 = Float.parseFloat(curvePresets[i][2]);
+            final float y1 = Float.parseFloat(curvePresets[i][3]);
+            final float x2 = Float.parseFloat(curvePresets[i][4]);
+            final float y2 = Float.parseFloat(curvePresets[i][5]);
+            TextView chip = makeMiniChip(label, v -> {
+                if (graphEditorView != null) {
+                    graphEditorView.applyPreset(easeName, x1, y1, x2, y2);
+                    showStudioToast("Curve: " + label);
+                }
+            });
+            presetRow.addView(chip);
+            presetRow.addView(makeSpacer(dp(4)));
+        }
+        TextView applyAllChip = makeMiniChip("All Keys", v -> {
+            if (graphEditorView == null) return;
+            float[] c = graphEditorView.getActiveCurve();
+            String payload = String.format(Locale.US,
+                "{\"cmd\":\"set_keyframe_curve\",\"all\":true,\"easing\":\"%s\",\"curve\":[%.3f,%.3f,%.3f,%.3f]}",
+                graphEditorView.getActiveEasing(), c[0], c[1], c[2], c[3]);
+            NativeBridge.execJson(payload);
+            glView.reloadMesh();
+            refreshTimelineUi();
+            showStudioToast("Applied curve to all keyframes");
+        });
+        applyAllChip.setTextColor(cAccent());
+        presetRow.addView(applyAllChip);
+        presetScroll.addView(presetRow);
+
+        Runnable refreshModeUi = () -> {
+            boolean isCurve = graphEditorView == null || graphEditorView.getMode() == GraphEditorView.MODE_CURVE;
+            btnCurve.setTextColor(isCurve ? cAccent() : 0xFFA8B0BC);
+            btnValues.setTextColor(!isCurve ? cAccent() : 0xFFA8B0BC);
+            segBox.setVisibility(isCurve ? View.VISIBLE : View.GONE);
+            chBox.setVisibility(!isCurve ? View.VISIBLE : View.GONE);
+            presetScroll.setVisibility(isCurve ? View.VISIBLE : View.GONE);
+            refreshChStyle.run();
+        };
+
+        btnCurve.setOnClickListener(v -> {
+            if (graphEditorView != null) graphEditorView.setMode(GraphEditorView.MODE_CURVE);
+            refreshModeUi.run();
+        });
+        btnValues.setOnClickListener(v -> {
+            if (graphEditorView != null) graphEditorView.setMode(GraphEditorView.MODE_VALUES);
+            refreshModeUi.run();
+        });
+
+        bar.addView(btnCurve);
+        bar.addView(makeSpacer(dp(3)));
+        bar.addView(btnValues);
+        bar.addView(makeSpacer(dp(6)));
+        bar.addView(segBox);
+        bar.addView(chBox);
+        View spacer = new View(this);
+        bar.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+        bar.addView(makeMiniChip("+Key", v -> dispatchAndNotify("anim_key_insert")));
+        bar.addView(makeSpacer(dp(3)));
+        bar.addView(makeMiniChip("-Key", v -> dispatchAndNotify("anim_key_delete")));
+        wrap.addView(bar);
 
         graphEditorView = new GraphEditorView(this);
         graphEditorView.setAccentColor(cAccent());
+        graphEditorView.setOnSegmentInfoListener(segLbl::setText);
         graphEditorView.setOnScrubListener(f -> {
             NativeBridge.setFrame((float) f);
             glView.reloadMesh();
             refreshTimelineUi();
         });
-        wrap.addView(graphEditorView, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        graphEditorView.setOnCurveChangeListener((segFrame, easingName, x1, y1, x2, y2, commit) -> {
+            String payload = String.format(Locale.US,
+                "{\"cmd\":\"set_keyframe_curve\",\"frame\":%d,\"easing\":\"%s\",\"curve\":[%.3f,%.3f,%.3f,%.3f]}",
+                segFrame, easingName, x1, y1, x2, y2);
+            NativeBridge.execJson(payload);
+            glView.reloadMesh();
+            if (commit) refreshTimelineUi();
+        });
+        graphEditorView.setOnValueChangeListener((kf, chName, axis, val, commit) -> {
+            String payload = String.format(Locale.US,
+                "{\"cmd\":\"set_keyframe_value\",\"frame\":%d,\"channel\":\"%s\",\"axis\":%d,\"value\":%.4f}",
+                kf, chName, axis, val);
+            NativeBridge.execJson(payload);
+            glView.reloadMesh();
+            if (commit) refreshTimelineUi();
+        });
+
+        LinearLayout.LayoutParams gLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        graphEditorView.setMinimumHeight(dp(120));
+        wrap.addView(graphEditorView, gLp);
+        wrap.addView(presetScroll, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        refreshModeUi.run();
         return wrap;
     }
 
@@ -1305,6 +1447,9 @@ public class MainActivity extends Activity {
                 for (int i = 0; i < ck.length; i++) ck[i] = ckArr.getInt(i);
 
                 timelineScrubber.updateState(frame, start, end, ok, ck);
+                if (graphEditorView != null) {
+                    graphEditorView.updateFromTimelineJson(tl);
+                }
             }
         } catch (Exception ignored) {}
     }
@@ -2331,7 +2476,7 @@ public class MainActivity extends Activity {
             // Update F-Curve Graph Editor live
             if (graphEditorView != null) {
                 int totF = root.optInt("total_frames", 120);
-                graphEditorView.setData(frame, totF, root.optJSONArray("sel_fcurves"));
+                refreshTimelineUi();
             }
 
             // v3.0.0 Procedural PBR Shader & Emission Inspector Section
