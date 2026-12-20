@@ -61,7 +61,11 @@ import org.json.JSONObject;
 public class MainActivity extends Activity {
     private static final int REQ_OPEN_OBJ = 101;
     private static final int REQ_OPEN_TEX = 102;
+    private static final int REQ_ASSET_MODEL = 103;
+    private static final int REQ_ASSET_TEX = 104;
     private long pendingTexObjId = -1;
+    private int assetManagerTab = 0; // 0=Textures, 1=Models, 2=Materials, 3=Projects
+    private String assetSearchQuery = "";
     private ForgeWgpuView glView;
     private FrameLayout rootLayout;
     private View editorChrome;
@@ -294,6 +298,8 @@ public class MainActivity extends Activity {
         topBarRow.addView(makeVerticalDivider());
         topBarRow.addView(makeTopIconTab("explorer", "Scene", v -> toggleExplorerDrawer(),
             iv -> explorerTabIcon = iv, tv -> explorerTabLabel = tv));
+        topBarRow.addView(makeVerticalDivider());
+        topBarRow.addView(makeTopIconTab("file", "Assets", v -> showAssetManagerModal(assetManagerTab), null, null));
         topBarRow.addView(makeVerticalDivider());
         topBarRow.addView(makeTopIconTab("mode_animate", "Anim", v -> toggleTimelinePanel(),
             iv -> animTabIcon = iv, tv -> animTabLabel = tv));
@@ -3284,7 +3290,11 @@ public class MainActivity extends Activity {
                     byte[] buf = new byte[16384];
                     int n;
                     while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
-                    String msg = NativeBridge.importModel(displayName, bos.toByteArray(), autoFitImports);
+                    byte[] modelBytes = bos.toByteArray();
+                    if (!displayName.toLowerCase(Locale.US).endsWith(".fmproj")) {
+                        cacheAssetBytes("models", displayName, modelBytes);
+                    }
+                    String msg = NativeBridge.importModel(displayName, modelBytes, autoFitImports);
                     int dot = displayName.lastIndexOf('.');
                     if (dot > 0) activeProjectName = displayName.substring(0, dot);
                     hasActiveSession = true;
@@ -3298,6 +3308,10 @@ public class MainActivity extends Activity {
             }
         } else if (req == REQ_OPEN_TEX && res == RESULT_OK && data != null && data.getData() != null) {
             applyTextureFromUri(data.getData(), pendingTexObjId);
+        } else if (req == REQ_ASSET_MODEL && res == RESULT_OK && data != null && data.getData() != null) {
+            importAssetModelFromUri(data.getData());
+        } else if (req == REQ_ASSET_TEX && res == RESULT_OK && data != null && data.getData() != null) {
+            importAssetTextureFromUri(data.getData());
         }
     }
 
@@ -3327,31 +3341,14 @@ public class MainActivity extends Activity {
                 w = nw;
                 h = nh;
             }
-            int[] pixels = new int[w * h];
-            bmp.getPixels(pixels, 0, w, 0, 0, w, h);
+            String texName = sanitizeAssetFilename(getDisplayNameFromUri(uri), "texture.png");
+            if (!texName.toLowerCase(Locale.US).endsWith(".png")) {
+                int d = texName.lastIndexOf('.');
+                texName = (d > 0 ? texName.substring(0, d) : texName) + ".png";
+            }
+            saveBitmapToAssetTextures(bmp, texName);
+            applyTextureBitmapToObject(bmp, objId, texName);
             bmp.recycle();
-            byte[] rgb = new byte[w * h * 3];
-            for (int i = 0; i < pixels.length; i++) {
-                int p = pixels[i];
-                rgb[i * 3] = (byte) ((p >> 16) & 0xFF);
-                rgb[i * 3 + 1] = (byte) ((p >> 8) & 0xFF);
-                rgb[i * 3 + 2] = (byte) (p & 0xFF);
-            }
-            String b64 = Base64.encodeToString(rgb, Base64.NO_WRAP);
-            JSONObject cmd = new JSONObject();
-            cmd.put("cmd", "set_texture_image");
-            if (objId > 0) cmd.put("id", objId);
-            cmd.put("width", w);
-            cmd.put("height", h);
-            cmd.put("rgb_b64", b64);
-            String resStr = NativeBridge.execJson(cmd.toString());
-            glView.reloadMesh();
-            refreshSceneUi();
-            if (resStr != null && resStr.contains("\"ok\":true")) {
-                showStudioToast("Applied texture (" + w + "x" + h + ")");
-            } else {
-                showStudioToast("Texture error: " + resStr);
-            }
         } catch (Exception e) {
             showStudioToast("Texture failed: " + e.getMessage());
         }
@@ -4161,6 +4158,687 @@ public class MainActivity extends Activity {
 
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
             dp(390), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+        modalOverlay.addView(card, lp);
+        modalOverlay.setVisibility(View.VISIBLE);
+    }
+
+    // ==================== ASSET MANAGER (v4.9.0: TEXTURES, MODELS, MATERIALS, PROJECTS) ====================
+
+    private File getAssetSubDir(String sub) {
+        File dir = new File(new File(getProjectsDir(), "assets"), sub);
+        if (!dir.exists()) dir.mkdirs();
+        return dir;
+    }
+
+    private static String sanitizeAssetFilename(String raw, String fallback) {
+        if (raw == null || raw.trim().isEmpty()) return fallback;
+        String clean = raw.trim().replaceAll("[^a-zA-Z0-9._-]", "_");
+        return clean.isEmpty() ? fallback : clean;
+    }
+
+    private void cacheAssetBytes(String sub, String name, byte[] bytes) {
+        if (bytes == null || bytes.length == 0) return;
+        try {
+            File out = new File(getAssetSubDir(sub), sanitizeAssetFilename(name, "asset.bin"));
+            try (FileOutputStream fos = new FileOutputStream(out)) {
+                fos.write(bytes);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private File saveBitmapToAssetTextures(Bitmap bmp, String filename) {
+        try {
+            File out = new File(getAssetSubDir("textures"), sanitizeAssetFilename(filename, "texture.png"));
+            try (FileOutputStream fos = new FileOutputStream(out)) {
+                bmp.compress(Bitmap.CompressFormat.PNG, 95, fos);
+            }
+            return out;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private void applyTextureBitmapToObject(Bitmap bmp, long objId, String label) {
+        try {
+            int maxDim = 256;
+            int w = bmp.getWidth();
+            int h = bmp.getHeight();
+            Bitmap src = bmp;
+            boolean created = false;
+            if (w > maxDim || h > maxDim) {
+                float scale = Math.min((float) maxDim / w, (float) maxDim / h);
+                int nw = Math.max(1, Math.round(w * scale));
+                int nh = Math.max(1, Math.round(h * scale));
+                src = Bitmap.createScaledBitmap(bmp, nw, nh, true);
+                created = (src != bmp);
+                w = nw;
+                h = nh;
+            }
+            int[] pixels = new int[w * h];
+            src.getPixels(pixels, 0, w, 0, 0, w, h);
+            if (created) src.recycle();
+            byte[] rgb = new byte[w * h * 3];
+            for (int i = 0; i < pixels.length; i++) {
+                int p = pixels[i];
+                rgb[i * 3] = (byte) ((p >> 16) & 0xFF);
+                rgb[i * 3 + 1] = (byte) ((p >> 8) & 0xFF);
+                rgb[i * 3 + 2] = (byte) (p & 0xFF);
+            }
+            String b64 = Base64.encodeToString(rgb, Base64.NO_WRAP);
+            JSONObject cmd = new JSONObject();
+            cmd.put("cmd", "set_texture_image");
+            if (objId > 0) cmd.put("id", objId);
+            cmd.put("width", w);
+            cmd.put("height", h);
+            cmd.put("rgb_b64", b64);
+            String resStr = NativeBridge.execJson(cmd.toString());
+            glView.reloadMesh();
+            refreshSceneUi();
+            if (resStr != null && resStr.contains("\"ok\":true")) {
+                showStudioToast("Applied " + label + " (" + w + "x" + h + ")");
+            } else {
+                showStudioToast("Texture error: " + resStr);
+            }
+        } catch (Exception e) {
+            showStudioToast("Texture failed: " + e.getMessage());
+        }
+    }
+
+    private void importAssetTextureFromUri(Uri uri) {
+        try (InputStream is = getContentResolver().openInputStream(uri)) {
+            if (is == null) { showStudioToast("Cannot open image"); return; }
+            Bitmap bmp = BitmapFactory.decodeStream(is);
+            if (bmp == null) { showStudioToast("Unsupported image"); return; }
+            String name = sanitizeAssetFilename(getDisplayNameFromUri(uri), "tex_" + System.currentTimeMillis() + ".png");
+            if (!name.toLowerCase(Locale.US).endsWith(".png")) {
+                int d = name.lastIndexOf('.');
+                name = (d > 0 ? name.substring(0, d) : name) + ".png";
+            }
+            saveBitmapToAssetTextures(bmp, name);
+            bmp.recycle();
+            showStudioToast("Added texture: " + name);
+            showAssetManagerModal(0);
+        } catch (Exception e) {
+            showStudioToast("Import texture failed: " + e.getMessage());
+        }
+    }
+
+    private void importAssetModelFromUri(Uri uri) {
+        String name = sanitizeAssetFilename(getDisplayNameFromUri(uri), "model_" + System.currentTimeMillis() + ".obj");
+        try (InputStream is = getContentResolver().openInputStream(uri)) {
+            if (is == null) { showStudioToast("Cannot open model"); return; }
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
+            cacheAssetBytes("models", name, bos.toByteArray());
+            showStudioToast("Saved model to Assets: " + name);
+            showAssetManagerModal(1);
+        } catch (Exception e) {
+            showStudioToast("Import model failed: " + e.getMessage());
+        }
+    }
+
+    private void appendModelFromAssetFile(File f) {
+        try (FileInputStream fis = new FileInputStream(f)) {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = fis.read(buf)) > 0) bos.write(buf, 0, n);
+            String msg = NativeBridge.importModel(f.getName(), bos.toByteArray(), autoFitImports);
+            hasActiveSession = true;
+            glView.reloadMesh();
+            refreshSceneUi();
+            dismissModal();
+            showStudioToast(msg);
+        } catch (Exception e) {
+            showStudioToast("Add failed: " + e.getMessage());
+        }
+    }
+
+    private void saveCurrentSceneToModelAssets() {
+        String msg = NativeBridge.dispatchAction("export_glb");
+        byte[] bytes = NativeBridge.getLastExportBytes();
+        if (bytes == null || bytes.length == 0) {
+            showStudioToast("Export failed: " + msg);
+            return;
+        }
+        String fn = sanitizeAssetFilename(activeProjectName, "Asset") + "_" + (System.currentTimeMillis() % 10000) + ".glb";
+        cacheAssetBytes("models", fn, bytes);
+        showStudioToast("Saved to Models: " + fn);
+        showAssetManagerModal(1);
+    }
+
+    private void saveSelectedMaterialPreset() {
+        try {
+            JSONObject h = new JSONObject(NativeBridge.getSceneHierarchyJson());
+            long selId = h.optLong("selected_id", 0);
+            JSONArray objs = h.optJSONArray("objects");
+            JSONObject sel = null;
+            if (objs != null) {
+                for (int i = 0; i < objs.length(); i++) {
+                    JSONObject o = objs.getJSONObject(i);
+                    if (o.optLong("id", 0) == selId) { sel = o; break; }
+                }
+            }
+            if (sel == null) {
+                showStudioToast("Select an object first");
+                return;
+            }
+            String baseName = sanitizeAssetFilename(sel.optString("name", "Material"), "Material");
+            JSONArray col = sel.optJSONArray("color");
+            JSONArray em = sel.optJSONArray("emissive");
+            JSONObject preset = new JSONObject();
+            preset.put("name", baseName);
+            preset.put("r", col != null ? col.optDouble(0, 0.8) : 0.8);
+            preset.put("g", col != null ? col.optDouble(1, 0.8) : 0.8);
+            preset.put("b", col != null ? col.optDouble(2, 0.8) : 0.8);
+            preset.put("metallic", sel.optDouble("metallic", 0.0));
+            preset.put("roughness", sel.optDouble("roughness", 0.45));
+            if (em != null && em.length() >= 3) {
+                preset.put("emissive", em);
+            }
+            File out = new File(getAssetSubDir("materials"), baseName + "_" + (System.currentTimeMillis() % 1000) + ".fmmat");
+            try (FileOutputStream fos = new FileOutputStream(out)) {
+                fos.write(preset.toString(2).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+            showStudioToast("Saved material: " + baseName);
+            showAssetManagerModal(2);
+        } catch (Exception e) {
+            showStudioToast("Save material failed: " + e.getMessage());
+        }
+    }
+
+    private void applyMaterialPresetToSelected(String name, float r, float g, float b, float met, float rough, float er, float eg, float eb) {
+        try {
+            JSONObject h = new JSONObject(NativeBridge.getSceneHierarchyJson());
+            long selId = h.optLong("selected_id", 0);
+            if (selId <= 0) {
+                showStudioToast("Select an object first");
+                return;
+            }
+            NativeBridge.setMaterial(selId, r, g, b, met, rough);
+            JSONObject ex = new JSONObject();
+            ex.put("cmd", "set_material_ex");
+            ex.put("id", selId);
+            ex.put("emissive", new JSONArray().put(er).put(eg).put(eb));
+            NativeBridge.execJson(ex.toString());
+            glView.reloadMesh();
+            refreshSceneUi();
+            showStudioToast("Applied material: " + name);
+        } catch (Exception e) {
+            showStudioToast("Apply material failed: " + e.getMessage());
+        }
+    }
+
+    private static String formatBytesShort(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) return String.format(Locale.US, "%.1f KB", bytes / 1024.0);
+        return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0));
+    }
+
+    private void showAssetRenameModal(File targetFile, int returnTab) {
+        dismissModal();
+        LinearLayout card = makeModalCard("Rename Asset");
+        EditText et = new EditText(this);
+        et.setText(targetFile.getName());
+        et.setTextColor(Color.WHITE);
+        et.setTextSize(12.5f);
+        et.setTypeface(Typeface.MONOSPACE);
+        et.setSingleLine(true);
+        et.setPadding(dp(10), dp(8), dp(10), dp(8));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor("#181818"));
+        bg.setStroke(dp(1), Color.parseColor("#555555"));
+        bg.setCornerRadius(dp(6));
+        et.setBackground(bg);
+        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        elp.topMargin = dp(8);
+        elp.bottomMargin = dp(12);
+        card.addView(et, elp);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.END);
+        row.addView(makeStudioToggleChip("Cancel", false, v -> showAssetManagerModal(returnTab)));
+        TextView ok = makeStudioToggleChip("Save", true, v -> {
+            String next = sanitizeAssetFilename(et.getText().toString(), targetFile.getName());
+            File dest = new File(targetFile.getParentFile(), next);
+            if (targetFile.renameTo(dest)) {
+                showStudioToast("Renamed -> " + next);
+            } else {
+                showStudioToast("Rename failed");
+            }
+            showAssetManagerModal(returnTab);
+        });
+        LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        olp.leftMargin = dp(8);
+        row.addView(ok, olp);
+        card.addView(row);
+
+        modalOverlay.addView(card, new FrameLayout.LayoutParams(dp(340), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+        modalOverlay.setVisibility(View.VISIBLE);
+    }
+
+    private LinearLayout makeAssetItemRow() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(8), dp(7), dp(8), dp(7));
+        GradientDrawable rbg = new GradientDrawable();
+        rbg.setColor(Color.parseColor("#1B1B1B"));
+        rbg.setStroke(dp(1), Color.parseColor("#353535"));
+        rbg.setCornerRadius(dp(6));
+        row.setBackground(rbg);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.bottomMargin = dp(6);
+        row.setLayoutParams(rlp);
+        return row;
+    }
+
+    private TextView makeMiniActionChip(String label, boolean accent, View.OnClickListener onClick) {
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextSize(10f);
+        tv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tv.setTextColor(accent ? Color.parseColor("#111111") : Color.parseColor("#DCDCDC"));
+        tv.setPadding(dp(8), dp(4), dp(8), dp(4));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(5));
+        bg.setColor(accent ? Color.parseColor("#E6E6E6") : Color.parseColor("#2A2A2A"));
+        bg.setStroke(dp(1), accent ? Color.WHITE : Color.parseColor("#525252"));
+        tv.setBackground(bg);
+        tv.setOnClickListener(onClick);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = dp(5);
+        tv.setLayoutParams(lp);
+        return tv;
+    }
+
+    private void showAssetManagerModal(int tabIndex) {
+        assetManagerTab = Math.max(0, Math.min(3, tabIndex));
+        dismissPopovers();
+        dismissModal();
+
+        LinearLayout card = makeModalCard("Asset Manager");
+
+        // 4 Category Tabs
+        LinearLayout tabRow = new LinearLayout(this);
+        tabRow.setOrientation(LinearLayout.HORIZONTAL);
+        String[] tabNames = { "Textures", "Models", "Materials", "Projects" };
+        for (int i = 0; i < tabNames.length; i++) {
+            final int ti = i;
+            TextView tabBtn = makeStudioToggleChip(tabNames[i], assetManagerTab == ti, v -> showAssetManagerModal(ti));
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) tlp.leftMargin = dp(4);
+            tabBtn.setGravity(Gravity.CENTER);
+            tabRow.addView(tabBtn, tlp);
+        }
+        LinearLayout.LayoutParams tabRowLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tabRowLp.topMargin = dp(4);
+        tabRowLp.bottomMargin = dp(8);
+        card.addView(tabRow, tabRowLp);
+
+        // Quick Action Row per Tab
+        LinearLayout actionBar = new LinearLayout(this);
+        actionBar.setOrientation(LinearLayout.HORIZONTAL);
+        actionBar.setGravity(Gravity.CENTER_VERTICAL);
+        if (assetManagerTab == 0) {
+            actionBar.addView(makeStudioToggleChip("+ Import Image", true, v -> {
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("image/*");
+                startActivityForResult(intent, REQ_ASSET_TEX);
+            }));
+        } else if (assetManagerTab == 1) {
+            actionBar.addView(makeStudioToggleChip("+ Import 3D", true, v -> {
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("*/*");
+                startActivityForResult(intent, REQ_ASSET_MODEL);
+            }));
+            TextView saveGlbBtn = makeStudioToggleChip("+ Save Scene GLB", false, v -> saveCurrentSceneToModelAssets());
+            LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            glp.leftMargin = dp(6);
+            actionBar.addView(saveGlbBtn, glp);
+        } else if (assetManagerTab == 2) {
+            actionBar.addView(makeStudioToggleChip("+ Save Selected Mat", true, v -> saveSelectedMaterialPreset()));
+        } else {
+            actionBar.addView(makeStudioToggleChip("+ Save Current Scene", true, v -> {
+                hasActiveSession = true;
+                saveCurrentProjectSilently();
+                showStudioToast("Saved " + activeProjectName + ".fmproj");
+                showAssetManagerModal(3);
+            }));
+        }
+        LinearLayout.LayoutParams abLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        abLp.bottomMargin = dp(8);
+        card.addView(actionBar, abLp);
+
+        // Scrollable Asset List
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+
+        if (assetManagerTab == 0) {
+            File[] texFiles = getAssetSubDir("textures").listFiles();
+            if (texFiles != null) Arrays.sort(texFiles, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+            int count = 0;
+            if (texFiles != null) {
+                for (File tf : texFiles) {
+                    if (!tf.isFile()) continue;
+                    count++;
+                    LinearLayout row = makeAssetItemRow();
+                    ImageView thumb = new ImageView(this);
+                    thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                    try {
+                        BitmapFactory.Options opts = new BitmapFactory.Options();
+                        opts.inSampleSize = 2;
+                        Bitmap tb = BitmapFactory.decodeFile(tf.getAbsolutePath(), opts);
+                        if (tb != null) thumb.setImageBitmap(tb);
+                    } catch (Exception ignored) {}
+                    GradientDrawable tbg = new GradientDrawable();
+                    tbg.setColor(Color.parseColor("#2A2A2A"));
+                    tbg.setStroke(dp(1), Color.parseColor("#555555"));
+                    tbg.setCornerRadius(dp(4));
+                    thumb.setBackground(tbg);
+                    LinearLayout.LayoutParams thLp = new LinearLayout.LayoutParams(dp(40), dp(40));
+                    thLp.rightMargin = dp(8);
+                    row.addView(thumb, thLp);
+
+                    LinearLayout info = new LinearLayout(this);
+                    info.setOrientation(LinearLayout.VERTICAL);
+                    TextView nm = new TextView(this);
+                    nm.setText(tf.getName());
+                    nm.setTextSize(11f);
+                    nm.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+                    nm.setTextColor(Color.WHITE);
+                    nm.setSingleLine(true);
+                    info.addView(nm);
+                    TextView meta = new TextView(this);
+                    meta.setText(formatBytesShort(tf.length()));
+                    meta.setTextSize(9.5f);
+                    meta.setTypeface(Typeface.MONOSPACE);
+                    meta.setTextColor(Color.parseColor("#8C8C8C"));
+                    info.addView(meta);
+                    row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                    row.addView(makeMiniActionChip("Apply", true, v -> {
+                        try {
+                            Bitmap full = BitmapFactory.decodeFile(tf.getAbsolutePath());
+                            if (full != null) {
+                                JSONObject h = new JSONObject(NativeBridge.getSceneHierarchyJson());
+                                long selId = h.optLong("selected_id", 0);
+                                applyTextureBitmapToObject(full, selId, tf.getName());
+                                full.recycle();
+                                dismissModal();
+                            }
+                        } catch (Exception e) {
+                            showStudioToast("Apply failed: " + e.getMessage());
+                        }
+                    }));
+                    row.addView(makeMiniActionChip("Ren", false, v -> showAssetRenameModal(tf, 0)));
+                    row.addView(makeMiniActionChip("Del", false, v -> {
+                        tf.delete();
+                        showAssetManagerModal(0);
+                    }));
+                    list.addView(row);
+                }
+            }
+            if (count == 0) {
+                TextView empty = new TextView(this);
+                empty.setText("No saved textures yet.\nTap '+ Import Image' or load a texture from Object Properties to cache it here.");
+                empty.setTextSize(11f);
+                empty.setTypeface(Typeface.MONOSPACE);
+                empty.setTextColor(Color.parseColor("#8A8A8A"));
+                empty.setPadding(dp(4), dp(14), dp(4), dp(14));
+                list.addView(empty);
+            }
+        } else if (assetManagerTab == 1) {
+            File[] modFiles = getAssetSubDir("models").listFiles();
+            if (modFiles != null) Arrays.sort(modFiles, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+            int count = 0;
+            if (modFiles != null) {
+                for (File mf : modFiles) {
+                    if (!mf.isFile()) continue;
+                    count++;
+                    LinearLayout row = makeAssetItemRow();
+                    String fn = mf.getName();
+                    int dot = fn.lastIndexOf('.');
+                    String ext = dot > 0 ? fn.substring(dot + 1).toUpperCase(Locale.US) : "3D";
+
+                    TextView badge = new TextView(this);
+                    badge.setText(ext);
+                    badge.setTextSize(9.5f);
+                    badge.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+                    badge.setTextColor(Color.parseColor("#E6E6E6"));
+                    badge.setGravity(Gravity.CENTER);
+                    GradientDrawable bbg = new GradientDrawable();
+                    bbg.setColor(Color.parseColor("#2A2A2A"));
+                    bbg.setStroke(dp(1), Color.parseColor("#555555"));
+                    bbg.setCornerRadius(dp(4));
+                    badge.setBackground(bbg);
+                    LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(dp(40), dp(34));
+                    bLp.rightMargin = dp(8);
+                    row.addView(badge, bLp);
+
+                    LinearLayout info = new LinearLayout(this);
+                    info.setOrientation(LinearLayout.VERTICAL);
+                    TextView nm = new TextView(this);
+                    nm.setText(fn);
+                    nm.setTextSize(11f);
+                    nm.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+                    nm.setTextColor(Color.WHITE);
+                    nm.setSingleLine(true);
+                    info.addView(nm);
+                    TextView meta = new TextView(this);
+                    meta.setText(formatBytesShort(mf.length()));
+                    meta.setTextSize(9.5f);
+                    meta.setTypeface(Typeface.MONOSPACE);
+                    meta.setTextColor(Color.parseColor("#8C8C8C"));
+                    info.addView(meta);
+                    row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                    row.addView(makeMiniActionChip("+Add", true, v -> appendModelFromAssetFile(mf)));
+                    row.addView(makeMiniActionChip("Open", false, v -> {
+                        dismissModal();
+                        loadModelFromFile(mf);
+                    }));
+                    row.addView(makeMiniActionChip("Del", false, v -> {
+                        mf.delete();
+                        showAssetManagerModal(1);
+                    }));
+                    list.addView(row);
+                }
+            }
+            if (count == 0) {
+                TextView empty = new TextView(this);
+                empty.setText("No saved 3D models yet.\nImport any .glb/.obj/.fbx/.stl or tap '+ Save Scene GLB' to build your kitbash library.");
+                empty.setTextSize(11f);
+                empty.setTypeface(Typeface.MONOSPACE);
+                empty.setTextColor(Color.parseColor("#8A8A8A"));
+                empty.setPadding(dp(4), dp(14), dp(4), dp(14));
+                list.addView(empty);
+            }
+        } else if (assetManagerTab == 2) {
+            File[] matFiles = getAssetSubDir("materials").listFiles();
+            if (matFiles != null) Arrays.sort(matFiles, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+            if (matFiles != null && matFiles.length > 0) {
+                list.addView(makePanelSectionLabel("CUSTOM SAVED MATERIALS"));
+                for (File mf : matFiles) {
+                    if (!mf.isFile() || !mf.getName().endsWith(".fmmat")) continue;
+                    try {
+                        byte[] raw = new byte[(int) mf.length()];
+                        try (FileInputStream fis = new FileInputStream(mf)) { fis.read(raw); }
+                        JSONObject j = new JSONObject(new String(raw, java.nio.charset.StandardCharsets.UTF_8));
+                        String mn = j.optString("name", mf.getName());
+                        float r = (float) j.optDouble("r", 0.8);
+                        float g = (float) j.optDouble("g", 0.8);
+                        float b = (float) j.optDouble("b", 0.8);
+                        float met = (float) j.optDouble("metallic", 0.0);
+                        float rough = (float) j.optDouble("roughness", 0.45);
+                        JSONArray em = j.optJSONArray("emissive");
+                        float er = em != null ? (float) em.optDouble(0, 0) : 0f;
+                        float eg = em != null ? (float) em.optDouble(1, 0) : 0f;
+                        float eb = em != null ? (float) em.optDouble(2, 0) : 0f;
+
+                        LinearLayout row = makeAssetItemRow();
+                        View sw = new View(this);
+                        GradientDrawable sbg = new GradientDrawable();
+                        sbg.setColor(Color.rgb(Math.round(r * 255), Math.round(g * 255), Math.round(b * 255)));
+                        sbg.setStroke(dp(1), Color.parseColor("#888888"));
+                        sbg.setCornerRadius(dp(16));
+                        sw.setBackground(sbg);
+                        LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(dp(28), dp(28));
+                        swLp.rightMargin = dp(8);
+                        row.addView(sw, swLp);
+
+                        LinearLayout info = new LinearLayout(this);
+                        info.setOrientation(LinearLayout.VERTICAL);
+                        TextView nm = new TextView(this);
+                        nm.setText(mn);
+                        nm.setTextSize(11f);
+                        nm.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+                        nm.setTextColor(Color.WHITE);
+                        info.addView(nm);
+                        TextView meta = new TextView(this);
+                        meta.setText(String.format(Locale.US, "M:%.2f R:%.2f", met, rough));
+                        meta.setTextSize(9.5f);
+                        meta.setTypeface(Typeface.MONOSPACE);
+                        meta.setTextColor(Color.parseColor("#8C8C8C"));
+                        info.addView(meta);
+                        row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                        row.addView(makeMiniActionChip("Apply", true, v -> {
+                            applyMaterialPresetToSelected(mn, r, g, b, met, rough, er, eg, eb);
+                            dismissModal();
+                        }));
+                        row.addView(makeMiniActionChip("Del", false, v -> {
+                            mf.delete();
+                            showAssetManagerModal(2);
+                        }));
+                        list.addView(row);
+                    } catch (Exception ignored) {}
+                }
+            }
+            list.addView(makePanelSectionLabel("STUDIO PBR PRESETS"));
+            Object[][] builtins = {
+                {"Forged Steel",    0.76f, 0.80f, 0.86f, 0.95f, 0.18f, 0f, 0f, 0f},
+                {"Burnished Gold",  0.86f, 0.67f, 0.27f, 0.93f, 0.22f, 0f, 0f, 0f},
+                {"Dark Obsidian",   0.09f, 0.10f, 0.14f, 0.85f, 0.20f, 0f, 0f, 0f},
+                {"Matte Leather",   0.20f, 0.11f, 0.07f, 0.05f, 0.84f, 0f, 0f, 0f},
+                {"Arcane Cyan",     0.18f, 0.88f, 1.00f, 0.10f, 0.12f, 0.35f, 1.85f, 2.35f},
+                {"Crimson Ruby",    0.92f, 0.14f, 0.22f, 0.12f, 0.14f, 1.40f, 0.15f, 0.20f},
+                {"Brushed Copper",  0.82f, 0.45f, 0.30f, 0.90f, 0.28f, 0f, 0f, 0f},
+                {"Porcelain Clay",  0.92f, 0.91f, 0.88f, 0.02f, 0.35f, 0f, 0f, 0f}
+            };
+            for (Object[] p : builtins) {
+                final String pn = (String) p[0];
+                final float r = (Float) p[1], g = (Float) p[2], b = (Float) p[3];
+                final float met = (Float) p[4], rough = (Float) p[5];
+                final float er = (Float) p[6], eg = (Float) p[7], eb = (Float) p[8];
+                LinearLayout row = makeAssetItemRow();
+                View sw = new View(this);
+                GradientDrawable sbg = new GradientDrawable();
+                sbg.setColor(Color.rgb(Math.round(r * 255), Math.round(g * 255), Math.round(b * 255)));
+                sbg.setStroke(dp(1), Color.parseColor("#888888"));
+                sbg.setCornerRadius(dp(16));
+                sw.setBackground(sbg);
+                LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(dp(28), dp(28));
+                swLp.rightMargin = dp(8);
+                row.addView(sw, swLp);
+
+                LinearLayout info = new LinearLayout(this);
+                info.setOrientation(LinearLayout.VERTICAL);
+                TextView nm = new TextView(this);
+                nm.setText(pn);
+                nm.setTextSize(11f);
+                nm.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+                nm.setTextColor(Color.WHITE);
+                info.addView(nm);
+                TextView meta = new TextView(this);
+                meta.setText(String.format(Locale.US, "M:%.2f R:%.2f%s", met, rough, (er + eg + eb > 0.01f ? " GLOW" : "")));
+                meta.setTextSize(9.5f);
+                meta.setTypeface(Typeface.MONOSPACE);
+                meta.setTextColor(Color.parseColor("#8C8C8C"));
+                info.addView(meta);
+                row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                row.addView(makeMiniActionChip("Apply", true, v -> {
+                    applyMaterialPresetToSelected(pn, r, g, b, met, rough, er, eg, eb);
+                    dismissModal();
+                }));
+                list.addView(row);
+            }
+        } else {
+            File[] pFiles = getProjectFiles();
+            int count = 0;
+            for (File pf : pFiles) {
+                if (!pf.isFile() || !isSupported3DModel(pf.getName())) continue;
+                count++;
+                LinearLayout row = makeAssetItemRow();
+                LinearLayout info = new LinearLayout(this);
+                info.setOrientation(LinearLayout.VERTICAL);
+                TextView nm = new TextView(this);
+                nm.setText(pf.getName());
+                nm.setTextSize(11f);
+                nm.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+                nm.setTextColor(Color.WHITE);
+                nm.setSingleLine(true);
+                info.addView(nm);
+                TextView meta = new TextView(this);
+                meta.setText(formatBytesShort(pf.length()));
+                meta.setTextSize(9.5f);
+                meta.setTypeface(Typeface.MONOSPACE);
+                meta.setTextColor(Color.parseColor("#8C8C8C"));
+                info.addView(meta);
+                row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                row.addView(makeMiniActionChip("Load", true, v -> {
+                    dismissModal();
+                    loadModelFromFile(pf);
+                }));
+                row.addView(makeMiniActionChip("Ren", false, v -> showAssetRenameModal(pf, 3)));
+                row.addView(makeMiniActionChip("Del", false, v -> {
+                    pf.delete();
+                    showAssetManagerModal(3);
+                }));
+                list.addView(row);
+            }
+            if (count == 0) {
+                TextView empty = new TextView(this);
+                empty.setText("No saved projects yet.\nTap '+ Save Current Scene' to save your work.");
+                empty.setTextSize(11f);
+                empty.setTypeface(Typeface.MONOSPACE);
+                empty.setTextColor(Color.parseColor("#8A8A8A"));
+                empty.setPadding(dp(4), dp(14), dp(4), dp(14));
+                list.addView(empty);
+            }
+        }
+
+        scroll.addView(list);
+        LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(290));
+        scrollLp.bottomMargin = dp(10);
+        card.addView(scroll, scrollLp);
+
+        LinearLayout footer = new LinearLayout(this);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setGravity(Gravity.END);
+        footer.addView(makeStudioToggleChip("Close", true, v -> dismissModal()));
+        card.addView(footer);
+
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+            dp(400), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
         modalOverlay.addView(card, lp);
         modalOverlay.setVisibility(View.VISIBLE);
     }
