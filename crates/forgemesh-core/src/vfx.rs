@@ -541,6 +541,7 @@ pub struct VfxParticle {
 pub struct VfxEmitter {
     pub id: u64,
     pub name: String,
+    pub parent_id: Option<u64>,
     pub enabled: bool,
     pub position: Vec3,
     pub shape: EmitterShape,
@@ -583,6 +584,7 @@ impl VfxEmitter {
         Self {
             id,
             name,
+            parent_id: None,
             enabled: true,
             position: Vec3::new(0.0, 0.5, 0.0),
             shape: EmitterShape::Box,
@@ -637,12 +639,14 @@ impl VfxEmitter {
     pub fn apply_preset(&mut self, preset: &str) {
         let keep_id = self.id;
         let keep_name = self.name.clone();
+        let keep_parent = self.parent_id;
         let keep_pos = self.position;
         let keep_custom = self.custom_texture.clone();
         let keep_tex_name = self.texture_name.clone();
 
         *self = Self::new_default(keep_id);
         self.name = keep_name;
+        self.parent_id = keep_parent;
         self.position = keep_pos;
 
         match preset.trim().to_ascii_lowercase().as_str() {
@@ -1319,9 +1323,10 @@ impl VfxSystem {
 
     pub fn to_json(&self) -> String {
         let ems: Vec<String> = self.emitters.iter().enumerate().map(|(i, e)| {
+            let pid_s = e.parent_id.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
             format!(
-                r#"{{"idx":{},"id":{},"name":"{}","enabled":{},"count":{}}}"#,
-                i, e.id, e.name.replace('"', "'"), e.enabled, e.particles.len()
+                r#"{{"idx":{},"id":{},"name":"{}","parent_id":{},"enabled":{},"count":{}}}"#,
+                i, e.id, e.name.replace('"', "'"), pid_s, e.enabled, e.particles.len()
             )
         }).collect();
 
