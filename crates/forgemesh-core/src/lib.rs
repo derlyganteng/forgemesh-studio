@@ -7,6 +7,7 @@ pub mod io_import;
 pub mod material;
 pub mod math;
 pub mod mesh;
+pub mod physics;
 pub mod poly_ops;
 pub mod primitives;
 pub mod project;
