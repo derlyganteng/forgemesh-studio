@@ -44,6 +44,18 @@ pub(crate) struct TransformTween {
     pub duration: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GizmoHandle {
+    MoveX, MoveY, MoveZ,
+    MoveXY, MoveXZ, MoveYZ,
+    MoveFree,
+    RotateX, RotateY, RotateZ,
+    RotateView,
+    ScaleX, ScaleY, ScaleZ,
+    ScaleXY, ScaleXZ, ScaleYZ,
+    ScaleUniform,
+}
+
 pub(crate) struct AppState {
     pub(crate) scene: Scene,
     pub(crate) camera: OrbitCamera,
@@ -66,7 +78,9 @@ pub(crate) struct AppState {
     knife_angle_snap: bool,
     knife_cut_through: bool,
     ik_cycle: usize,
-    gizmo_axis_lock: Option<u8>, // Some(0)=X, Some(1)=Y, Some(2)=Z
+    gizmo_axis_lock: Option<GizmoHandle>,
+    last_touch_ndc: Option<(f32, f32)>,
+    last_gizmo_cam_dist: f32,
     paint_color: Color,
     brush_radius: f32,
     symmetry_x: bool,
@@ -81,6 +95,7 @@ pub(crate) struct AppState {
     last_sel_overlay_buf: Vec<f32>,
     last_edit_points_buf: Vec<f32>,
     last_gizmo_buf: Vec<f32>,
+    last_gizmo_solid_buf: Vec<f32>,
     last_export_buf: Vec<u8>,
     scene_generation: u64,
     wireframe_overlay: bool,
@@ -130,6 +145,8 @@ pub(crate) fn state() -> &'static Mutex<AppState> {
             knife_cut_through: false,
             ik_cycle: 0,
             gizmo_axis_lock: None,
+            last_touch_ndc: None,
+            last_gizmo_cam_dist: 4.8,
             paint_color: Color::rgb(0.92, 0.94, 0.96),
             brush_radius: 0.48,
             symmetry_x: true,
@@ -144,6 +161,7 @@ pub(crate) fn state() -> &'static Mutex<AppState> {
             last_sel_overlay_buf: Vec::new(),
             last_edit_points_buf: Vec::new(),
             last_gizmo_buf: Vec::new(),
+            last_gizmo_solid_buf: Vec::new(),
             last_export_buf: Vec::new(),
             scene_generation: 0,
             wireframe_overlay: false,
@@ -376,7 +394,7 @@ impl AppState {
             let segs = obj.skeleton.posed_segments(None);
             if let Some(&(h, tl)) = segs.get(bi) {
                 let m = obj.transform.matrix();
-                return Some(if self.active_tool == "move" { m.transform_point(tl) } else { m.transform_point(h) });
+                return Some(if self.active_tool == "move" || self.active_tool == "gizmo" { m.transform_point(tl) } else { m.transform_point(h) });
             }
         }
         if !obj.is_renderable_mesh() {
@@ -734,33 +752,9 @@ impl AppState {
         self.last_sel_overlay_buf = sel_ov;
         self.last_edit_points_buf = edit_pts;
 
-        // 4. 3D XYZ Transform Gizmo with arrowhead chevrons & active-axis yellow highlight
+        // 4. Studio 3D Solid Transform Gizmos (Thick Cylinders, Solid Cones, Torus Rings, Scale Cubes, Planar Handles & Unified Gizmo)
         let mut gizmo = Vec::new();
-        if matches!(self.active_tool.as_str(), "move" | "rotate" | "scale") {
-            if let Some(c) = self.gizmo_origin(t) {
-                let len = (self.camera.distance * 0.24).clamp(0.8, 2.6);
-                let tip = len * 0.16;
-                let axes: [(Vec3, Vec3, (f32, f32, f32), u8); 3] = [
-                    (Vec3::X, Vec3::Y, (0.96, 0.28, 0.30), 0),
-                    (Vec3::Y, Vec3::X, (0.28, 0.90, 0.44), 1),
-                    (Vec3::Z, Vec3::Y, (0.28, 0.58, 0.98), 2),
-                ];
-                for (dir, perp, base_col, axis_id) in axes {
-                    let (r, g, b) = if self.gizmo_axis_lock == Some(axis_id) {
-                        (1.0, 0.92, 0.24)
-                    } else {
-                        base_col
-                    };
-                    let end = c + dir * len;
-                    let perp2 = dir.cross(perp).normalize();
-                    gizmo.extend_from_slice(&[c.x, c.y, c.z, r, g, b, end.x, end.y, end.z, r, g, b]);
-                    for side in [perp, -perp, perp2, -perp2] {
-                        let back = end - dir * tip + side * (tip * 0.55);
-                        gizmo.extend_from_slice(&[end.x, end.y, end.z, r, g, b, back.x, back.y, back.z, r, g, b]);
-                    }
-                }
-            }
-        }
+        self.rebuild_gizmo_solid_buf(t);
         // 4b. Blender-Style 3D Knife Preview: magenta cuts, orange anchor square, green snap square, yellow edge & X/Y/Z/Angle guides
         if self.active_tool == "knife" || !self.knife_strokes.is_empty() {
             if let Some(obj) = self.scene.selected() {
@@ -963,20 +957,306 @@ impl AppState {
         best.map(|b| b.0)
     }
 
-    fn hit_test_gizmo_axis(&self, ndc_x: f32, ndc_y: f32, aspect: f32) -> Option<u8> {
-        let c = self.gizmo_origin(None)?;
-        let len = (self.camera.distance * 0.24).clamp(0.8, 2.6);
-        let (cx, cy, _) = self.project_to_ndc(c, aspect)?;
-        let dirs = [Vec3::X, Vec3::Y, Vec3::Z];
-        let mut best: Option<(u8, f32)> = None;
-        for (idx, d) in dirs.iter().enumerate() {
-            if let Some((ex, ey, _)) = self.project_to_ndc(c + *d * len, aspect) {
-                let dist = point_to_segment_dist_2d(ndc_x, ndc_y, cx, cy, ex, ey);
-                if dist < 0.085 && best.map(|b| dist < b.1).unwrap_or(true) {
-                    best = Some((idx as u8, dist));
+    fn gizmo_len(&self) -> f32 {
+        (self.camera.distance * 0.25).clamp(0.65, 3.0)
+    }
+
+    fn rebuild_gizmo_solid_buf(&mut self, anim_t: Option<f32>) {
+        let mut solid: Vec<f32> = Vec::new();
+        self.last_gizmo_cam_dist = self.camera.distance;
+        if !matches!(self.active_tool.as_str(), "move" | "rotate" | "scale" | "gizmo") {
+            self.last_gizmo_solid_buf = solid;
+            return;
+        }
+        let Some(c) = self.gizmo_origin(anim_t) else {
+            self.last_gizmo_solid_buf = solid;
+            return;
+        };
+
+        let len = self.gizmo_len();
+        let lock = self.gizmo_axis_lock;
+        let gold: [f32; 4] = [1.0, 0.90, 0.22, 1.0];
+        let col_for = |handle: GizmoHandle, base: [f32; 4]| -> [f32; 4] {
+            if lock == Some(handle) {
+                [gold[0], gold[1], gold[2], base[3].max(0.92)]
+            } else if lock.is_some() {
+                [base[0] * 0.62, base[1] * 0.62, base[2] * 0.62, base[3] * 0.72]
+            } else {
+                base
+            }
+        };
+
+        let red = [0.96, 0.26, 0.30, 1.0];
+        let green = [0.24, 0.90, 0.44, 1.0];
+        let blue = [0.26, 0.58, 0.98, 1.0];
+        let white = [0.93, 0.95, 0.98, 1.0];
+
+        let eye = self.camera.eye();
+        let cam_fwd = (self.camera.target - eye).normalize();
+
+        match self.active_tool.as_str() {
+            "move" => {
+                // Center free-move sphere
+                push_gizmo_sphere(&mut solid, c, len * 0.088, col_for(GizmoHandle::MoveFree, white));
+                // 3 Planar Move Handles (XY=blue, XZ=green, YZ=red)
+                let p0 = len * 0.24;
+                let p1 = len * 0.48;
+                push_gizmo_plane_quad(&mut solid, c, Vec3::X, Vec3::Y, p0, p1, col_for(GizmoHandle::MoveXY, [0.26, 0.58, 0.98, 0.62]));
+                push_gizmo_plane_quad(&mut solid, c, Vec3::X, Vec3::Z, p0, p1, col_for(GizmoHandle::MoveXZ, [0.24, 0.90, 0.44, 0.62]));
+                push_gizmo_plane_quad(&mut solid, c, Vec3::Y, Vec3::Z, p0, p1, col_for(GizmoHandle::MoveYZ, [0.96, 0.26, 0.30, 0.62]));
+                // Thick cylindrical shafts + solid 3D Cone tips
+                for (dir, base_col, h) in [
+                    (Vec3::X, red, GizmoHandle::MoveX),
+                    (Vec3::Y, green, GizmoHandle::MoveY),
+                    (Vec3::Z, blue, GizmoHandle::MoveZ),
+                ] {
+                    let col = col_for(h, base_col);
+                    push_gizmo_cylinder(&mut solid, c + dir * (len * 0.09), c + dir * (len * 0.80), len * 0.036, 12, col);
+                    push_gizmo_cone(&mut solid, c + dir * (len * 0.77), c + dir * (len * 1.12), len * 0.112, 16, col);
                 }
             }
+            "rotate" => {
+                push_gizmo_sphere(&mut solid, c, len * 0.075, col_for(GizmoHandle::RotateView, white));
+                for (axis, base_col, h) in [
+                    (Vec3::X, red, GizmoHandle::RotateX),
+                    (Vec3::Y, green, GizmoHandle::RotateY),
+                    (Vec3::Z, blue, GizmoHandle::RotateZ),
+                ] {
+                    let col = col_for(h, base_col);
+                    push_gizmo_torus(&mut solid, c, axis, len * 0.88, len * 0.030, 36, 8, col);
+                }
+                // Outer camera-facing trackball ring
+                push_gizmo_torus(
+                    &mut solid,
+                    c,
+                    cam_fwd,
+                    len * 1.04,
+                    len * 0.018,
+                    40,
+                    8,
+                    col_for(GizmoHandle::RotateView, [0.88, 0.90, 0.96, 0.88]),
+                );
+            }
+            "scale" => {
+                push_gizmo_box(&mut solid, c, len * 0.095, col_for(GizmoHandle::ScaleUniform, white));
+                let p0 = len * 0.24;
+                let p1 = len * 0.45;
+                push_gizmo_plane_quad(&mut solid, c, Vec3::X, Vec3::Y, p0, p1, col_for(GizmoHandle::ScaleXY, [0.26, 0.58, 0.98, 0.58]));
+                push_gizmo_plane_quad(&mut solid, c, Vec3::X, Vec3::Z, p0, p1, col_for(GizmoHandle::ScaleXZ, [0.24, 0.90, 0.44, 0.58]));
+                push_gizmo_plane_quad(&mut solid, c, Vec3::Y, Vec3::Z, p0, p1, col_for(GizmoHandle::ScaleYZ, [0.96, 0.26, 0.30, 0.58]));
+                for (dir, base_col, h) in [
+                    (Vec3::X, red, GizmoHandle::ScaleX),
+                    (Vec3::Y, green, GizmoHandle::ScaleY),
+                    (Vec3::Z, blue, GizmoHandle::ScaleZ),
+                ] {
+                    let col = col_for(h, base_col);
+                    push_gizmo_cylinder(&mut solid, c + dir * (len * 0.10), c + dir * (len * 0.88), len * 0.034, 12, col);
+                    push_gizmo_box(&mut solid, c + dir * (len * 0.94), len * 0.092, col);
+                }
+            }
+            "gizmo" => {
+                // Unified Blender/Unity-style All-in-One Transform Gizmo (Move Cones + Rotate Rings + Scale Cubes + Planar Squares)
+                push_gizmo_sphere(&mut solid, c, len * 0.082, col_for(GizmoHandle::MoveFree, white));
+                let p0 = len * 0.20;
+                let p1 = len * 0.37;
+                push_gizmo_plane_quad(&mut solid, c, Vec3::X, Vec3::Y, p0, p1, col_for(GizmoHandle::MoveXY, [0.26, 0.58, 0.98, 0.55]));
+                push_gizmo_plane_quad(&mut solid, c, Vec3::X, Vec3::Z, p0, p1, col_for(GizmoHandle::MoveXZ, [0.24, 0.90, 0.44, 0.55]));
+                push_gizmo_plane_quad(&mut solid, c, Vec3::Y, Vec3::Z, p0, p1, col_for(GizmoHandle::MoveYZ, [0.96, 0.26, 0.30, 0.55]));
+                // Rotate rings at 0.72 * len
+                for (axis, base_col, rh) in [
+                    (Vec3::X, red, GizmoHandle::RotateX),
+                    (Vec3::Y, green, GizmoHandle::RotateY),
+                    (Vec3::Z, blue, GizmoHandle::RotateZ),
+                ] {
+                    push_gizmo_torus(&mut solid, c, axis, len * 0.72, len * 0.022, 36, 8, col_for(rh, base_col));
+                }
+                // Move shafts + Scale cubes at 0.52 * len + Move Cones at 0.84..1.16 * len
+                for (dir, base_col, mh, sh) in [
+                    (Vec3::X, red, GizmoHandle::MoveX, GizmoHandle::ScaleX),
+                    (Vec3::Y, green, GizmoHandle::MoveY, GizmoHandle::ScaleY),
+                    (Vec3::Z, blue, GizmoHandle::MoveZ, GizmoHandle::ScaleZ),
+                ] {
+                    let mcol = col_for(mh, base_col);
+                    let scol = col_for(sh, base_col);
+                    push_gizmo_cylinder(&mut solid, c + dir * (len * 0.09), c + dir * (len * 0.86), len * 0.032, 12, mcol);
+                    push_gizmo_box(&mut solid, c + dir * (len * 0.52), len * 0.068, scol);
+                    push_gizmo_cone(&mut solid, c + dir * (len * 0.83), c + dir * (len * 1.16), len * 0.106, 16, mcol);
+                }
+            }
+            _ => {}
         }
+
+        self.last_gizmo_solid_buf = solid;
+    }
+
+    fn hit_test_ring_ndc(&self, c: Vec3, axis: Vec3, radius: f32, ndc_x: f32, ndc_y: f32, aspect: f32) -> Option<f32> {
+        let ref_v = if axis.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+        let u = axis.cross(ref_v).normalize();
+        let v = axis.cross(u).normalize();
+        let segs = 36usize;
+        let mut best: Option<f32> = None;
+        let mut prev = self.project_to_ndc(c + u * radius, aspect);
+        for i in 1..=segs {
+            let ang = (i as f32 / segs as f32) * std::f32::consts::TAU;
+            let pt = c + (u * ang.cos() + v * ang.sin()) * radius;
+            let cur = self.project_to_ndc(pt, aspect);
+            if let (Some((ax, ay, _)), Some((bx, by, _))) = (prev, cur) {
+                let d = point_to_segment_dist_2d(ndc_x, ndc_y, ax, ay, bx, by);
+                if best.map(|b| d < b).unwrap_or(true) {
+                    best = Some(d);
+                }
+            }
+            prev = cur;
+        }
+        best
+    }
+
+    fn hit_test_gizmo_handle(&self, ndc_x: f32, ndc_y: f32, aspect: f32) -> Option<GizmoHandle> {
+        let c = self.gizmo_origin(None)?;
+        let len = self.gizmo_len();
+        let (cx, cy, _) = self.project_to_ndc(c, aspect)?;
+
+        let mut best: Option<(GizmoHandle, f32)> = None;
+        let mut consider = |h: GizmoHandle, d: f32, thresh: f32| {
+            if d < thresh && best.map(|b| d < b.1).unwrap_or(true) {
+                best = Some((h, d));
+            }
+        };
+
+        let center_dist = ((ndc_x - cx).powi(2) + (ndc_y - cy).powi(2)).sqrt();
+
+        match self.active_tool.as_str() {
+            "move" => {
+                consider(GizmoHandle::MoveFree, center_dist, 0.072);
+                // Planar handles
+                let pmid = len * 0.36;
+                for (u, v, h) in [
+                    (Vec3::X, Vec3::Y, GizmoHandle::MoveXY),
+                    (Vec3::X, Vec3::Z, GizmoHandle::MoveXZ),
+                    (Vec3::Y, Vec3::Z, GizmoHandle::MoveYZ),
+                ] {
+                    if let Some((px, py, _)) = self.project_to_ndc(c + (u + v) * pmid, aspect) {
+                        let d = ((ndc_x - px).powi(2) + (ndc_y - py).powi(2)).sqrt();
+                        consider(h, d, 0.072);
+                    }
+                }
+                // Axis shafts + cones
+                for (dir, h) in [
+                    (Vec3::X, GizmoHandle::MoveX),
+                    (Vec3::Y, GizmoHandle::MoveY),
+                    (Vec3::Z, GizmoHandle::MoveZ),
+                ] {
+                    if let Some((ex, ey, _)) = self.project_to_ndc(c + dir * (len * 1.12), aspect) {
+                        let d = point_to_segment_dist_2d(ndc_x, ndc_y, cx, cy, ex, ey);
+                        consider(h, d, 0.095);
+                    }
+                }
+            }
+            "rotate" => {
+                for (axis, h) in [
+                    (Vec3::X, GizmoHandle::RotateX),
+                    (Vec3::Y, GizmoHandle::RotateY),
+                    (Vec3::Z, GizmoHandle::RotateZ),
+                ] {
+                    if let Some(d) = self.hit_test_ring_ndc(c, axis, len * 0.88, ndc_x, ndc_y, aspect) {
+                        consider(h, d, 0.080);
+                    }
+                }
+                let eye = self.camera.eye();
+                let cam_fwd = (self.camera.target - eye).normalize();
+                if let Some(d) = self.hit_test_ring_ndc(c, cam_fwd, len * 1.04, ndc_x, ndc_y, aspect) {
+                    consider(GizmoHandle::RotateView, d, 0.075);
+                }
+                consider(GizmoHandle::RotateView, center_dist, 0.068);
+            }
+            "scale" => {
+                consider(GizmoHandle::ScaleUniform, center_dist, 0.078);
+                let pmid = len * 0.345;
+                for (u, v, h) in [
+                    (Vec3::X, Vec3::Y, GizmoHandle::ScaleXY),
+                    (Vec3::X, Vec3::Z, GizmoHandle::ScaleXZ),
+                    (Vec3::Y, Vec3::Z, GizmoHandle::ScaleYZ),
+                ] {
+                    if let Some((px, py, _)) = self.project_to_ndc(c + (u + v) * pmid, aspect) {
+                        let d = ((ndc_x - px).powi(2) + (ndc_y - py).powi(2)).sqrt();
+                        consider(h, d, 0.070);
+                    }
+                }
+                for (dir, h) in [
+                    (Vec3::X, GizmoHandle::ScaleX),
+                    (Vec3::Y, GizmoHandle::ScaleY),
+                    (Vec3::Z, GizmoHandle::ScaleZ),
+                ] {
+                    if let Some((ex, ey, _)) = self.project_to_ndc(c + dir * (len * 1.02), aspect) {
+                        let d = point_to_segment_dist_2d(ndc_x, ndc_y, cx, cy, ex, ey);
+                        consider(h, d, 0.095);
+                    }
+                }
+            }
+            "gizmo" => {
+                consider(GizmoHandle::MoveFree, center_dist, 0.068);
+                // Priority 1: Scale cubes at 0.52 * len (give slight priority bias when tapped directly)
+                for (dir, sh) in [
+                    (Vec3::X, GizmoHandle::ScaleX),
+                    (Vec3::Y, GizmoHandle::ScaleY),
+                    (Vec3::Z, GizmoHandle::ScaleZ),
+                ] {
+                    if let Some((sx, sy, _)) = self.project_to_ndc(c + dir * (len * 0.52), aspect) {
+                        let d = ((ndc_x - sx).powi(2) + (ndc_y - sy).powi(2)).sqrt();
+                        consider(sh, d * 0.85, 0.062);
+                    }
+                }
+                // Priority 2: Move cone tips + outer shaft (0.68..1.16 * len)
+                for (dir, mh) in [
+                    (Vec3::X, GizmoHandle::MoveX),
+                    (Vec3::Y, GizmoHandle::MoveY),
+                    (Vec3::Z, GizmoHandle::MoveZ),
+                ] {
+                    if let (Some((s0x, s0y, _)), Some((s1x, s1y, _))) = (
+                        self.project_to_ndc(c + dir * (len * 0.66), aspect),
+                        self.project_to_ndc(c + dir * (len * 1.16), aspect),
+                    ) {
+                        let d = point_to_segment_dist_2d(ndc_x, ndc_y, s0x, s0y, s1x, s1y);
+                        consider(mh, d * 0.90, 0.095);
+                    }
+                }
+                // Priority 3: Rotate torus rings at 0.72 * len
+                for (axis, rh) in [
+                    (Vec3::X, GizmoHandle::RotateX),
+                    (Vec3::Y, GizmoHandle::RotateY),
+                    (Vec3::Z, GizmoHandle::RotateZ),
+                ] {
+                    if let Some(d) = self.hit_test_ring_ndc(c, axis, len * 0.72, ndc_x, ndc_y, aspect) {
+                        consider(rh, d, 0.072);
+                    }
+                }
+                // Priority 4: Planar move squares
+                let pmid = len * 0.285;
+                for (u, v, ph) in [
+                    (Vec3::X, Vec3::Y, GizmoHandle::MoveXY),
+                    (Vec3::X, Vec3::Z, GizmoHandle::MoveXZ),
+                    (Vec3::Y, Vec3::Z, GizmoHandle::MoveYZ),
+                ] {
+                    if let Some((px, py, _)) = self.project_to_ndc(c + (u + v) * pmid, aspect) {
+                        let d = ((ndc_x - px).powi(2) + (ndc_y - py).powi(2)).sqrt();
+                        consider(ph, d, 0.064);
+                    }
+                }
+                // Fallback: inner move shafts
+                for (dir, mh) in [
+                    (Vec3::X, GizmoHandle::MoveX),
+                    (Vec3::Y, GizmoHandle::MoveY),
+                    (Vec3::Z, GizmoHandle::MoveZ),
+                ] {
+                    if let Some((ex, ey, _)) = self.project_to_ndc(c + dir * (len * 1.16), aspect) {
+                        let d = point_to_segment_dist_2d(ndc_x, ndc_y, cx, cy, ex, ey);
+                        consider(mh, d, 0.080);
+                    }
+                }
+            }
+            _ => {}
+        }
+
         best.map(|b| b.0)
     }
 
@@ -1344,42 +1624,212 @@ pub extern "C" fn forgemesh_viewport_touch(
         return 0;
     }
 
-    // 1. Axis-Constrained & Free Transform Tools (Move / Rotate / Scale)
-    if matches!(tool.as_str(), "move" | "rotate" | "scale") {
+    // 0b. Clean Tap Release (phase == 3): Select object/helper or tap empty viewport space to UNSELECT
+    if phase == 3 {
+        if mode == "object" || mode == "animate" {
+            if let Some(hid) = app.pick_helper_object_ndc(ndc_x, ndc_y, aspect) {
+                app.scene.select_single(hid);
+                app.clear_sub_selection();
+                app.gizmo_axis_lock = None;
+                app.rebuild_buffers();
+                return 1;
+            }
+            if let Some((hit_id, _, _, _)) = app.raycast_scene_face(orig, dir) {
+                app.scene.select_single(hit_id);
+                app.clear_sub_selection();
+                app.gizmo_axis_lock = None;
+                app.rebuild_buffers();
+                return 1;
+            }
+            if app.scene.selected_id.is_some() || !app.scene.selected_ids.is_empty() {
+                app.scene.clear_selection();
+                app.clear_sub_selection();
+                app.gizmo_axis_lock = None;
+                app.rebuild_buffers();
+                return 1;
+            }
+            return 0;
+        }
+        if mode == "edit" {
+            let hit_any = match app.sub_select_mode.as_str() {
+                "vert" => app.pick_closest_vertex_ndc(ndc_x, ndc_y, aspect).is_some(),
+                "edge" => app.pick_closest_edge_ndc(ndc_x, ndc_y, aspect).is_some(),
+                _ => app.raycast_scene_face(orig, dir).is_some(),
+            };
+            if !hit_any && (!app.selected_verts.is_empty() || !app.selected_faces.is_empty()) {
+                app.clear_sub_selection();
+                app.gizmo_axis_lock = None;
+                app.rebuild_buffers();
+                return 1;
+            }
+            return 0;
+        }
+        if mode == "rig" {
+            if app.selected_bone.is_some() {
+                app.selected_bone = None;
+                app.gizmo_axis_lock = None;
+                app.rebuild_buffers();
+                return 1;
+            }
+            return 0;
+        }
+        return 0;
+    }
+
+    // 1. Axis-Constrained, Planar, Ring & Unified Transform Tools (Gizmo / Move / Rotate / Scale)
+    if matches!(tool.as_str(), "move" | "rotate" | "scale" | "gizmo") {
         if phase == 0 {
-            if let Some(axis) = app.hit_test_gizmo_axis(ndc_x, ndc_y, aspect) {
-                app.gizmo_axis_lock = Some(axis);
-                app.scene.push_undo(format!("Transform {} axis", tool));
+            app.last_touch_ndc = Some((ndc_x, ndc_y));
+            if let Some(handle) = app.hit_test_gizmo_handle(ndc_x, ndc_y, aspect) {
+                app.gizmo_axis_lock = Some(handle);
+                app.scene.push_undo(format!("Transform {} handle", tool));
                 app.rebuild_buffers();
                 return 1;
             }
             let helper_hit = app.pick_helper_object_ndc(ndc_x, ndc_y, aspect);
             if helper_hit.is_some() && app.scene.selected_id == helper_hit {
-                app.gizmo_axis_lock = None;
+                app.gizmo_axis_lock = Some(match tool.as_str() {
+                    "rotate" => GizmoHandle::RotateView,
+                    "scale" => GizmoHandle::ScaleUniform,
+                    _ => GizmoHandle::MoveFree,
+                });
                 app.scene.push_undo(format!("Transform {}", tool));
+                app.rebuild_buffers();
                 return 1;
             }
             if let Some((hit_id, _, _, _)) = app.raycast_scene_face(orig, dir) {
                 if app.scene.selected_id == Some(hit_id) {
-                    app.gizmo_axis_lock = None;
+                    app.gizmo_axis_lock = Some(match tool.as_str() {
+                        "rotate" => GizmoHandle::RotateView,
+                        "scale" => GizmoHandle::ScaleUniform,
+                        _ => GizmoHandle::MoveFree,
+                    });
                     app.scene.push_undo(format!("Transform {}", tool));
+                    app.rebuild_buffers();
                     return 1;
                 }
             }
             return 0;
         }
         if phase == 1 {
+            let prev_ndc = app.last_touch_ndc.unwrap_or((ndc_x, ndc_y));
+            app.last_touch_ndc = Some((ndc_x, ndc_y));
+            let d_ndc_x = ndc_x - prev_ndc.0;
+            let d_ndc_y = ndc_y - prev_ndc.1;
+
             let eye = app.camera.eye();
             let fwd = (app.camera.target - eye).normalize();
             let right = fwd.cross(Vec3::Y).normalize();
             let up = right.cross(fwd).normalize();
-            let world_drag = right * (dx_px * 0.0055) + up * (-dy_px * 0.0055);
-            let axis_lock = app.gizmo_axis_lock;
-            let constrained_delta = match axis_lock {
-                Some(0) => Vec3::new(world_drag.dot(Vec3::X), 0.0, 0.0),
-                Some(1) => Vec3::new(0.0, world_drag.dot(Vec3::Y), 0.0),
-                Some(2) => Vec3::new(0.0, 0.0, world_drag.dot(Vec3::Z)),
-                _ => world_drag,
+            let dist_scale = (app.camera.distance * 0.00125).clamp(0.0022, 0.018);
+            let world_drag = right * (dx_px * dist_scale) + up * (-dy_px * dist_scale);
+            let origin_c = app.gizmo_origin(None).unwrap_or(Vec3::ZERO);
+            let handle = app.gizmo_axis_lock.unwrap_or(match tool.as_str() {
+                "rotate" => GizmoHandle::RotateView,
+                "scale" => GizmoHandle::ScaleUniform,
+                _ => GizmoHandle::MoveFree,
+            });
+
+            // Helper: 1:1 screen-space projected axis scalar
+            let axis_drag_amount = |axis: Vec3| -> f32 {
+                if let (Some((cx, cy, _)), Some((ex, ey, _))) = (
+                    app.project_to_ndc(origin_c, aspect),
+                    app.project_to_ndc(origin_c + axis * app.gizmo_len(), aspect),
+                ) {
+                    let sx = ex - cx;
+                    let sy = ey - cy;
+                    let slen2 = sx * sx + sy * sy;
+                    if slen2 > 1e-5 {
+                        let proj = (d_ndc_x * sx + d_ndc_y * sy) / slen2;
+                        return (proj * app.gizmo_len()).clamp(-2.5, 2.5);
+                    }
+                }
+                world_drag.dot(axis)
+            };
+
+            // Helper: ray-plane intersection delta for 2-axis planar handles & free move
+            let plane_drag_delta = |normal: Vec3| -> Vec3 {
+                let (o0, d0) = app.screen_ray(prev_ndc.0, prev_ndc.1, aspect);
+                let (o1, d1) = app.screen_ray(ndc_x, ndc_y, aspect);
+                let den0 = d0.dot(normal);
+                let den1 = d1.dot(normal);
+                if den0.abs() > 0.08 && den1.abs() > 0.08 {
+                    let t0 = (origin_c - o0).dot(normal) / den0;
+                    let t1 = (origin_c - o1).dot(normal) / den1;
+                    if t0 > 0.05 && t1 > 0.05 && t0 < 200.0 && t1 < 200.0 {
+                        let delta = (o1 + d1 * t1) - (o0 + d0 * t0);
+                        let m = delta.length();
+                        if m < 2.5 {
+                            return delta;
+                        }
+                    }
+                }
+                world_drag - normal * world_drag.dot(normal)
+            };
+
+            // Helper: angular delta around projected gizmo center for Rotate rings
+            let ring_angle_deg = |axis: Vec3| -> f32 {
+                if let Some((cx, cy, _)) = app.project_to_ndc(origin_c, aspect) {
+                    let a0 = (prev_ndc.1 - cy).atan2((prev_ndc.0 - cx) * aspect);
+                    let a1 = (ndc_y - cy).atan2((ndc_x - cx) * aspect);
+                    let mut da = a1 - a0;
+                    if da > std::f32::consts::PI { da -= std::f32::consts::TAU; }
+                    if da < -std::f32::consts::PI { da += std::f32::consts::TAU; }
+                    let sign = if axis.dot(fwd) > 0.0 { -1.0 } else { 1.0 };
+                    return (da.to_degrees() * sign).clamp(-45.0, 45.0);
+                }
+                (dx_px - dy_px) * 0.45
+            };
+
+            let move_delta: Option<Vec3> = match handle {
+                GizmoHandle::MoveX => Some(Vec3::X * axis_drag_amount(Vec3::X)),
+                GizmoHandle::MoveY => Some(Vec3::Y * axis_drag_amount(Vec3::Y)),
+                GizmoHandle::MoveZ => Some(Vec3::Z * axis_drag_amount(Vec3::Z)),
+                GizmoHandle::MoveXY => Some(plane_drag_delta(Vec3::Z)),
+                GizmoHandle::MoveXZ => Some(plane_drag_delta(Vec3::Y)),
+                GizmoHandle::MoveYZ => Some(plane_drag_delta(Vec3::X)),
+                GizmoHandle::MoveFree => Some(plane_drag_delta(fwd)),
+                _ => None,
+            };
+
+            let scale_factors: Option<Vec3> = match handle {
+                GizmoHandle::ScaleX => {
+                    let f = (1.0 + axis_drag_amount(Vec3::X) * 0.65).clamp(0.25, 4.0);
+                    Some(Vec3::new(f, 1.0, 1.0))
+                }
+                GizmoHandle::ScaleY => {
+                    let f = (1.0 + axis_drag_amount(Vec3::Y) * 0.65).clamp(0.25, 4.0);
+                    Some(Vec3::new(1.0, f, 1.0))
+                }
+                GizmoHandle::ScaleZ => {
+                    let f = (1.0 + axis_drag_amount(Vec3::Z) * 0.65).clamp(0.25, 4.0);
+                    Some(Vec3::new(1.0, 1.0, f))
+                }
+                GizmoHandle::ScaleXY => {
+                    let f = (1.0 + (dx_px - dy_px) * 0.0045).clamp(0.25, 4.0);
+                    Some(Vec3::new(f, f, 1.0))
+                }
+                GizmoHandle::ScaleXZ => {
+                    let f = (1.0 + (dx_px - dy_px) * 0.0045).clamp(0.25, 4.0);
+                    Some(Vec3::new(f, 1.0, f))
+                }
+                GizmoHandle::ScaleYZ => {
+                    let f = (1.0 + (dx_px - dy_px) * 0.0045).clamp(0.25, 4.0);
+                    Some(Vec3::new(1.0, f, f))
+                }
+                GizmoHandle::ScaleUniform => {
+                    let f = (1.0 + (dx_px - dy_px) * 0.0045).clamp(0.25, 4.0);
+                    Some(Vec3::new(f, f, f))
+                }
+                _ => None,
+            };
+
+            let rot_delta_deg: Option<Vec3> = match handle {
+                GizmoHandle::RotateX => Some(Vec3::new(ring_angle_deg(Vec3::X), 0.0, 0.0)),
+                GizmoHandle::RotateY => Some(Vec3::new(0.0, ring_angle_deg(Vec3::Y), 0.0)),
+                GizmoHandle::RotateZ => Some(Vec3::new(0.0, 0.0, ring_angle_deg(Vec3::Z))),
+                GizmoHandle::RotateView => Some(Vec3::new(dy_px * 0.45, dx_px * 0.45, 0.0)),
+                _ => None,
             };
 
             if mode == "edit" && (!app.selected_verts.is_empty() || !app.selected_faces.is_empty()) {
@@ -1394,36 +1844,26 @@ pub extern "C" fn forgemesh_viewport_touch(
                     }
                 }
                 if let Some(obj) = app.scene.selected_mut() {
-                    match tool.as_str() {
-                        "move" => {
+                    if let Some(md) = move_delta {
+                        for &vi in &target_verts {
+                            if let Some(v) = obj.mesh.vertices.get_mut(vi) {
+                                *v += md;
+                            }
+                        }
+                    } else if let Some(sf) = scale_factors {
+                        let mut center = Vec3::ZERO;
+                        for &vi in &target_verts {
+                            if let Some(&v) = obj.mesh.vertices.get(vi) { center += v; }
+                        }
+                        if !target_verts.is_empty() {
+                            center = center * (1.0 / target_verts.len() as f32);
                             for &vi in &target_verts {
                                 if let Some(v) = obj.mesh.vertices.get_mut(vi) {
-                                    *v += constrained_delta;
+                                    let d = *v - center;
+                                    *v = center + Vec3::new(d.x * sf.x, d.y * sf.y, d.z * sf.z);
                                 }
                             }
                         }
-                        "scale" => {
-                            let mut center = Vec3::ZERO;
-                            for &vi in &target_verts {
-                                if let Some(&v) = obj.mesh.vertices.get(vi) { center += v; }
-                            }
-                            if !target_verts.is_empty() {
-                                center = center * (1.0 / target_verts.len() as f32);
-                                let f = (1.0 + (dx_px - dy_px) * 0.004).clamp(0.2, 5.0);
-                                for &vi in &target_verts {
-                                    if let Some(v) = obj.mesh.vertices.get_mut(vi) {
-                                        let d = *v - center;
-                                        *v = center + match axis_lock {
-                                            Some(0) => Vec3::new(d.x * f, d.y, d.z),
-                                            Some(1) => Vec3::new(d.x, d.y * f, d.z),
-                                            Some(2) => Vec3::new(d.x, d.y, d.z * f),
-                                            _ => d * f,
-                                        };
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
                     }
                 }
                 app.rebuild_buffers();
@@ -1435,24 +1875,11 @@ pub extern "C" fn forgemesh_viewport_touch(
                 if let Some(obj) = app.scene.selected_mut() {
                     if !obj.skeleton.bones.is_empty() {
                         let bi = bi_opt.unwrap_or(0).min(obj.skeleton.bones.len() - 1);
-                        match tool.as_str() {
-                            "move" => {
-                                obj.skeleton.bones[bi].rest_tail += constrained_delta;
-                                obj.skeleton.auto_weight_mesh(&mut obj.mesh);
-                            }
-                            "rotate" => {
-                                let deg = (dx_px - dy_px) * 0.55;
-                                match axis_lock {
-                                    Some(0) => obj.skeleton.bones[bi].local_rotation_deg.x += deg,
-                                    Some(1) => obj.skeleton.bones[bi].local_rotation_deg.y += deg,
-                                    Some(2) => obj.skeleton.bones[bi].local_rotation_deg.z += deg,
-                                    _ => {
-                                        obj.skeleton.bones[bi].local_rotation_deg.z += dx_px * 0.50;
-                                        obj.skeleton.bones[bi].local_rotation_deg.x += dy_px * 0.50;
-                                    }
-                                }
-                            }
-                            _ => {}
+                        if let Some(md) = move_delta {
+                            obj.skeleton.bones[bi].rest_tail += md;
+                            obj.skeleton.auto_weight_mesh(&mut obj.mesh);
+                        } else if let Some(rd) = rot_delta_deg {
+                            obj.skeleton.bones[bi].local_rotation_deg += rd;
                         }
                         app.rebuild_buffers();
                         return 1;
@@ -1464,30 +1891,16 @@ pub extern "C" fn forgemesh_viewport_touch(
             if !sel_ids.is_empty() {
                 for obj in &mut app.scene.objects {
                     if !sel_ids.contains(&obj.id) { continue; }
-                    match tool.as_str() {
-                        "move" => obj.transform.position += constrained_delta,
-                        "rotate" => {
-                            let deg = (dx_px - dy_px) * 0.45;
-                            match axis_lock {
-                                Some(0) => obj.transform.rotation_deg.x += deg,
-                                Some(1) => obj.transform.rotation_deg.y += deg,
-                                Some(2) => obj.transform.rotation_deg.z += deg,
-                                _ => {
-                                    obj.transform.rotation_deg.y += dx_px * 0.45;
-                                    obj.transform.rotation_deg.x += dy_px * 0.45;
-                                }
-                            }
-                        }
-                        "scale" => {
-                            let f = (1.0 + (dx_px - dy_px) * 0.004).clamp(0.2, 5.0);
-                            match axis_lock {
-                                Some(0) => obj.transform.scale.x *= f,
-                                Some(1) => obj.transform.scale.y *= f,
-                                Some(2) => obj.transform.scale.z *= f,
-                                _ => obj.transform.scale = obj.transform.scale * f,
-                            }
-                        }
-                        _ => {}
+                    if let Some(md) = move_delta {
+                        obj.transform.position += md;
+                    } else if let Some(rd) = rot_delta_deg {
+                        obj.transform.rotation_deg += rd;
+                    } else if let Some(sf) = scale_factors {
+                        obj.transform.scale = Vec3::new(
+                            (obj.transform.scale.x * sf.x).clamp(0.01, 200.0),
+                            (obj.transform.scale.y * sf.y).clamp(0.01, 200.0),
+                            (obj.transform.scale.z * sf.z).clamp(0.01, 200.0),
+                        );
                     }
                 }
                 app.rebuild_buffers();
@@ -1496,6 +1909,7 @@ pub extern "C" fn forgemesh_viewport_touch(
         }
         if phase == 2 {
             app.gizmo_axis_lock = None;
+            app.last_touch_ndc = None;
             app.auto_key_selected_if_enabled();
             app.rebuild_buffers();
             return 1;
@@ -2328,12 +2742,13 @@ pub unsafe extern "C" fn forgemesh_dispatch_action(action_id: *const c_char) -> 
         }
 
         // Sticky Interactive Tools
-        "select" | "move" | "rotate" | "scale"
+        "select" | "gizmo" | "move" | "rotate" | "scale"
         | "brush_clay" | "brush_inflate" | "brush_grab" | "brush_smooth" | "brush_flatten" | "brush_crease"
         | "voxel_add" | "voxel_remove" => {
             app.active_tool = id.to_string(); app.knife_strokes.clear();
             Ok(format!("Tool: {}", id.replace('_', " ")))
         }
+        "deselect" | "clear_selection" => { app.scene.clear_selection(); app.clear_sub_selection(); app.gizmo_axis_lock = None; Ok("Deselected".into()) }
         "toggle_sym_x" => { app.symmetry_x = !app.symmetry_x; Ok(if app.symmetry_x { "Symmetry X: ON".into() } else { "Symmetry X: OFF".into() }) }
         "brush_size_up" => { app.brush_radius = (app.brush_radius + 0.14).min(1.8); Ok(format!("Brush Radius: {:.2}", app.brush_radius)) }
         "brush_size_down" => { app.brush_radius = (app.brush_radius - 0.14).max(0.15); Ok(format!("Brush Radius: {:.2}", app.brush_radius)) }
@@ -3484,12 +3899,12 @@ pub extern "C" fn forgemesh_dock_tools_json() -> *mut c_char {
     let app = state().lock().unwrap();
     let tools: &[(&str, &str)] = match app.workspace_mode.as_str() {
         "object" => &[
-            ("select", "Select"), ("move", "Move"), ("rotate", "Rotate"), ("scale", "Scale"),
+            ("select", "Select"), ("gizmo", "Gizmo"), ("move", "Move"), ("rotate", "Rotate"), ("scale", "Scale"),
             ("knife", "Knife"), ("duplicate", "Dup"), ("join_all", "Join"), ("toggle_shade", "Shade"), ("delete_obj", "Delete"),
         ],
         "edit" => &[
             ("sub_vert", "Vert"), ("sub_edge", "Edge"), ("sub_face", "Face"), ("select_all", "All"),
-            ("move", "Move"), ("scale", "Scale"), ("knife", "Knife"),
+            ("gizmo", "Gizmo"), ("move", "Move"), ("scale", "Scale"), ("knife", "Knife"),
             ("extrude", "Extrude"), ("inset", "Inset"), ("bevel", "Bevel"), ("loop_cut", "LoopCut"),
             ("subdivide", "Subdiv"), ("poke", "Poke"), ("triangulate", "Triang"), ("smooth", "Smooth"),
             ("deform_twist", "Twist"), ("deform_taper", "Taper"), ("deform_bend", "Bend"),
@@ -3508,7 +3923,7 @@ pub extern "C" fn forgemesh_dock_tools_json() -> *mut c_char {
             ("paint_red", "Crimson"), ("paint_teal", "Teal"), ("paint_gold", "Gold"), ("paint_fill", "Fill"),
         ],
         "animate" => &[
-            ("select", "Select"), ("move", "Move"), ("rotate", "Rotate"), ("scale", "Scale"),
+            ("select", "Select"), ("gizmo", "Gizmo"), ("move", "Move"), ("rotate", "Rotate"), ("scale", "Scale"),
             ("duplicate", "Dup"), ("toggle_shade", "Shade"), ("delete_obj", "Delete"),
         ],
         "rig" => &[
@@ -3621,7 +4036,7 @@ pub extern "C" fn forgemesh_wgpu_render_frame(dt_sec: f32) -> i32 {
     };
 
     let aspect = host.aspect();
-    let (vp, eye, shading_mode, wire_ov, show_grid, env_preset, env_params, l_pos, l_col, comp_a, comp_b, needs_upload, gen, mesh_b, wire_b, sel_b, pts_b, gz_b, atlas_b, atlas_w, atlas_h) = {
+    let (vp, eye, shading_mode, wire_ov, show_grid, env_preset, env_params, l_pos, l_col, comp_a, comp_b, needs_upload, gen, mesh_b, wire_b, sel_b, pts_b, gz_b, gz_solid_b, atlas_b, atlas_w, atlas_h) = {
         let mut app = state().lock().unwrap();
         app.step_tweens(dt_sec);
         if app.scene.vfx.playing {
@@ -3672,6 +4087,15 @@ pub extern "C" fn forgemesh_wgpu_render_frame(dt_sec: f32) -> i32 {
         }
         let s_grid = app.scene.render_settings.show_grid;
         let ep = l.env_preset as u32;
+        // Keep 3D solid gizmo crisp & constant screen-size while zooming or rotating camera (for view trackball)
+        if matches!(app.active_tool.as_str(), "move" | "rotate" | "scale" | "gizmo") && app.scene.selected().is_some() {
+            let dist_diff = (app.camera.distance - app.last_gizmo_cam_dist).abs();
+            if dist_diff > (app.last_gizmo_cam_dist * 0.03).max(0.05) || app.active_tool == "rotate" {
+                let t = if app.anim_playing || app.anim_time > 0.0001 { Some(app.anim_time) } else { None };
+                app.rebuild_gizmo_solid_buf(t);
+                app.scene_generation = app.scene_generation.wrapping_add(1);
+            }
+        }
         let needs = host.renderer.last_generation != app.scene_generation;
         if needs {
             (
@@ -3679,7 +4103,7 @@ pub extern "C" fn forgemesh_wgpu_render_frame(dt_sec: f32) -> i32 {
                 s_grid, ep, env_p, l_pos, l_col, comp_a_v, comp_b_v, true, app.scene_generation,
                 app.last_vertex_buf.clone(), app.last_wire_buf.clone(),
                 app.last_sel_overlay_buf.clone(), app.last_edit_points_buf.clone(),
-                app.last_gizmo_buf.clone(),
+                app.last_gizmo_buf.clone(), app.last_gizmo_solid_buf.clone(),
                 app.last_atlas_rgba.clone(),
                 app.last_atlas_w,
                 app.last_atlas_h,
@@ -3688,16 +4112,173 @@ pub extern "C" fn forgemesh_wgpu_render_frame(dt_sec: f32) -> i32 {
             (
                 vp_m, [eye_v.x, eye_v.y, eye_v.z], app.shading_mode, app.wireframe_overlay,
                 s_grid, ep, env_p, l_pos, l_col, comp_a_v, comp_b_v, false, app.scene_generation,
-                Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+                Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
                 Vec::new(), 0u32, 0u32,
             )
         }
     };
 
     if needs_upload {
-        host.upload_geometry(gen, &mesh_b, &wire_b, &sel_b, &pts_b, &gz_b, &atlas_b, atlas_w, atlas_h);
+        host.upload_geometry(gen, &mesh_b, &wire_b, &sel_b, &pts_b, &gz_b, &gz_solid_b, &atlas_b, atlas_w, atlas_h);
     }
     host.render(vp, eye, shading_mode, wire_ov, show_grid, env_preset, env_params, l_pos, l_col, comp_a, comp_b)
+}
+
+// ========================== 3D SOLID GIZMO GEOMETRY BUILDERS ==========================
+
+#[inline]
+fn push_gizmo_vert(buf: &mut Vec<f32>, p: Vec3, n: Vec3, rgba: [f32; 4]) {
+    buf.extend_from_slice(&[p.x, p.y, p.z, n.x, n.y, n.z, rgba[0], rgba[1], rgba[2], rgba[3]]);
+}
+
+#[inline]
+fn push_gizmo_tri(buf: &mut Vec<f32>, a: Vec3, b: Vec3, c: Vec3, n: Vec3, rgba: [f32; 4]) {
+    push_gizmo_vert(buf, a, n, rgba);
+    push_gizmo_vert(buf, b, n, rgba);
+    push_gizmo_vert(buf, c, n, rgba);
+}
+
+fn gizmo_basis(axis: Vec3) -> (Vec3, Vec3, Vec3) {
+    let d = axis.normalize();
+    let ref_v = if d.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+    let u = d.cross(ref_v).normalize();
+    let v = d.cross(u).normalize();
+    (d, u, v)
+}
+
+fn push_gizmo_cylinder(buf: &mut Vec<f32>, p0: Vec3, p1: Vec3, radius: f32, segs: usize, rgba: [f32; 4]) {
+    let delta = p1 - p0;
+    if delta.length() < 1e-5 { return; }
+    let (_, u, v) = gizmo_basis(delta);
+    for i in 0..segs {
+        let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
+        let a1 = ((i + 1) as f32 / segs as f32) * std::f32::consts::TAU;
+        let n0 = (u * a0.cos() + v * a0.sin()).normalize();
+        let n1 = (u * a1.cos() + v * a1.sin()).normalize();
+        let b0 = p0 + n0 * radius;
+        let b1 = p0 + n1 * radius;
+        let t0 = p1 + n0 * radius;
+        let t1 = p1 + n1 * radius;
+        push_gizmo_vert(buf, b0, n0, rgba);
+        push_gizmo_vert(buf, b1, n1, rgba);
+        push_gizmo_vert(buf, t1, n1, rgba);
+        push_gizmo_vert(buf, b0, n0, rgba);
+        push_gizmo_vert(buf, t1, n1, rgba);
+        push_gizmo_vert(buf, t0, n0, rgba);
+    }
+}
+
+fn push_gizmo_cone(buf: &mut Vec<f32>, base: Vec3, tip: Vec3, radius: f32, segs: usize, rgba: [f32; 4]) {
+    let axis = tip - base;
+    let h = axis.length();
+    if h < 1e-5 { return; }
+    let (d, u, v) = gizmo_basis(axis);
+    let slope = radius / h;
+    for i in 0..segs {
+        let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
+        let a1 = ((i + 1) as f32 / segs as f32) * std::f32::consts::TAU;
+        let r0 = u * a0.cos() + v * a0.sin();
+        let r1 = u * a1.cos() + v * a1.sin();
+        let n0 = (r0 + d * slope).normalize();
+        let n1 = (r1 + d * slope).normalize();
+        let n_tip = ((r0 + r1) * 0.5 + d * slope).normalize();
+        let p0 = base + r0 * radius;
+        let p1 = base + r1 * radius;
+        // Conical side
+        push_gizmo_vert(buf, p0, n0, rgba);
+        push_gizmo_vert(buf, p1, n1, rgba);
+        push_gizmo_vert(buf, tip, n_tip, rgba);
+        // Closed base cap
+        push_gizmo_tri(buf, base, p1, p0, -d, rgba);
+    }
+}
+
+fn push_gizmo_box(buf: &mut Vec<f32>, c: Vec3, hs: f32, rgba: [f32; 4]) {
+    let faces: [(Vec3, Vec3, Vec3); 6] = [
+        (Vec3::X, Vec3::Y, Vec3::Z),
+        (-Vec3::X, Vec3::Z, Vec3::Y),
+        (Vec3::Y, Vec3::Z, Vec3::X),
+        (-Vec3::Y, Vec3::X, Vec3::Z),
+        (Vec3::Z, Vec3::X, Vec3::Y),
+        (-Vec3::Z, Vec3::Y, Vec3::X),
+    ];
+    for (n, u, v) in faces {
+        let fc = c + n * hs;
+        let p00 = fc - u * hs - v * hs;
+        let p10 = fc + u * hs - v * hs;
+        let p11 = fc + u * hs + v * hs;
+        let p01 = fc - u * hs + v * hs;
+        push_gizmo_tri(buf, p00, p10, p11, n, rgba);
+        push_gizmo_tri(buf, p00, p11, p01, n, rgba);
+    }
+}
+
+fn push_gizmo_sphere(buf: &mut Vec<f32>, c: Vec3, r: f32, rgba: [f32; 4]) {
+    let rings = 8usize;
+    let sectors = 14usize;
+    for i in 0..rings {
+        let phi0 = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i as f32 / rings as f32);
+        let phi1 = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * ((i + 1) as f32 / rings as f32);
+        for j in 0..sectors {
+            let th0 = std::f32::consts::TAU * (j as f32 / sectors as f32);
+            let th1 = std::f32::consts::TAU * ((j + 1) as f32 / sectors as f32);
+            let n00 = Vec3::new(phi0.cos() * th0.cos(), phi0.sin(), phi0.cos() * th0.sin());
+            let n10 = Vec3::new(phi0.cos() * th1.cos(), phi0.sin(), phi0.cos() * th1.sin());
+            let n11 = Vec3::new(phi1.cos() * th1.cos(), phi1.sin(), phi1.cos() * th1.sin());
+            let n01 = Vec3::new(phi1.cos() * th0.cos(), phi1.sin(), phi1.cos() * th0.sin());
+            push_gizmo_vert(buf, c + n00 * r, n00, rgba);
+            push_gizmo_vert(buf, c + n10 * r, n10, rgba);
+            push_gizmo_vert(buf, c + n11 * r, n11, rgba);
+            push_gizmo_vert(buf, c + n00 * r, n00, rgba);
+            push_gizmo_vert(buf, c + n11 * r, n11, rgba);
+            push_gizmo_vert(buf, c + n01 * r, n01, rgba);
+        }
+    }
+}
+
+fn push_gizmo_torus(
+    buf: &mut Vec<f32>,
+    c: Vec3,
+    axis: Vec3,
+    major_r: f32,
+    minor_r: f32,
+    major_segs: usize,
+    minor_segs: usize,
+    rgba: [f32; 4],
+) {
+    let (d, u, v) = gizmo_basis(axis);
+    for i in 0..major_segs {
+        let a0 = (i as f32 / major_segs as f32) * std::f32::consts::TAU;
+        let a1 = ((i + 1) as f32 / major_segs as f32) * std::f32::consts::TAU;
+        let rad0 = u * a0.cos() + v * a0.sin();
+        let rad1 = u * a1.cos() + v * a1.sin();
+        let rc0 = c + rad0 * major_r;
+        let rc1 = c + rad1 * major_r;
+        for j in 0..minor_segs {
+            let b0 = (j as f32 / minor_segs as f32) * std::f32::consts::TAU;
+            let b1 = ((j + 1) as f32 / minor_segs as f32) * std::f32::consts::TAU;
+            let n00 = (rad0 * b0.cos() + d * b0.sin()).normalize();
+            let n01 = (rad0 * b1.cos() + d * b1.sin()).normalize();
+            let n10 = (rad1 * b0.cos() + d * b0.sin()).normalize();
+            let n11 = (rad1 * b1.cos() + d * b1.sin()).normalize();
+            push_gizmo_vert(buf, rc0 + n00 * minor_r, n00, rgba);
+            push_gizmo_vert(buf, rc1 + n10 * minor_r, n10, rgba);
+            push_gizmo_vert(buf, rc1 + n11 * minor_r, n11, rgba);
+            push_gizmo_vert(buf, rc0 + n00 * minor_r, n00, rgba);
+            push_gizmo_vert(buf, rc1 + n11 * minor_r, n11, rgba);
+            push_gizmo_vert(buf, rc0 + n01 * minor_r, n01, rgba);
+        }
+    }
+}
+
+fn push_gizmo_plane_quad(buf: &mut Vec<f32>, c: Vec3, u: Vec3, v: Vec3, d0: f32, d1: f32, rgba: [f32; 4]) {
+    let n = u.cross(v).normalize();
+    let p00 = c + u * d0 + v * d0;
+    let p10 = c + u * d1 + v * d0;
+    let p11 = c + u * d1 + v * d1;
+    let p01 = c + u * d0 + v * d1;
+    push_gizmo_tri(buf, p00, p10, p11, n, rgba);
+    push_gizmo_tri(buf, p00, p11, p01, n, rgba);
 }
 
 #[cfg(test)]
