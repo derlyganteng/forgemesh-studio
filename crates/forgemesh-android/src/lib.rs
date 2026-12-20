@@ -81,6 +81,9 @@ pub(crate) struct AppState {
     gizmo_axis_lock: Option<GizmoHandle>,
     last_touch_ndc: Option<(f32, f32)>,
     last_gizmo_cam_dist: f32,
+    last_gizmo_cam_yaw: f32,
+    last_gizmo_cam_pitch: f32,
+    gizmo_generation: u64,
     paint_color: Color,
     brush_radius: f32,
     symmetry_x: bool,
@@ -147,6 +150,9 @@ pub(crate) fn state() -> &'static Mutex<AppState> {
             gizmo_axis_lock: None,
             last_touch_ndc: None,
             last_gizmo_cam_dist: 4.8,
+            last_gizmo_cam_yaw: 38.0,
+            last_gizmo_cam_pitch: 26.0,
+            gizmo_generation: 0,
             paint_color: Color::rgb(0.92, 0.94, 0.96),
             brush_radius: 0.48,
             symmetry_x: true,
@@ -973,23 +979,25 @@ impl AppState {
             return;
         };
 
+        self.last_gizmo_cam_yaw = self.camera.yaw_deg;
+        self.last_gizmo_cam_pitch = self.camera.pitch_deg;
         let len = self.gizmo_len();
         let lock = self.gizmo_axis_lock;
-        let gold: [f32; 4] = [1.0, 0.90, 0.22, 1.0];
+        let gold: [f32; 4] = [1.0, 0.90, 0.22, 0.94];
         let col_for = |handle: GizmoHandle, base: [f32; 4]| -> [f32; 4] {
             if lock == Some(handle) {
-                [gold[0], gold[1], gold[2], base[3].max(0.92)]
+                [gold[0], gold[1], gold[2], (base[3] + 0.26).min(0.95)]
             } else if lock.is_some() {
-                [base[0] * 0.62, base[1] * 0.62, base[2] * 0.62, base[3] * 0.72]
+                [base[0] * 0.68, base[1] * 0.68, base[2] * 0.68, base[3] * 0.62]
             } else {
                 base
             }
         };
 
-        let red = [0.96, 0.26, 0.30, 1.0];
-        let green = [0.24, 0.90, 0.44, 1.0];
-        let blue = [0.26, 0.58, 0.98, 1.0];
-        let white = [0.93, 0.95, 0.98, 1.0];
+        let red = [0.96, 0.28, 0.32, 0.72];
+        let green = [0.26, 0.90, 0.46, 0.72];
+        let blue = [0.28, 0.60, 0.98, 0.72];
+        let white = [0.93, 0.95, 0.98, 0.74];
 
         let eye = self.camera.eye();
         let cam_fwd = (self.camera.target - eye).normalize();
@@ -1001,9 +1009,9 @@ impl AppState {
                 // 3 Planar Move Handles (XY=blue, XZ=green, YZ=red)
                 let p0 = len * 0.24;
                 let p1 = len * 0.48;
-                push_gizmo_plane_quad(&mut solid, c, Vec3::X, Vec3::Y, p0, p1, col_for(GizmoHandle::MoveXY, [0.26, 0.58, 0.98, 0.62]));
-                push_gizmo_plane_quad(&mut solid, c, Vec3::X, Vec3::Z, p0, p1, col_for(GizmoHandle::MoveXZ, [0.24, 0.90, 0.44, 0.62]));
-                push_gizmo_plane_quad(&mut solid, c, Vec3::Y, Vec3::Z, p0, p1, col_for(GizmoHandle::MoveYZ, [0.96, 0.26, 0.30, 0.62]));
+                push_gizmo_plane_quad(&mut solid, c, Vec3::X, Vec3::Y, p0, p1, col_for(GizmoHandle::MoveXY, [0.26, 0.58, 0.98, 0.38]));
+                push_gizmo_plane_quad(&mut solid, c, Vec3::X, Vec3::Z, p0, p1, col_for(GizmoHandle::MoveXZ, [0.24, 0.90, 0.44, 0.38]));
+                push_gizmo_plane_quad(&mut solid, c, Vec3::Y, Vec3::Z, p0, p1, col_for(GizmoHandle::MoveYZ, [0.96, 0.26, 0.30, 0.38]));
                 // Thick cylindrical shafts + solid 3D Cone tips
                 for (dir, base_col, h) in [
                     (Vec3::X, red, GizmoHandle::MoveX),
@@ -1034,16 +1042,16 @@ impl AppState {
                     len * 0.018,
                     40,
                     8,
-                    col_for(GizmoHandle::RotateView, [0.88, 0.90, 0.96, 0.88]),
+                    col_for(GizmoHandle::RotateView, [0.88, 0.90, 0.96, 0.60]),
                 );
             }
             "scale" => {
                 push_gizmo_box(&mut solid, c, len * 0.095, col_for(GizmoHandle::ScaleUniform, white));
                 let p0 = len * 0.24;
                 let p1 = len * 0.45;
-                push_gizmo_plane_quad(&mut solid, c, Vec3::X, Vec3::Y, p0, p1, col_for(GizmoHandle::ScaleXY, [0.26, 0.58, 0.98, 0.58]));
-                push_gizmo_plane_quad(&mut solid, c, Vec3::X, Vec3::Z, p0, p1, col_for(GizmoHandle::ScaleXZ, [0.24, 0.90, 0.44, 0.58]));
-                push_gizmo_plane_quad(&mut solid, c, Vec3::Y, Vec3::Z, p0, p1, col_for(GizmoHandle::ScaleYZ, [0.96, 0.26, 0.30, 0.58]));
+                push_gizmo_plane_quad(&mut solid, c, Vec3::X, Vec3::Y, p0, p1, col_for(GizmoHandle::ScaleXY, [0.26, 0.58, 0.98, 0.38]));
+                push_gizmo_plane_quad(&mut solid, c, Vec3::X, Vec3::Z, p0, p1, col_for(GizmoHandle::ScaleXZ, [0.24, 0.90, 0.44, 0.38]));
+                push_gizmo_plane_quad(&mut solid, c, Vec3::Y, Vec3::Z, p0, p1, col_for(GizmoHandle::ScaleYZ, [0.96, 0.26, 0.30, 0.38]));
                 for (dir, base_col, h) in [
                     (Vec3::X, red, GizmoHandle::ScaleX),
                     (Vec3::Y, green, GizmoHandle::ScaleY),
@@ -1059,9 +1067,9 @@ impl AppState {
                 push_gizmo_sphere(&mut solid, c, len * 0.082, col_for(GizmoHandle::MoveFree, white));
                 let p0 = len * 0.20;
                 let p1 = len * 0.37;
-                push_gizmo_plane_quad(&mut solid, c, Vec3::X, Vec3::Y, p0, p1, col_for(GizmoHandle::MoveXY, [0.26, 0.58, 0.98, 0.55]));
-                push_gizmo_plane_quad(&mut solid, c, Vec3::X, Vec3::Z, p0, p1, col_for(GizmoHandle::MoveXZ, [0.24, 0.90, 0.44, 0.55]));
-                push_gizmo_plane_quad(&mut solid, c, Vec3::Y, Vec3::Z, p0, p1, col_for(GizmoHandle::MoveYZ, [0.96, 0.26, 0.30, 0.55]));
+                push_gizmo_plane_quad(&mut solid, c, Vec3::X, Vec3::Y, p0, p1, col_for(GizmoHandle::MoveXY, [0.26, 0.58, 0.98, 0.36]));
+                push_gizmo_plane_quad(&mut solid, c, Vec3::X, Vec3::Z, p0, p1, col_for(GizmoHandle::MoveXZ, [0.24, 0.90, 0.44, 0.36]));
+                push_gizmo_plane_quad(&mut solid, c, Vec3::Y, Vec3::Z, p0, p1, col_for(GizmoHandle::MoveYZ, [0.96, 0.26, 0.30, 0.36]));
                 // Rotate rings at 0.72 * len
                 for (axis, base_col, rh) in [
                     (Vec3::X, red, GizmoHandle::RotateX),
@@ -1087,6 +1095,7 @@ impl AppState {
         }
 
         self.last_gizmo_solid_buf = solid;
+        self.gizmo_generation = self.gizmo_generation.wrapping_add(1);
     }
 
     fn hit_test_ring_ndc(&self, c: Vec3, axis: Vec3, radius: f32, ndc_x: f32, ndc_y: f32, aspect: f32) -> Option<f32> {
@@ -4036,7 +4045,7 @@ pub extern "C" fn forgemesh_wgpu_render_frame(dt_sec: f32) -> i32 {
     };
 
     let aspect = host.aspect();
-    let (vp, eye, shading_mode, wire_ov, show_grid, env_preset, env_params, l_pos, l_col, comp_a, comp_b, needs_upload, gen, mesh_b, wire_b, sel_b, pts_b, gz_b, gz_solid_b, atlas_b, atlas_w, atlas_h) = {
+    let (vp, eye, shading_mode, wire_ov, show_grid, env_preset, env_params, l_pos, l_col, comp_a, comp_b, needs_upload, needs_gz_only, gen, gz_gen, mesh_b, wire_b, sel_b, pts_b, gz_b, gz_solid_b, atlas_b, atlas_w, atlas_h) = {
         let mut app = state().lock().unwrap();
         app.step_tweens(dt_sec);
         if app.scene.vfx.playing {
@@ -4087,20 +4096,25 @@ pub extern "C" fn forgemesh_wgpu_render_frame(dt_sec: f32) -> i32 {
         }
         let s_grid = app.scene.render_settings.show_grid;
         let ep = l.env_preset as u32;
-        // Keep 3D solid gizmo crisp & constant screen-size while zooming or rotating camera (for view trackball)
+        // Only rebuild 3D solid gizmo when camera zoom or (for Rotate trackball) camera orbit actually changed
         if matches!(app.active_tool.as_str(), "move" | "rotate" | "scale" | "gizmo") && app.scene.selected().is_some() {
             let dist_diff = (app.camera.distance - app.last_gizmo_cam_dist).abs();
-            if dist_diff > (app.last_gizmo_cam_dist * 0.03).max(0.05) || app.active_tool == "rotate" {
+            let cam_rot_diff = (app.camera.yaw_deg - app.last_gizmo_cam_yaw).abs()
+                + (app.camera.pitch_deg - app.last_gizmo_cam_pitch).abs();
+            let need_dist = dist_diff > (app.last_gizmo_cam_dist * 0.03).max(0.05);
+            let need_rot = app.active_tool == "rotate" && cam_rot_diff > 1.5;
+            if need_dist || need_rot {
                 let t = if app.anim_playing || app.anim_time > 0.0001 { Some(app.anim_time) } else { None };
                 app.rebuild_gizmo_solid_buf(t);
-                app.scene_generation = app.scene_generation.wrapping_add(1);
             }
         }
         let needs = host.renderer.last_generation != app.scene_generation;
+        let needs_gz = !needs && host.renderer.last_gizmo_generation != app.gizmo_generation;
         if needs {
             (
                 vp_m, [eye_v.x, eye_v.y, eye_v.z], app.shading_mode, app.wireframe_overlay,
-                s_grid, ep, env_p, l_pos, l_col, comp_a_v, comp_b_v, true, app.scene_generation,
+                s_grid, ep, env_p, l_pos, l_col, comp_a_v, comp_b_v, true, false,
+                app.scene_generation, app.gizmo_generation,
                 app.last_vertex_buf.clone(), app.last_wire_buf.clone(),
                 app.last_sel_overlay_buf.clone(), app.last_edit_points_buf.clone(),
                 app.last_gizmo_buf.clone(), app.last_gizmo_solid_buf.clone(),
@@ -4108,10 +4122,19 @@ pub extern "C" fn forgemesh_wgpu_render_frame(dt_sec: f32) -> i32 {
                 app.last_atlas_w,
                 app.last_atlas_h,
             )
+        } else if needs_gz {
+            (
+                vp_m, [eye_v.x, eye_v.y, eye_v.z], app.shading_mode, app.wireframe_overlay,
+                s_grid, ep, env_p, l_pos, l_col, comp_a_v, comp_b_v, false, true,
+                app.scene_generation, app.gizmo_generation,
+                Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), app.last_gizmo_solid_buf.clone(),
+                Vec::new(), 0u32, 0u32,
+            )
         } else {
             (
                 vp_m, [eye_v.x, eye_v.y, eye_v.z], app.shading_mode, app.wireframe_overlay,
-                s_grid, ep, env_p, l_pos, l_col, comp_a_v, comp_b_v, false, app.scene_generation,
+                s_grid, ep, env_p, l_pos, l_col, comp_a_v, comp_b_v, false, false,
+                app.scene_generation, app.gizmo_generation,
                 Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
                 Vec::new(), 0u32, 0u32,
             )
@@ -4120,6 +4143,9 @@ pub extern "C" fn forgemesh_wgpu_render_frame(dt_sec: f32) -> i32 {
 
     if needs_upload {
         host.upload_geometry(gen, &mesh_b, &wire_b, &sel_b, &pts_b, &gz_b, &gz_solid_b, &atlas_b, atlas_w, atlas_h);
+        host.renderer.last_gizmo_generation = gz_gen;
+    } else if needs_gz_only {
+        host.upload_gizmo_solid(gz_gen, &gz_solid_b);
     }
     host.render(vp, eye, shading_mode, wire_ov, show_grid, env_preset, env_params, l_pos, l_col, comp_a, comp_b)
 }
@@ -4139,7 +4165,7 @@ fn push_gizmo_tri(buf: &mut Vec<f32>, a: Vec3, b: Vec3, c: Vec3, n: Vec3, rgba: 
 }
 
 fn gizmo_basis(axis: Vec3) -> (Vec3, Vec3, Vec3) {
-    let d = axis.normalize();
+    let d = if axis.length() > 1e-5 { axis.normalize() } else { Vec3::Z };
     let ref_v = if d.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
     let u = d.cross(ref_v).normalize();
     let v = d.cross(u).normalize();
