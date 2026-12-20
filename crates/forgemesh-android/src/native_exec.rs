@@ -1311,6 +1311,85 @@ fn cmd_ai_focus(st: &mut AppState, req: &JsonVal) -> String {
     ok_json(format!("\"focused\":true,\"id\":{}", id))
 }
 
+fn cmd_set_keyframe_curve(st: &mut crate::AppState, req: &JsonVal) -> String {
+    let easing = req
+        .get_str("easing")
+        .map(forgemesh_core::anim::Easing::from_str_loose)
+        .unwrap_or(forgemesh_core::anim::Easing::Bezier);
+    let curve_vals = req.get("curve").map(parse_f32_vec).unwrap_or_default();
+    let curve = if curve_vals.len() >= 4 {
+        [
+            curve_vals[0].clamp(0.0, 1.0),
+            curve_vals[1].clamp(-0.8, 1.8),
+            curve_vals[2].clamp(0.0, 1.0),
+            curve_vals[3].clamp(-0.8, 1.8),
+        ]
+    } else {
+        forgemesh_core::anim::DEFAULT_BEZIER_CURVE
+    };
+    let apply_all = req.get_bool("all").unwrap_or(false);
+    let req_frame = req.get_f32("frame").map(|f| f.round() as i32);
+    let cur_frame = st.scene.timeline.current_frame;
+    let mut updated = 0usize;
+
+    if let Some(obj) = st.scene.selected_mut() {
+        if apply_all {
+            let frames: Vec<i32> = obj.anim_track.keyframes.iter().map(|k| k.frame).collect();
+            for f in frames {
+                if obj.anim_track.set_keyframe_curve(f, easing, curve) {
+                    updated += 1;
+                }
+            }
+        } else {
+            let target_frame = req_frame.or_else(|| {
+                obj.anim_track
+                    .keyframes
+                    .iter()
+                    .rev()
+                    .find(|k| (k.frame as f32) <= cur_frame)
+                    .or_else(|| obj.anim_track.keyframes.first())
+                    .map(|k| k.frame)
+            });
+            if let Some(tf) = target_frame {
+                if obj.anim_track.set_keyframe_curve(tf, easing, curve) {
+                    updated += 1;
+                }
+            }
+        }
+    }
+    st.scene.timeline.default_easing = easing;
+    st.evaluate_timeline_frame(cur_frame);
+    st.rebuild_buffers();
+    ok_json(format!(
+        "\"updated\":{},\"easing\":\"{}\",\"curve\":[{:.3},{:.3},{:.3},{:.3}]",
+        updated,
+        easing.as_str(),
+        curve[0], curve[1], curve[2], curve[3]
+    ))
+}
+
+fn cmd_set_keyframe_value(st: &mut crate::AppState, req: &JsonVal) -> String {
+    let frame = match req.get_f32("frame") {
+        Some(f) => f.round() as i32,
+        None => return err_json("Missing 'frame'"),
+    };
+    let channel = req.get_str("channel").unwrap_or("pos");
+    let axis = req.get_f32("axis").unwrap_or(0.0).round() as usize;
+    let value = match req.get_f32("value") {
+        Some(v) => v,
+        None => return err_json("Missing 'value'"),
+    };
+    let cur_frame = st.scene.timeline.current_frame;
+    let ok = st
+        .scene
+        .selected_mut()
+        .map(|o| o.anim_track.set_keyframe_value(frame, channel, axis, value))
+        .unwrap_or(false);
+    st.evaluate_timeline_frame(cur_frame);
+    st.rebuild_buffers();
+    ok_json(format!("\"updated\":{}", ok))
+}
+
 pub fn execute_json_command(raw: &str) -> String {
     let req = match JsonVal::parse(raw) {
         Ok(v) => v,
@@ -1347,6 +1426,8 @@ pub fn execute_json_command(raw: &str) -> String {
         "set_ai_watch" => cmd_set_ai_watch(&mut st, &req),
         "flush_tweens" => cmd_flush_tweens(&mut st),
         "ai_focus" => cmd_ai_focus(&mut st, &req),
+        "set_keyframe_curve" => cmd_set_keyframe_curve(&mut st, &req),
+        "set_keyframe_value" => cmd_set_keyframe_value(&mut st, &req),
         other => err_json(&format!("Unknown native cmd '{}'", other)),
     }
 }
