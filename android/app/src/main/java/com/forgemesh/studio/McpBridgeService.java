@@ -47,11 +47,12 @@ public final class McpBridgeService {
         void onSceneMutated(String toastMsg);
         void onTunnelStateChanged(String statusLabel, boolean remoteConnected, boolean localRunning);
         boolean getAutoFitImports();
+        void onAiStepStatus(String stepLabel);
     }
 
     public static final String DEFAULT_WORKER_BASE = "https://forgemesh-studio.od8684688.workers.dev";
     public static final int LOCAL_MCP_PORT = 8765;
-    public static final String APP_VERSION = "4.7.0";
+    public static final String APP_VERSION = "4.8.0";
     private static final String[] PROTOCOL_VERSIONS = { "2025-06-18", "2025-03-26", "2024-11-05" };
     private static final long CLIENT_IDLE_MS = 10L * 60L * 1000L;
     private static final long REGISTER_REFRESH_MS = 15L * 60L * 1000L;
@@ -89,6 +90,8 @@ public final class McpBridgeService {
     private volatile boolean remoteConnected = false;
     private volatile String workerBaseUrl = DEFAULT_WORKER_BASE;
     private volatile String token = "";
+    private volatile boolean liveWatchEnabled = true;
+    private volatile int liveWatchStepMs = 220;
 
     private Thread remoteThread;
     private Thread localThread;
@@ -159,6 +162,12 @@ public final class McpBridgeService {
     public boolean isRemoteConnected() { return remoteConnected; }
     public boolean isRemoteEnabled() { return remoteEnabled; }
     public boolean isLocalEnabled() { return localEnabled; }
+    public boolean isLiveWatchEnabled() { return liveWatchEnabled; }
+    public int getLiveWatchStepMs() { return liveWatchStepMs; }
+    public void setLiveWatch(boolean enabled, int stepMs) {
+        this.liveWatchEnabled = enabled;
+        this.liveWatchStepMs = Math.max(60, Math.min(600, stepMs));
+    }
 
     public synchronized int getActiveClientCount() {
         pruneClientsLocked();
@@ -771,8 +780,12 @@ public final class McpBridgeService {
                         if (hasTransform) applyTransformArgs(newId, args);
                         if (hasMat) applyMaterialArgs(newId, args);
                         if (smooth) NativeBridge.dispatchAction("shade_smooth");
+                        if (liveWatchEnabled) {
+                            aiFocusOnMain(newId, "move", true, null);
+                            host.onAiStepStatus("AI: Created " + (!customName.isEmpty() ? customName : prim));
+                        }
                     }
-                    host.onSceneMutated("MCP: " + r);
+                    host.onSceneMutated(liveWatchEnabled ? null : "MCP: " + r);
                     return r + (newId > 0 ? " (id=" + newId + ")" : "");
                 });
                 return textToolResult(msg, msg != null && msg.startsWith("ERR:"));
@@ -916,8 +929,17 @@ public final class McpBridgeService {
                         case "": {
                             StringBuilder sb = new StringBuilder();
                             if (oid > 0) {
+                                float[] preTx = (liveWatchEnabled && hasTransformArgs(args)) ? readObjectTransform(oid) : null;
                                 if (args.has("name")) { NativeBridge.renameObject(oid, args.optString("name")); sb.append("renamed "); }
-                                if (hasTransformArgs(args)) { applyTransformArgs(oid, args); sb.append("transformed "); }
+                                if (hasTransformArgs(args)) {
+                                    applyTransformArgs(oid, args);
+                                    sb.append("transformed ");
+                                    if (liveWatchEnabled) {
+                                        String gzTool = pickGizmoToolForArgs(args);
+                                        aiFocusOnMain(oid, gzTool, false, preTx);
+                                        host.onAiStepStatus("AI: " + ("rotate".equals(gzTool) ? "Rotating #" : ("scale".equals(gzTool) ? "Scaling #" : "Moving #")) + oid);
+                                    }
+                                }
                                 if (hasMaterialArgs(args)) { applyMaterialArgs(oid, args); sb.append("material "); }
                                 if (args.has("shader") || args.has("shader_scale") || args.has("emissive") || args.has("smooth_shaded") || args.has("smooth")) {
                                     try {
@@ -1135,6 +1157,9 @@ public final class McpBridgeService {
                     if (hasFrame) {
                         NativeBridge.setFrame(frame);
                         sb.append("Frame=").append(frame).append("; ");
+                        if (liveWatchEnabled) {
+                            host.onAiStepStatus("AI: Keyframe f=" + Math.round(frame));
+                        }
                     }
                     if (!op.isEmpty() && !"set_frame".equals(op)) {
                         String act = op.startsWith("anim_") ? op : "anim_" + op;
@@ -1226,7 +1251,8 @@ public final class McpBridgeService {
                     return textToolResult("ERR: steps array is required", true);
                 }
                 int limit = Math.min(steps.length(), 40);
-                int stepDelayMs = Math.max(0, Math.min(500, args.optInt("step_delay_ms", 0)));
+                int defaultDelay = liveWatchEnabled ? liveWatchStepMs : 0;
+                int stepDelayMs = Math.max(0, Math.min(600, args.has("step_delay_ms") ? args.optInt("step_delay_ms", defaultDelay) : defaultDelay));
                 JSONArray results = new JSONArray();
                 boolean anyErr = false;
                 for (int i = 0; i < limit; i++) {
@@ -1239,6 +1265,10 @@ public final class McpBridgeService {
                     if (tName.isEmpty() || "batch_execute".equals(tName)) continue;
                     JSONObject tArgs = step.optJSONObject("arguments");
                     if (tArgs == null) tArgs = new JSONObject();
+                    if (liveWatchEnabled) {
+                        final String stepHud = "AI [" + (i + 1) + "/" + limit + "] " + describeAiStep(tName, tArgs);
+                        mainHandler.post(() -> host.onAiStepStatus(stepHud));
+                    }
                     JSONObject stepRes = executeTool(tName, tArgs);
                     boolean err = stepRes.optBoolean("isError", false);
                     if (err) anyErr = true;
@@ -1252,6 +1282,13 @@ public final class McpBridgeService {
                         .put("tool", tName)
                         .put("ok", !err)
                         .put("output", txt));
+                }
+                if (liveWatchEnabled) {
+                    if (stepDelayMs > 0) {
+                        try { Thread.sleep(Math.min(stepDelayMs, 220)); } catch (InterruptedException ignored) {}
+                    }
+                    flushTweensOnMain();
+                    mainHandler.post(() -> host.onAiStepStatus(null));
                 }
                 JSONArray content = new JSONArray();
                 content.put(new JSONObject().put("type", "text").put("text", results.toString(2)));
@@ -1300,6 +1337,7 @@ public final class McpBridgeService {
 
         final String[] statsHolder = new String[1];
         byte[] png = runOnMain(() -> {
+            NativeBridge.execJson("{\"cmd\":\"flush_tweens\"}");
             if (autoFrame) {
                 try {
                     JSONObject fReq = new JSONObject().put("cmd", "frame_scene");
@@ -1708,6 +1746,102 @@ public final class McpBridgeService {
             || args.has("metallic") || args.has("roughness");
     }
 
+    private static String pickGizmoToolForArgs(JSONObject args) {
+        if (args.has("px") || args.has("py") || args.has("pz") || args.has("position")) return "move";
+        if (args.has("rx") || args.has("ry") || args.has("rz") || args.has("rotation")) return "rotate";
+        if (args.has("sx") || args.has("sy") || args.has("sz") || args.has("scale")) return "scale";
+        return "move";
+    }
+
+    private static float[] readObjectTransform(long oid) {
+        try {
+            JSONObject h = new JSONObject(NativeBridge.getSceneHierarchyJson());
+            JSONArray objs = h.optJSONArray("objects");
+            if (objs != null) {
+                for (int i = 0; i < objs.length(); i++) {
+                    JSONObject o = objs.getJSONObject(i);
+                    if (o.optLong("id", 0) == oid) {
+                        JSONArray p = o.optJSONArray("pos");
+                        JSONArray r = o.optJSONArray("rot");
+                        JSONArray s = o.optJSONArray("scale");
+                        return new float[] {
+                            p != null ? (float) p.optDouble(0, 0) : 0f,
+                            p != null ? (float) p.optDouble(1, 0) : 0f,
+                            p != null ? (float) p.optDouble(2, 0) : 0f,
+                            r != null ? (float) r.optDouble(0, 0) : 0f,
+                            r != null ? (float) r.optDouble(1, 0) : 0f,
+                            r != null ? (float) r.optDouble(2, 0) : 0f,
+                            s != null ? (float) s.optDouble(0, 1) : 1f,
+                            s != null ? (float) s.optDouble(1, 1) : 1f,
+                            s != null ? (float) s.optDouble(2, 1) : 1f
+                        };
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private static void aiFocusOnMain(long id, String tool, boolean popIn, float[] fromTx) {
+        try {
+            JSONObject req = new JSONObject();
+            req.put("cmd", "ai_focus");
+            req.put("id", id);
+            req.put("tool", tool);
+            req.put("pop_in", popIn);
+            req.put("duration", popIn ? 0.16 : 0.18);
+            if (fromTx != null && fromTx.length >= 9) {
+                req.put("from_pos", new JSONArray().put(fromTx[0]).put(fromTx[1]).put(fromTx[2]));
+                req.put("from_rot", new JSONArray().put(fromTx[3]).put(fromTx[4]).put(fromTx[5]));
+                req.put("from_scale", new JSONArray().put(fromTx[6]).put(fromTx[7]).put(fromTx[8]));
+            }
+            NativeBridge.execJson(req.toString());
+        } catch (Exception ignored) {}
+    }
+
+    private void flushTweensOnMain() {
+        try {
+            runOnMain(() -> NativeBridge.execJson("{\"cmd\":\"flush_tweens\"}"));
+        } catch (Exception ignored) {}
+    }
+
+    private static String describeAiStep(String tool, JSONObject args) {
+        String name = args != null ? args.optString("name", "") : "";
+        switch (tool) {
+            case "add_primitive":
+                return "Creating " + (!name.isEmpty() ? name : args.optString("type", "mesh"));
+            case "create_mesh":
+            case "create_loft":
+            case "create_lathe":
+            case "create_sweep":
+            case "create_extrude_2d":
+            case "create_sdf_sculpt":
+                return "Building " + (!name.isEmpty() ? name : tool.replace("create_", ""));
+            case "edit_object":
+            case "set_transform":
+                return "Transforming " + (!name.isEmpty() ? name : ("#" + args.optLong("id", 0)));
+            case "set_material":
+            case "set_material_ex":
+                return "Shading #" + args.optLong("id", 0);
+            case "paint_uv":
+            case "set_texture_image":
+                return "Painting UV Texture";
+            case "animate_control":
+                return args.has("frame") ? ("Keyframing f=" + Math.round((float) args.optDouble("frame", 1))) : "Animating";
+            case "add_camera":
+                return "Placing Camera";
+            case "add_light":
+                return "Placing Light";
+            case "boolean_op":
+                return "Boolean " + args.optString("op", "op");
+            case "modifier_stack":
+            case "modifier":
+                return "Modifier " + args.optString("type", "");
+            default:
+                return tool;
+        }
+    }
+
     private static void applyTransformArgs(long oid, JSONObject args) {
         NativeBridge.setTransform(oid,
             (float) args.optDouble("px", 0.0), (float) args.optDouble("py", 0.0), (float) args.optDouble("pz", 0.0),
@@ -1801,7 +1935,10 @@ public final class McpBridgeService {
         String payload = req.toString();
         String raw = runOnMain(() -> {
             String r = NativeBridge.execJson(payload);
-            host.onSceneMutated("MCP: " + cmd);
+            if (liveWatchEnabled) {
+                host.onAiStepStatus("AI: " + describeAiStep(cmd, args));
+            }
+            host.onSceneMutated(liveWatchEnabled ? null : "MCP: " + cmd);
             return r;
         });
         boolean isErr = raw == null || !raw.contains("\"ok\":true");
