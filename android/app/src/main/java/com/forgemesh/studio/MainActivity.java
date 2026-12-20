@@ -85,13 +85,9 @@ public class MainActivity extends Activity {
     private LinearLayout explorerTreeContainer;
     private LinearLayout inspectorContainer;
     private FrameLayout timelinePanel;
-    private LinearLayout vfxStudioPanel;
-    private LinearLayout vfxStudioBody;
-    private TextView vfxStatusBadge;
+    private boolean vfxNodeSelected = false;
     private int vfxStudioTab = 0;
     private int vfxNumSeqChannel = 0;
-    private ImageView vfxTabIcon;
-    private TextView vfxTabLabel;
     private LinearLayout uvPanel;
     private LinearLayout knifeHudPill;
     private TextView kfBtnNew, kfBtnMid, kfBtnThru, kfBtnX, kfBtnY, kfBtnZ, kfBtnAngle, kfBtnCancel;
@@ -308,9 +304,6 @@ public class MainActivity extends Activity {
         topBarRow.addView(makeVerticalDivider());
         topBarRow.addView(makeTopIconTab("file", "Assets", v -> showAssetManagerModal(assetManagerTab), null, null));
         topBarRow.addView(makeVerticalDivider());
-        topBarRow.addView(makeTopIconTab("light_sun", "VFX", v -> toggleVfxStudioPanel(),
-            iv -> vfxTabIcon = iv, tv -> vfxTabLabel = tv));
-        topBarRow.addView(makeVerticalDivider());
         topBarRow.addView(makeTopIconTab("mode_animate", "Anim", v -> toggleTimelinePanel(),
             iv -> animTabIcon = iv, tv -> animTabLabel = tv));
         topBarRow.addView(makeVerticalDivider());
@@ -448,14 +441,6 @@ public class MainActivity extends Activity {
         timelinePanel = buildFilmTimelinePanel();
         timelinePanel.setVisibility(View.GONE);
         chrome.addView(timelinePanel, new FrameLayout.LayoutParams(dp(380), dp(176), Gravity.TOP | Gravity.START));
-
-        // 5c. Floating Blender-style VFX Studio Panel (bottom dock, viewport stays live above)
-        vfxStudioPanel = buildVfxStudioPanel();
-        vfxStudioPanel.setVisibility(View.GONE);
-        FrameLayout.LayoutParams vfxLp = new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(268), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        vfxLp.setMargins(dp(8), 0, dp(8), dp(68));
-        chrome.addView(vfxStudioPanel, vfxLp);
 
         chrome.setVisibility(View.GONE);
         rootLayout.addView(chrome, new FrameLayout.LayoutParams(
@@ -2145,7 +2130,7 @@ public class MainActivity extends Activity {
                 JSONObject o = objs.getJSONObject(i);
                 final long id = o.getLong("id");
                 final String name = o.getString("name");
-                final boolean sel = o.optBoolean("selected", false);
+                final boolean sel = !vfxNodeSelected && o.optBoolean("selected", false);
                 final boolean vis = o.optBoolean("visible", true);
                 final String kind = o.optString("kind", "mesh");
                 final int vCount = o.optInt("verts", 0);
@@ -2209,6 +2194,7 @@ public class MainActivity extends Activity {
                 row.addView(eyeBtn, new LinearLayout.LayoutParams(dp(24), dp(24)));
 
                 row.setOnClickListener(v -> {
+                    vfxNodeSelected = false;
                     if (multiSelectMode) {
                         NativeBridge.toggleSelectObject(id);
                     } else {
@@ -2229,7 +2215,89 @@ public class MainActivity extends Activity {
                 explorerTreeContainer.addView(row, rlp);
             }
 
+            // First-class editable VFX Emitter Nodes directly in the Scene Explorer hierarchy
+            JSONObject vfxState = fetchVfxState();
+            JSONArray vfxEmitters = vfxState != null ? vfxState.optJSONArray("emitters") : null;
+            int vfxSelIdx = vfxState != null ? vfxState.optInt("selected_idx", 0) : 0;
+            if (vfxEmitters == null || vfxEmitters.length() == 0) {
+                vfxNodeSelected = false;
+            }
+            if (vfxEmitters != null) {
+                for (int vi = 0; vi < vfxEmitters.length(); vi++) {
+                    JSONObject vo = vfxEmitters.optJSONObject(vi);
+                    if (vo == null) continue;
+                    final int emIdx = vi;
+                    final String vName = vo.optString("name", "VFX_" + (vi + 1));
+                    final boolean vEn = vo.optBoolean("enabled", true);
+                    final int pCount = vo.optInt("count", 0);
+                    final boolean vSel = vfxNodeSelected && (vi == vfxSelIdx);
+
+                    LinearLayout vRow = new LinearLayout(this);
+                    vRow.setOrientation(LinearLayout.HORIZONTAL);
+                    vRow.setGravity(Gravity.CENTER_VERTICAL);
+                    vRow.setPadding(dp(8), dp(6), dp(6), dp(6));
+                    GradientDrawable vbg = new GradientDrawable();
+                    vbg.setColor(vSel ? Color.parseColor("#383838") : Color.TRANSPARENT);
+                    vbg.setCornerRadius(dp(7));
+                    if (vSel) vbg.setStroke(dp(1), cAccent());
+                    vRow.setBackground(vbg);
+
+                    ImageView vIcon = new ImageView(this);
+                    vIcon.setLayoutParams(new LinearLayout.LayoutParams(dp(15), dp(15)));
+                    vIcon.setImageDrawable(new OutlineIconDrawable(this, "light_sun", vSel));
+                    vRow.addView(vIcon);
+
+                    TextView vLbl = new TextView(this);
+                    vLbl.setText(" " + vName + " [VFX " + pCount + "p]");
+                    vLbl.setTextSize(11f);
+                    vLbl.setTextColor(vEn ? (vSel ? Color.WHITE : Color.parseColor("#D8C8A0")) : Color.parseColor("#666666"));
+                    vLbl.setSingleLine(true);
+                    vRow.addView(vLbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                    ImageView vEye = new ImageView(this);
+                    vEye.setPadding(dp(4), dp(4), dp(4), dp(4));
+                    vEye.setImageDrawable(new OutlineIconDrawable(
+                        this, vEn ? "eye_on" : "eye_off", vEn ? Color.WHITE : Color.parseColor("#666666")));
+                    vEye.setOnClickListener(v -> {
+                        NativeBridge.execJson("{\"cmd\":\"vfx_update\",\"action\":\"toggle_emitter\",\"idx\":" + emIdx + "}");
+                        refreshSceneUi();
+                    });
+                    vRow.addView(vEye, new LinearLayout.LayoutParams(dp(24), dp(24)));
+
+                    vRow.setOnClickListener(v -> {
+                        vfxNodeSelected = true;
+                        NativeBridge.execJson("{\"cmd\":\"vfx_update\",\"action\":\"select_emitter\",\"idx\":" + emIdx + "}");
+                        refreshSceneUi();
+                    });
+                    vRow.setOnLongClickListener(v -> {
+                        vfxNodeSelected = true;
+                        NativeBridge.execJson("{\"cmd\":\"vfx_update\",\"action\":\"select_emitter\",\"idx\":" + emIdx + "}");
+                        showRenameVfxNodeModal(vName);
+                        return true;
+                    });
+
+                    LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    vlp.bottomMargin = dp(3);
+                    explorerTreeContainer.addView(vRow, vlp);
+                }
+            }
+
+            // Expand Explorer drawer slightly when editing a VFX node so Curve/Seq/Node graphs fit comfortably
+            if (explorerDrawer != null && explorerDrawer.getLayoutParams() instanceof FrameLayout.LayoutParams) {
+                FrameLayout.LayoutParams elp = (FrameLayout.LayoutParams) explorerDrawer.getLayoutParams();
+                int targetW = vfxNodeSelected ? dp(296) : dp(242);
+                if (elp.width != targetW) {
+                    elp.width = targetW;
+                    explorerDrawer.setLayoutParams(elp);
+                }
+            }
+
             inspectorContainer.removeAllViews();
+            if (vfxNodeSelected && vfxState != null) {
+                populateVfxNodeInspector(inspectorContainer, vfxState);
+                return;
+            }
             if (selectedObj == null) {
                 TextView none = new TextView(this);
                 none.setText("No selection");
@@ -2982,6 +3050,12 @@ public class MainActivity extends Activity {
             new MenuEntry("light_sun", "Point Light", "Movable", () -> dispatchAndNotify("add_light_point")),
             new MenuEntry("light_sun", "Spot Light", "Movable", () -> dispatchAndNotify("add_light_spot")),
             new MenuEntry("light_sun", "Area Light", "Movable", () -> dispatchAndNotify("add_light_area")),
+            new MenuEntry("light_sun", "VFX: Fire", "VFX Node", () -> addVfxNodeAndSelect("fire")),
+            new MenuEntry("light_sun", "VFX: Magic Nova", "VFX Node", () -> addVfxNodeAndSelect("nova")),
+            new MenuEntry("light_sun", "VFX: Sparks", "VFX Node", () -> addVfxNodeAndSelect("sparks")),
+            new MenuEntry("light_sun", "VFX: Smoke", "VFX Node", () -> addVfxNodeAndSelect("smoke")),
+            new MenuEntry("light_sun", "VFX: Slash Trail", "VFX Node", () -> addVfxNodeAndSelect("slash")),
+            new MenuEntry("light_sun", "VFX: Snow", "VFX Node", () -> addVfxNodeAndSelect("snow")),
         });
     }
 
@@ -5153,25 +5227,30 @@ public class MainActivity extends Activity {
     }
 
     // =========================================================================
-    // VFX ENGINE STUDIO (v5.2.0: Particles, Curve, NumSeq, ColorSeq, Flipbook, Nodes, Sim, Comp)
+    // VFX NODE INSPECTOR (v5.2.1: Editable VFX Nodes directly inside Scene Explorer)
     // =========================================================================
-    private void toggleVfxStudioPanel() {
-        if (vfxStudioPanel == null) return;
-        boolean show = vfxStudioPanel.getVisibility() != View.VISIBLE;
-        vfxStudioPanel.setVisibility(show ? View.VISIBLE : View.GONE);
-        if (show) {
-            vfxStudioPanel.bringToFront();
-            // Ensure an emitter exists and starts playing on first open
-            try {
-                JSONObject st = fetchVfxState();
-                JSONArray ems = st != null ? st.optJSONArray("emitters") : null;
-                if (ems == null || ems.length() == 0) {
-                    NativeBridge.execJson("{\"cmd\":\"vfx_update\",\"action\":\"add_emitter\",\"preset\":\"fire\"}");
-                    NativeBridge.execJson("{\"cmd\":\"vfx_update\",\"action\":\"burst\",\"count\":28}");
-                }
-            } catch (Exception ignored) {}
-            rebuildVfxStudioContent();
+    private void addVfxNodeAndSelect(String preset) {
+        NativeBridge.execJson("{\"cmd\":\"vfx_update\",\"action\":\"add_emitter\",\"preset\":\"" + preset + "\"}");
+        NativeBridge.execJson("{\"cmd\":\"vfx_update\",\"action\":\"burst\",\"count\":28}");
+        vfxNodeSelected = true;
+        if (!explorerOpen) {
+            explorerOpen = true;
+            explorerDrawer.setVisibility(View.VISIBLE);
+            setTopTabHighlight(explorerTabIcon, explorerTabLabel, "explorer", true);
         }
+        refreshSceneUi();
+        showStudioToast("Added VFX Node (" + preset + ")");
+    }
+
+    private void showRenameVfxNodeModal(String currentName) {
+        showCustomInputModal("Rename VFX Node", currentName, false, "Rename", name -> {
+            String nm = name.trim().replace("\"", "");
+            if (!nm.isEmpty()) {
+                NativeBridge.execJson("{\"cmd\":\"vfx_update\",\"action\":\"rename_emitter\",\"name\":\"" + nm + "\"}");
+                refreshSceneUi();
+                showStudioToast("Renamed -> " + nm);
+            }
+        });
     }
 
     private JSONObject fetchVfxState() {
@@ -5184,98 +5263,9 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void sendVfxCmd(String json, boolean rebuildUi) {
+    private void sendVfxNodeCmd(String json, boolean refresh) {
         NativeBridge.execJson(json);
-        if (rebuildUi) rebuildVfxStudioContent();
-    }
-
-    private LinearLayout buildVfxStudioPanel() {
-        LinearLayout panel = new LinearLayout(this);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setPadding(dp(10), dp(8), dp(10), dp(8));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.parseColor("#EC131316"));
-        bg.setCornerRadius(dp(14));
-        bg.setStroke(dp(1), Color.parseColor("#383840"));
-        panel.setBackground(bg);
-
-        // Header row: Title + live badge + transport + Close
-        LinearLayout hdr = new LinearLayout(this);
-        hdr.setOrientation(LinearLayout.HORIZONTAL);
-        hdr.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = new TextView(this);
-        title.setText("VFX STUDIO");
-        title.setTextColor(Color.WHITE);
-        title.setTextSize(11.5f);
-        title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        hdr.addView(title);
-        hdr.addView(makeSpacer(dp(8)));
-
-        vfxStatusBadge = new TextView(this);
-        vfxStatusBadge.setText("IDLE");
-        vfxStatusBadge.setTextColor(Color.parseColor("#9AA0A6"));
-        vfxStatusBadge.setTextSize(9.5f);
-        vfxStatusBadge.setTypeface(Typeface.MONOSPACE);
-        hdr.addView(vfxStatusBadge, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        hdr.addView(makeMiniActionChip("Play/Pause", true, v -> sendVfxCmd("{\"cmd\":\"vfx_update\",\"action\":\"toggle\"}", true)));
-        hdr.addView(makeSpacer(dp(4)));
-        hdr.addView(makeMiniActionChip("Burst", false, v -> sendVfxCmd("{\"cmd\":\"vfx_update\",\"action\":\"burst\",\"count\":36}", true)));
-        hdr.addView(makeSpacer(dp(4)));
-        hdr.addView(makeMiniActionChip("Reset", false, v -> sendVfxCmd("{\"cmd\":\"vfx_update\",\"action\":\"reset\"}", true)));
-        hdr.addView(makeSpacer(dp(4)));
-        hdr.addView(makeMiniActionChip("✕", false, v -> {
-            if (vfxStudioPanel != null) vfxStudioPanel.setVisibility(View.GONE);
-        }));
-        panel.addView(hdr);
-
-        // 8 Sub-tabs bar
-        HorizontalScrollView tabScroll = new HorizontalScrollView(this);
-        tabScroll.setHorizontalScrollBarEnabled(false);
-        LinearLayout tabRow = new LinearLayout(this);
-        tabRow.setOrientation(LinearLayout.HORIZONTAL);
-        tabRow.setPadding(0, dp(6), 0, dp(6));
-        String[] tabNames = new String[]{"Particles", "Curve", "NumSeq", "ColorSeq", "Flipbook", "Nodes", "Sim", "Comp"};
-        for (int i = 0; i < tabNames.length; i++) {
-            final int ti = i;
-            TextView chip = makeStudioToggleChip(tabNames[i], ti == vfxStudioTab, v -> {
-                vfxStudioTab = ti;
-                rebuildVfxStudioTabs(tabRow, tabNames);
-                rebuildVfxStudioContent();
-            });
-            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            clp.rightMargin = dp(5);
-            tabRow.addView(chip, clp);
-        }
-        tabScroll.addView(tabRow);
-        panel.addView(tabScroll);
-
-        // Scrollable tab content body
-        ScrollView bodyScroll = new ScrollView(this);
-        vfxStudioBody = new LinearLayout(this);
-        vfxStudioBody.setOrientation(LinearLayout.VERTICAL);
-        bodyScroll.addView(vfxStudioBody);
-        panel.addView(bodyScroll, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
-        return panel;
-    }
-
-    private void rebuildVfxStudioTabs(LinearLayout tabRow, String[] tabNames) {
-        for (int i = 0; i < tabRow.getChildCount() && i < tabNames.length; i++) {
-            View child = tabRow.getChildAt(i);
-            if (child instanceof TextView) {
-                boolean active = (i == vfxStudioTab);
-                TextView tv = (TextView) child;
-                tv.setTextColor(active ? Color.BLACK : Color.parseColor("#C8C8CE"));
-                GradientDrawable d = new GradientDrawable();
-                d.setColor(active ? Color.WHITE : Color.parseColor("#222227"));
-                d.setCornerRadius(dp(12));
-                d.setStroke(dp(1), Color.parseColor(active ? "#FFFFFF" : "#383840"));
-                tv.setBackground(d);
-            }
-        }
+        if (refresh) refreshSceneUi();
     }
 
     private LinearLayout makeVfxStepperRow(String label, String valueText, Runnable onMinus, Runnable onPlus) {
@@ -5287,7 +5277,7 @@ public class MainActivity extends Activity {
         TextView lbl = new TextView(this);
         lbl.setText(label);
         lbl.setTextColor(Color.parseColor("#B8B8C0"));
-        lbl.setTextSize(10f);
+        lbl.setTextSize(9.8f);
         lbl.setTypeface(Typeface.MONOSPACE);
         row.addView(lbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -5295,10 +5285,10 @@ public class MainActivity extends Activity {
         TextView val = new TextView(this);
         val.setText(valueText);
         val.setTextColor(Color.WHITE);
-        val.setTextSize(10f);
+        val.setTextSize(9.8f);
         val.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         val.setGravity(Gravity.CENTER);
-        val.setMinWidth(dp(56));
+        val.setMinWidth(dp(48));
         row.addView(val);
         row.addView(makeMiniActionChip("+", false, v -> onPlus.run()));
         return row;
@@ -5315,7 +5305,7 @@ public class MainActivity extends Activity {
             TextView c = makeMiniActionChip(labels[i], idx == activeIdx, v -> onPick.accept(idx));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.rightMargin = dp(5);
+            lp.rightMargin = dp(4);
             row.addView(c, lp);
         }
         hs.addView(row);
@@ -5325,106 +5315,133 @@ public class MainActivity extends Activity {
         return wrap;
     }
 
-    private void rebuildVfxStudioContent() {
-        if (vfxStudioBody == null) return;
-        vfxStudioBody.removeAllViews();
-        JSONObject st = fetchVfxState();
-        if (st == null) return;
-
+    private void populateVfxNodeInspector(LinearLayout box, JSONObject st) {
         boolean playing = st.optBoolean("playing", false);
         int totalP = st.optInt("total_particles", 0);
-        int selIdx = st.optInt("selected_idx", 0);
-        JSONArray emitters = st.optJSONArray("emitters");
         JSONObject sel = st.optJSONObject("selected");
         JSONArray nodes = st.optJSONArray("nodes");
         JSONObject comp = st.optJSONObject("compositor");
+        if (sel == null) return;
 
-        if (vfxStatusBadge != null) {
-            vfxStatusBadge.setText((playing ? "LIVE " : "PAUSED ") + totalP + "p");
-            vfxStatusBadge.setTextColor(playing ? Color.parseColor("#8CE99A") : Color.parseColor("#9AA0A6"));
-        }
+        final String nodeName = sel.optString("name", "VFX_Emitter");
+
+        // 1. Node Title + Status Badge
+        LinearLayout hdr = new LinearLayout(this);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        hdr.setPadding(0, 0, 0, dp(4));
+        TextView title = new TextView(this);
+        title.setText(nodeName);
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(11.5f);
+        title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        title.setSingleLine(true);
+        hdr.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView badge = new TextView(this);
+        badge.setText((playing ? "LIVE " : "PAUSED ") + totalP + "p");
+        badge.setTextColor(playing ? Color.parseColor("#8CE99A") : Color.parseColor("#9AA0A6"));
+        badge.setTextSize(9.2f);
+        badge.setTypeface(Typeface.MONOSPACE);
+        hdr.addView(badge);
+        box.addView(hdr);
+
+        // 2. Node Transport & Actions Row (Play/Pause, Burst, Reset, Rename, Del)
+        HorizontalScrollView actHs = new HorizontalScrollView(this);
+        actHs.setHorizontalScrollBarEnabled(false);
+        LinearLayout actRow = new LinearLayout(this);
+        actRow.setOrientation(LinearLayout.HORIZONTAL);
+        actRow.setPadding(0, 0, 0, dp(4));
+        actRow.addView(makeMiniActionChip(playing ? "Pause" : "Play", true, v ->
+            sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"action\":\"toggle\"}", true)));
+        actRow.addView(makeSpacer(dp(4)));
+        actRow.addView(makeMiniActionChip("Burst", false, v ->
+            sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"action\":\"burst\",\"count\":36}", true)));
+        actRow.addView(makeSpacer(dp(4)));
+        actRow.addView(makeMiniActionChip("Reset", false, v ->
+            sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"action\":\"reset\"}", true)));
+        actRow.addView(makeSpacer(dp(4)));
+        actRow.addView(makeMiniActionChip("Rename", false, v -> showRenameVfxNodeModal(nodeName)));
+        actRow.addView(makeSpacer(dp(4)));
+        actRow.addView(makeMiniActionChip("Del", false, v -> {
+            NativeBridge.execJson("{\"cmd\":\"vfx_update\",\"action\":\"delete_emitter\"}");
+            refreshSceneUi();
+        }));
+        actHs.addView(actRow);
+        box.addView(actHs);
+
+        // 3. 3D Node Position Transform (X / Y / Z)
+        JSONArray posArr = sel.optJSONArray("pos");
+        final double px = posArr != null ? posArr.optDouble(0, 0.0) : 0.0;
+        final double py = posArr != null ? posArr.optDouble(1, 0.2) : 0.2;
+        final double pz = posArr != null ? posArr.optDouble(2, 0.0) : 0.0;
+        box.addView(makeVfxStepperRow("Pos X", String.format(Locale.US, "%.2f", px),
+            () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"pos\":[%.2f,%.2f,%.2f]}", px - 0.5, py, pz), true),
+            () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"pos\":[%.2f,%.2f,%.2f]}", px + 0.5, py, pz), true)));
+        box.addView(makeVfxStepperRow("Pos Y", String.format(Locale.US, "%.2f", py),
+            () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"pos\":[%.2f,%.2f,%.2f]}", px, py - 0.5, pz), true),
+            () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"pos\":[%.2f,%.2f,%.2f]}", px, py + 0.5, pz), true)));
+        box.addView(makeVfxStepperRow("Pos Z", String.format(Locale.US, "%.2f", pz),
+            () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"pos\":[%.2f,%.2f,%.2f]}", px, py, pz - 0.5), true),
+            () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"pos\":[%.2f,%.2f,%.2f]}", px, py, pz + 0.5), true)));
+
+        // 4. 8 Inline VFX Sub-Tabs inside the Explorer Inspector
+        String[] tabNames = new String[]{"Particles", "Curve", "NumSeq", "ColorSeq", "Flipbook", "Nodes", "Sim", "Comp"};
+        box.addView(makeVfxChipRow(tabNames, vfxStudioTab, idx -> {
+            vfxStudioTab = idx;
+            refreshSceneUi();
+        }));
 
         if (vfxStudioTab == 0) {
-            // TAB 0: PARTICLES & EMITTER EDITOR
-            LinearLayout emRow = new LinearLayout(this);
-            emRow.setOrientation(LinearLayout.HORIZONTAL);
-            emRow.setGravity(Gravity.CENTER_VERTICAL);
-            emRow.setPadding(0, dp(2), 0, dp(4));
-            if (emitters != null) {
-                for (int i = 0; i < emitters.length(); i++) {
-                    JSONObject eo = emitters.optJSONObject(i);
-                    if (eo == null) continue;
-                    final int ei = i;
-                    String ename = eo.optString("name", "Emit " + (i + 1));
-                    TextView ec = makeMiniActionChip(ename, ei == selIdx, v ->
-                        sendVfxCmd("{\"cmd\":\"vfx_update\",\"action\":\"select_emitter\",\"idx\":" + ei + "}", true));
-                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                    lp.rightMargin = dp(4);
-                    emRow.addView(ec, lp);
-                }
-            }
-            emRow.addView(makeMiniActionChip("+Emit", true, v ->
-                sendVfxCmd("{\"cmd\":\"vfx_update\",\"action\":\"add_emitter\",\"preset\":\"sparks\"}", true)));
-            emRow.addView(makeSpacer(dp(4)));
-            emRow.addView(makeMiniActionChip("-Del", false, v ->
-                sendVfxCmd("{\"cmd\":\"vfx_update\",\"action\":\"delete_emitter\"}", true)));
-            HorizontalScrollView emHs = new HorizontalScrollView(this);
-            emHs.setHorizontalScrollBarEnabled(false);
-            emHs.addView(emRow);
-            vfxStudioBody.addView(emHs);
-
-            // 6 1-tap VFX presets
+            // TAB 0: PARTICLES & PRESETS
             String[] presets = new String[]{"Fire", "Smoke", "Sparks", "Nova", "Slash", "Snow"};
-            vfxStudioBody.addView(makeVfxChipRow(presets, -1, idx -> {
+            box.addView(makeVfxChipRow(presets, -1, idx -> {
                 String p = presets[idx].toLowerCase(Locale.US);
-                sendVfxCmd("{\"cmd\":\"vfx_update\",\"action\":\"preset\",\"preset\":\"" + p + "\"}", true);
-                sendVfxCmd("{\"cmd\":\"vfx_update\",\"action\":\"burst\",\"count\":24}", true);
+                sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"action\":\"preset\",\"preset\":\"" + p + "\"}", false);
+                sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"action\":\"burst\",\"count\":24}", true);
             }));
 
-            if (sel != null) {
-                String[] shapes = new String[]{"Point", "Sphere", "Cone", "Box", "Ring"};
-                String curShape = sel.optString("shape", "Cone");
-                int shIdx = 0;
-                for (int i = 0; i < shapes.length; i++) if (shapes[i].equalsIgnoreCase(curShape)) shIdx = i;
-                vfxStudioBody.addView(makeVfxChipRow(shapes, shIdx, idx ->
-                    sendVfxCmd("{\"cmd\":\"vfx_update\",\"shape\":\"" + shapes[idx] + "\"}", true)));
+            String[] shapes = new String[]{"Point", "Sphere", "Cone", "Box", "Ring"};
+            String curShape = sel.optString("shape", "Cone");
+            int shIdx = 0;
+            for (int i = 0; i < shapes.length; i++) if (shapes[i].equalsIgnoreCase(curShape)) shIdx = i;
+            box.addView(makeVfxChipRow(shapes, shIdx, idx ->
+                sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"shape\":\"" + shapes[idx] + "\"}", true)));
 
-                final double rate = sel.optDouble("rate", 35.0);
-                final double life = sel.optDouble("lifetime", 1.2);
-                final double speed = sel.optDouble("speed", 2.2);
-                final double spread = sel.optDouble("spread", 28.0);
-                final double size = sel.optDouble("size", 0.35);
-                final double glow = sel.optDouble("glow", 1.8);
-                final double radius = sel.optDouble("radius", 0.35);
+            final double rate = sel.optDouble("rate", 35.0);
+            final double life = sel.optDouble("lifetime", 1.2);
+            final double speed = sel.optDouble("speed", 2.2);
+            final double spread = sel.optDouble("spread", 28.0);
+            final double size = sel.optDouble("size", 0.35);
+            final double glow = sel.optDouble("glow", 1.8);
+            final double radius = sel.optDouble("radius", 0.35);
 
-                vfxStudioBody.addView(makeVfxStepperRow("Emit Rate (/s)", String.format(Locale.US, "%.0f", rate),
-                    () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"rate\":%.1f}", Math.max(1, rate - 10)), true),
-                    () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"rate\":%.1f}", Math.min(200, rate + 10)), true)));
-                vfxStudioBody.addView(makeVfxStepperRow("Lifetime (s)", String.format(Locale.US, "%.2f", life),
-                    () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"lifetime\":%.2f}", Math.max(0.2, life - 0.2)), true),
-                    () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"lifetime\":%.2f}", Math.min(10.0, life + 0.2)), true)));
-                vfxStudioBody.addView(makeVfxStepperRow("Initial Speed", String.format(Locale.US, "%.2f", speed),
-                    () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"speed\":%.2f}", Math.max(0.0, speed - 0.5)), true),
-                    () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"speed\":%.2f}", Math.min(20.0, speed + 0.5)), true)));
-                vfxStudioBody.addView(makeVfxStepperRow("Spread Angle", String.format(Locale.US, "%.0f°", spread),
-                    () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"spread\":%.1f}", Math.max(0.0, spread - 15.0)), true),
-                    () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"spread\":%.1f}", Math.min(180.0, spread + 15.0)), true)));
-                vfxStudioBody.addView(makeVfxStepperRow("Particle Size", String.format(Locale.US, "%.2f", size),
-                    () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"size\":%.2f}", Math.max(0.05, size - 0.1)), true),
-                    () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"size\":%.2f}", Math.min(5.0, size + 0.1)), true)));
-                vfxStudioBody.addView(makeVfxStepperRow("Emissive Glow", String.format(Locale.US, "%.2f", glow),
-                    () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"glow\":%.2f}", Math.max(0.2, glow - 0.25)), true),
-                    () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"glow\":%.2f}", Math.min(4.0, glow + 0.25)), true)));
-                vfxStudioBody.addView(makeVfxStepperRow("Shape Radius", String.format(Locale.US, "%.2f", radius),
-                    () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"radius\":%.2f}", Math.max(0.05, radius - 0.15)), true),
-                    () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"radius\":%.2f}", Math.min(10.0, radius + 0.15)), true)));
-            }
+            box.addView(makeVfxStepperRow("Rate (/s)", String.format(Locale.US, "%.0f", rate),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"rate\":%.1f}", Math.max(1, rate - 10)), true),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"rate\":%.1f}", Math.min(200, rate + 10)), true)));
+            box.addView(makeVfxStepperRow("Life (s)", String.format(Locale.US, "%.2f", life),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"lifetime\":%.2f}", Math.max(0.2, life - 0.2)), true),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"lifetime\":%.2f}", Math.min(10.0, life + 0.2)), true)));
+            box.addView(makeVfxStepperRow("Speed", String.format(Locale.US, "%.2f", speed),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"speed\":%.2f}", Math.max(0.0, speed - 0.5)), true),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"speed\":%.2f}", Math.min(20.0, speed + 0.5)), true)));
+            box.addView(makeVfxStepperRow("Spread", String.format(Locale.US, "%.0f°", spread),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"spread\":%.1f}", Math.max(0.0, spread - 15.0)), true),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"spread\":%.1f}", Math.min(180.0, spread + 15.0)), true)));
+            box.addView(makeVfxStepperRow("Size", String.format(Locale.US, "%.2f", size),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"size\":%.2f}", Math.max(0.05, size - 0.1)), true),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"size\":%.2f}", Math.min(5.0, size + 0.1)), true)));
+            box.addView(makeVfxStepperRow("Glow", String.format(Locale.US, "%.2f", glow),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"glow\":%.2f}", Math.max(0.2, glow - 0.25)), true),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"glow\":%.2f}", Math.min(4.0, glow + 0.25)), true)));
+            box.addView(makeVfxStepperRow("Radius", String.format(Locale.US, "%.2f", radius),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"radius\":%.2f}", Math.max(0.05, radius - 0.15)), true),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"radius\":%.2f}", Math.min(10.0, radius + 0.15)), true)));
         } else if (vfxStudioTab == 1) {
-            // TAB 1: VFX CURVE EDITOR (Cubic-Bezier Easing over Particle Lifetime)
+            // TAB 1: VFX CURVE EDITOR
             GraphEditorView gev = new GraphEditorView(this);
             gev.setMode(GraphEditorView.MODE_CURVE);
-            JSONArray cv = sel != null ? sel.optJSONArray("curve") : null;
+            JSONArray cv = sel.optJSONArray("curve");
             float x1 = 0.25f, y1 = 0.1f, x2 = 0.25f, y2 = 1.0f;
             if (cv != null && cv.length() >= 4) {
                 x1 = (float) cv.optDouble(0, 0.25);
@@ -5445,53 +5462,53 @@ public class MainActivity extends Activity {
                 {0.08f, 0.92f, 0.18f, 1.0f},
                 {0.34f, 1.45f, 0.64f, 1.0f}
             };
-            vfxStudioBody.addView(makeVfxChipRow(cPresets, -1, idx -> {
+            box.addView(makeVfxChipRow(cPresets, -1, idx -> {
                 float[] p = cVals[idx];
                 gev.applyPreset("Bezier", p[0], p[1], p[2], p[3]);
                 NativeBridge.execJson(String.format(Locale.US,
                     "{\"cmd\":\"vfx_update\",\"curve\":[%.3f,%.3f,%.3f,%.3f]}", p[0], p[1], p[2], p[3]));
             }));
-            vfxStudioBody.addView(gev, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(148)));
+            box.addView(gev, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(148)));
         } else if (vfxStudioTab == 2) {
-            // TAB 2: NUMBER SEQUENCE EDITOR (Size / Speed / Opacity)
+            // TAB 2: NUMBER SEQUENCE EDITOR
             String[] chNames = new String[]{"Size", "Speed", "Opacity"};
             String[] chFields = new String[]{"size_seq", "speed_seq", "opacity_seq"};
             float[] chMax = new float[]{2.5f, 2.5f, 1.2f};
 
             final VfxEditorsView.NumberSequenceView nsv = new VfxEditorsView.NumberSequenceView(this);
             nsv.setChannel(chNames[vfxNumSeqChannel], chMax[vfxNumSeqChannel]);
-            if (sel != null) nsv.setFromJson(sel.optJSONArray(chFields[vfxNumSeqChannel]));
+            nsv.setFromJson(sel.optJSONArray(chFields[vfxNumSeqChannel]));
             nsv.setOnSequenceChangeListener((arr, commit) ->
                 NativeBridge.execJson("{\"cmd\":\"vfx_update\",\"" + chFields[vfxNumSeqChannel] + "\":" + arr.toString() + "}"));
 
-            vfxStudioBody.addView(makeVfxChipRow(chNames, vfxNumSeqChannel, idx -> {
+            box.addView(makeVfxChipRow(chNames, vfxNumSeqChannel, idx -> {
                 vfxNumSeqChannel = idx;
-                rebuildVfxStudioContent();
+                refreshSceneUi();
             }));
 
-            LinearLayout actRow = new LinearLayout(this);
-            actRow.setOrientation(LinearLayout.HORIZONTAL);
-            actRow.setPadding(0, dp(2), 0, dp(4));
-            actRow.addView(makeMiniActionChip("+Pt", true, v -> nsv.addKeypoint()));
-            actRow.addView(makeSpacer(dp(4)));
-            actRow.addView(makeMiniActionChip("-Pt", false, v -> nsv.removeSelectedKeypoint()));
-            actRow.addView(makeSpacer(dp(6)));
-            actRow.addView(makeMiniActionChip("Ramp", false, v -> nsv.applyPresetShape("ramp")));
-            actRow.addView(makeSpacer(dp(4)));
-            actRow.addView(makeMiniActionChip("Fade", false, v -> nsv.applyPresetShape("fade")));
-            actRow.addView(makeSpacer(dp(4)));
-            actRow.addView(makeMiniActionChip("Bell", false, v -> nsv.applyPresetShape("bell")));
-            actRow.addView(makeSpacer(dp(4)));
-            actRow.addView(makeMiniActionChip("Pulse", false, v -> nsv.applyPresetShape("pulse")));
-            HorizontalScrollView aHs = new HorizontalScrollView(this);
-            aHs.setHorizontalScrollBarEnabled(false);
-            aHs.addView(actRow);
-            vfxStudioBody.addView(aHs);
-            vfxStudioBody.addView(nsv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(122)));
+            LinearLayout seqRow = new LinearLayout(this);
+            seqRow.setOrientation(LinearLayout.HORIZONTAL);
+            seqRow.setPadding(0, dp(2), 0, dp(4));
+            seqRow.addView(makeMiniActionChip("+Pt", true, v -> nsv.addKeypoint()));
+            seqRow.addView(makeSpacer(dp(4)));
+            seqRow.addView(makeMiniActionChip("-Pt", false, v -> nsv.removeSelectedKeypoint()));
+            seqRow.addView(makeSpacer(dp(5)));
+            seqRow.addView(makeMiniActionChip("Ramp", false, v -> nsv.applyPresetShape("ramp")));
+            seqRow.addView(makeSpacer(dp(4)));
+            seqRow.addView(makeMiniActionChip("Fade", false, v -> nsv.applyPresetShape("fade")));
+            seqRow.addView(makeSpacer(dp(4)));
+            seqRow.addView(makeMiniActionChip("Bell", false, v -> nsv.applyPresetShape("bell")));
+            seqRow.addView(makeSpacer(dp(4)));
+            seqRow.addView(makeMiniActionChip("Pulse", false, v -> nsv.applyPresetShape("pulse")));
+            HorizontalScrollView sHs = new HorizontalScrollView(this);
+            sHs.setHorizontalScrollBarEnabled(false);
+            sHs.addView(seqRow);
+            box.addView(sHs);
+            box.addView(nsv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(126)));
         } else if (vfxStudioTab == 3) {
             // TAB 3: COLOR SEQUENCE (COLORRAMP) EDITOR
             final VfxEditorsView.ColorSequenceView csv = new VfxEditorsView.ColorSequenceView(this);
-            if (sel != null) csv.setFromJson(sel.optJSONArray("color_seq"));
+            csv.setFromJson(sel.optJSONArray("color_seq"));
             csv.setListener(new VfxEditorsView.ColorSequenceView.OnColorSeqListener() {
                 @Override public void onStopSelected(int index, float r, float g, float b) {}
                 @Override public void onColorSeqChanged(JSONArray stopsJson, boolean commit) {
@@ -5502,25 +5519,23 @@ public class MainActivity extends Activity {
             LinearLayout cAct = new LinearLayout(this);
             cAct.setOrientation(LinearLayout.HORIZONTAL);
             cAct.setPadding(0, dp(2), 0, dp(4));
-            cAct.addView(makeMiniActionChip("Pick Stop Color", true, v -> {
+            cAct.addView(makeMiniActionChip("Pick Color", true, v -> {
                 float[] rgb = csv.getSelectedRgb();
                 showColorPickerModal("VFX Color Stop", rgb[0], rgb[1], rgb[2], (nr, ng, nb) ->
                     csv.setSelectedColor(nr, ng, nb, true));
             }));
-            cAct.addView(makeSpacer(dp(5)));
+            cAct.addView(makeSpacer(dp(4)));
             cAct.addView(makeMiniActionChip("+Stop", false, v -> csv.addStop()));
             cAct.addView(makeSpacer(dp(4)));
             cAct.addView(makeMiniActionChip("-Stop", false, v -> csv.removeSelectedStop()));
-            vfxStudioBody.addView(cAct);
+            box.addView(cAct);
 
-            vfxStudioBody.addView(csv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(62)));
-
+            box.addView(csv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(62)));
             String[] pals = new String[]{"Fire", "Plasma", "Ice", "Toxic", "Gold"};
-            vfxStudioBody.addView(makeVfxChipRow(pals, -1, idx ->
-                csv.applyPalette(pals[idx].toLowerCase(Locale.US))));
+            box.addView(makeVfxChipRow(pals, -1, idx -> csv.applyPalette(pals[idx].toLowerCase(Locale.US))));
         } else if (vfxStudioTab == 4) {
-            // TAB 4: PROCEDURAL FLIPBOOK ATLAS EDITOR
-            JSONObject fb = sel != null ? sel.optJSONObject("flipbook") : null;
+            // TAB 4: PROCEDURAL FLIPBOOK ATLAS
+            JSONObject fb = sel.optJSONObject("flipbook");
             String style = fb != null ? fb.optString("style", "Fireball") : "Fireball";
             int rows = fb != null ? fb.optInt("rows", 4) : 4;
             int cols = fb != null ? fb.optInt("cols", 4) : 4;
@@ -5530,38 +5545,41 @@ public class MainActivity extends Activity {
             String[] styles = new String[]{"SoftGlow", "Fireball", "Smoke", "Spark", "Ring", "Bolt"};
             int stIdx = 0;
             for (int i = 0; i < styles.length; i++) if (styles[i].equalsIgnoreCase(style)) stIdx = i;
-            vfxStudioBody.addView(makeVfxChipRow(styles, stIdx, idx ->
-                sendVfxCmd("{\"cmd\":\"vfx_update\",\"flipbook\":{\"style\":\"" + styles[idx] + "\"}}", true)));
+            box.addView(makeVfxChipRow(styles, stIdx, idx ->
+                sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"flipbook\":{\"style\":\"" + styles[idx] + "\"}}", true)));
 
             VfxEditorsView.FlipbookPreviewView fpv = new VfxEditorsView.FlipbookPreviewView(this);
             fpv.configure(style, rows, cols, (float) fps);
-            vfxStudioBody.addView(fpv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(104)));
+            box.addView(fpv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(104)));
 
             LinearLayout fRow = new LinearLayout(this);
             fRow.setOrientation(LinearLayout.HORIZONTAL);
             fRow.setPadding(0, dp(4), 0, dp(2));
-            fRow.addView(makeMiniActionChip("2x2", rows == 2, v -> sendVfxCmd("{\"cmd\":\"vfx_update\",\"flipbook\":{\"rows\":2,\"cols\":2}}", true)));
+            fRow.addView(makeMiniActionChip("2x2", rows == 2, v -> sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"flipbook\":{\"rows\":2,\"cols\":2}}", true)));
             fRow.addView(makeSpacer(dp(4)));
-            fRow.addView(makeMiniActionChip("4x4", rows == 4, v -> sendVfxCmd("{\"cmd\":\"vfx_update\",\"flipbook\":{\"rows\":4,\"cols\":4}}", true)));
+            fRow.addView(makeMiniActionChip("4x4", rows == 4, v -> sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"flipbook\":{\"rows\":4,\"cols\":4}}", true)));
             fRow.addView(makeSpacer(dp(4)));
-            fRow.addView(makeMiniActionChip("6x6", rows == 6, v -> sendVfxCmd("{\"cmd\":\"vfx_update\",\"flipbook\":{\"rows\":6,\"cols\":6}}", true)));
-            fRow.addView(makeSpacer(dp(6)));
-            fRow.addView(makeMiniActionChip(overLife ? "Mode: OverLife" : "Mode: Loop FPS", true, v ->
-                sendVfxCmd("{\"cmd\":\"vfx_update\",\"flipbook\":{\"over_life\":" + (!overLife) + "}}", true)));
-            vfxStudioBody.addView(fRow);
+            fRow.addView(makeMiniActionChip("6x6", rows == 6, v -> sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"flipbook\":{\"rows\":6,\"cols\":6}}", true)));
+            fRow.addView(makeSpacer(dp(4)));
+            fRow.addView(makeMiniActionChip(overLife ? "OverLife" : "Loop FPS", true, v ->
+                sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"flipbook\":{\"over_life\":" + (!overLife) + "}}", true)));
+            HorizontalScrollView fHs = new HorizontalScrollView(this);
+            fHs.setHorizontalScrollBarEnabled(false);
+            fHs.addView(fRow);
+            box.addView(fHs);
 
-            vfxStudioBody.addView(makeVfxStepperRow("Flipbook FPS", String.format(Locale.US, "%.0f", fps),
-                () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"flipbook\":{\"fps\":%.1f}}", Math.max(2, fps - 4)), true),
-                () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"flipbook\":{\"fps\":%.1f}}", Math.min(60, fps + 4)), true)));
+            box.addView(makeVfxStepperRow("FPS", String.format(Locale.US, "%.0f", fps),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"flipbook\":{\"fps\":%.1f}}", Math.max(2, fps - 4)), true),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"flipbook\":{\"fps\":%.1f}}", Math.min(60, fps + 4)), true)));
         } else if (vfxStudioTab == 5) {
-            // TAB 5: BLENDER-STYLE VFX NODE EDITOR
+            // TAB 5: BLENDER-STYLE VFX NODE GRAPH
             TextView hint = new TextView(this);
-            hint.setText("Drag nodes to organize · Tap any node to toggle live bypass");
+            hint.setText("Drag nodes · Tap node to bypass");
             hint.setTextColor(Color.parseColor("#9A9AA4"));
-            hint.setTextSize(9.2f);
+            hint.setTextSize(9.0f);
             hint.setTypeface(Typeface.MONOSPACE);
-            hint.setPadding(0, 0, 0, dp(4));
-            vfxStudioBody.addView(hint);
+            hint.setPadding(0, 0, 0, dp(3));
+            box.addView(hint);
 
             VfxEditorsView.VfxNodeGraphView ngv = new VfxEditorsView.VfxNodeGraphView(this);
             ngv.setFromJson(nodes);
@@ -5574,10 +5592,10 @@ public class MainActivity extends Activity {
                         "{\"cmd\":\"vfx_update\",\"action\":\"move_node\",\"node_id\":%d,\"x\":%.1f,\"y\":%.1f}", nodeId, x, y));
                 }
             });
-            vfxStudioBody.addView(ngv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(164)));
+            box.addView(ngv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(168)));
         } else if (vfxStudioTab == 6) {
-            // TAB 6: SIMULATION EDITOR (Force Fields: Gravity, Wind, Vortex, Turbulence, Drag, Attractor, Bounce)
-            JSONObject ff = sel != null ? sel.optJSONObject("forces") : null;
+            // TAB 6: SIMULATION FORCE FIELDS
+            JSONObject ff = sel.optJSONObject("forces");
             JSONArray gv = ff != null ? ff.optJSONArray("grav") : null;
             JSONArray wd = ff != null ? ff.optJSONArray("wind") : null;
             final double gy = gv != null ? gv.optDouble(1, 1.5) : 1.5;
@@ -5589,35 +5607,35 @@ public class MainActivity extends Activity {
             final double at = ff != null ? ff.optDouble("attract", 0.0) : 0.0;
             final boolean bounce = ff != null && ff.optBoolean("floor_bounce", false);
 
-            vfxStudioBody.addView(makeVfxStepperRow("Gravity Y", String.format(Locale.US, "%.1f", gy),
-                () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"forces\":{\"grav_y\":%.1f}}", gy - 1.5), true),
-                () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"forces\":{\"grav_y\":%.1f}}", gy + 1.5), true)));
-            vfxStudioBody.addView(makeVfxStepperRow("Wind X", String.format(Locale.US, "%.1f", wx),
-                () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"forces\":{\"wind_x\":%.1f}}", wx - 1.0), true),
-                () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"forces\":{\"wind_x\":%.1f}}", wx + 1.0), true)));
-            vfxStudioBody.addView(makeVfxStepperRow("Wind Z", String.format(Locale.US, "%.1f", wz),
-                () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"forces\":{\"wind_z\":%.1f}}", wz - 1.0), true),
-                () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"forces\":{\"wind_z\":%.1f}}", wz + 1.0), true)));
-            vfxStudioBody.addView(makeVfxStepperRow("Vortex Spin", String.format(Locale.US, "%.1f", vx),
-                () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"forces\":{\"vortex\":%.1f}}", vx - 1.5), true),
-                () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"forces\":{\"vortex\":%.1f}}", vx + 1.5), true)));
-            vfxStudioBody.addView(makeVfxStepperRow("Turbulence", String.format(Locale.US, "%.2f", tb),
-                () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"forces\":{\"turb\":%.2f}}", Math.max(0, tb - 0.3)), true),
-                () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"forces\":{\"turb\":%.2f}}", Math.min(6, tb + 0.3)), true)));
-            vfxStudioBody.addView(makeVfxStepperRow("Air Drag", String.format(Locale.US, "%.2f", dg),
-                () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"forces\":{\"drag\":%.2f}}", Math.max(0, dg - 0.2)), true),
-                () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"forces\":{\"drag\":%.2f}}", Math.min(4, dg + 0.2)), true)));
-            vfxStudioBody.addView(makeVfxStepperRow("Attractor", String.format(Locale.US, "%.1f", at),
-                () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"forces\":{\"attract\":%.1f}}", at - 1.5), true),
-                () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"forces\":{\"attract\":%.1f}}", at + 1.5), true)));
+            box.addView(makeVfxStepperRow("Gravity Y", String.format(Locale.US, "%.1f", gy),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"forces\":{\"grav_y\":%.1f}}", gy - 1.5), true),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"forces\":{\"grav_y\":%.1f}}", gy + 1.5), true)));
+            box.addView(makeVfxStepperRow("Wind X", String.format(Locale.US, "%.1f", wx),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"forces\":{\"wind_x\":%.1f}}", wx - 1.0), true),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"forces\":{\"wind_x\":%.1f}}", wx + 1.0), true)));
+            box.addView(makeVfxStepperRow("Wind Z", String.format(Locale.US, "%.1f", wz),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"forces\":{\"wind_z\":%.1f}}", wz - 1.0), true),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"forces\":{\"wind_z\":%.1f}}", wz + 1.0), true)));
+            box.addView(makeVfxStepperRow("Vortex", String.format(Locale.US, "%.1f", vx),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"forces\":{\"vortex\":%.1f}}", vx - 1.5), true),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"forces\":{\"vortex\":%.1f}}", vx + 1.5), true)));
+            box.addView(makeVfxStepperRow("Turbulence", String.format(Locale.US, "%.2f", tb),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"forces\":{\"turb\":%.2f}}", Math.max(0, tb - 0.3)), true),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"forces\":{\"turb\":%.2f}}", Math.min(6, tb + 0.3)), true)));
+            box.addView(makeVfxStepperRow("Drag", String.format(Locale.US, "%.2f", dg),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"forces\":{\"drag\":%.2f}}", Math.max(0, dg - 0.2)), true),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"forces\":{\"drag\":%.2f}}", Math.min(4, dg + 0.2)), true)));
+            box.addView(makeVfxStepperRow("Attractor", String.format(Locale.US, "%.1f", at),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"forces\":{\"attract\":%.1f}}", at - 1.5), true),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"forces\":{\"attract\":%.1f}}", at + 1.5), true)));
 
             LinearLayout bRow = new LinearLayout(this);
             bRow.setPadding(0, dp(4), 0, dp(2));
             bRow.addView(makeMiniActionChip(bounce ? "Floor Bounce: ON" : "Floor Bounce: OFF", bounce, v ->
-                sendVfxCmd("{\"cmd\":\"vfx_update\",\"forces\":{\"floor_bounce\":" + (!bounce) + "}}", true)));
-            vfxStudioBody.addView(bRow);
+                sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"forces\":{\"floor_bounce\":" + (!bounce) + "}}", true)));
+            box.addView(bRow);
         } else {
-            // TAB 7: BLENDER COMPOSITOR (Live WGSL Post-Processing)
+            // TAB 7: BLENDER COMPOSITOR
             boolean cEn = comp != null && comp.optBoolean("enabled", false);
             String cPre = comp != null ? comp.optString("preset", "Neutral") : "Neutral";
             final double ex = comp != null ? comp.optDouble("exposure", 1.0) : 1.0;
@@ -5627,39 +5645,38 @@ public class MainActivity extends Activity {
             final double vg = comp != null ? comp.optDouble("vignette", 0.0) : 0.0;
 
             LinearLayout topRow = new LinearLayout(this);
-            topRow.setOrientation(LinearLayout.HORIZONTAL);
             topRow.setPadding(0, dp(2), 0, dp(4));
             topRow.addView(makeMiniActionChip(cEn ? "Compositor: ON" : "Compositor: OFF", cEn, v ->
-                sendVfxCmd("{\"cmd\":\"vfx_update\",\"compositor\":{\"enabled\":" + (!cEn) + "}}", true)));
-            vfxStudioBody.addView(topRow);
+                sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"compositor\":{\"enabled\":" + (!cEn) + "}}", true)));
+            box.addView(topRow);
 
             String[] looks = new String[]{"Neutral", "Cinematic", "Neon", "Anime", "Noir"};
             int lkIdx = -1;
             for (int i = 0; i < looks.length; i++) if (cPre.toLowerCase(Locale.US).contains(looks[i].toLowerCase(Locale.US))) lkIdx = i;
-            vfxStudioBody.addView(makeVfxChipRow(looks, lkIdx, idx ->
-                sendVfxCmd("{\"cmd\":\"vfx_update\",\"action\":\"comp_preset\",\"preset\":\"" + looks[idx].toLowerCase(Locale.US) + "\"}", true)));
+            box.addView(makeVfxChipRow(looks, lkIdx, idx ->
+                sendVfxNodeCmd("{\"cmd\":\"vfx_update\",\"action\":\"comp_preset\",\"preset\":\"" + looks[idx].toLowerCase(Locale.US) + "\"}", true)));
 
-            vfxStudioBody.addView(makeVfxStepperRow("Bloom / Glare", String.format(Locale.US, "%.2f", bl),
-                () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"compositor\":{\"bloom\":%.2f}}", Math.max(0, bl - 0.15)), true),
-                () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"compositor\":{\"bloom\":%.2f}}", Math.min(2.5, bl + 0.15)), true)));
-            vfxStudioBody.addView(makeVfxStepperRow("Exposure", String.format(Locale.US, "%.2f", ex),
-                () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"compositor\":{\"exposure\":%.2f}}", Math.max(0.3, ex - 0.1)), true),
-                () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"compositor\":{\"exposure\":%.2f}}", Math.min(3.0, ex + 0.1)), true)));
-            vfxStudioBody.addView(makeVfxStepperRow("Contrast", String.format(Locale.US, "%.2f", ct),
-                () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"compositor\":{\"contrast\":%.2f}}", Math.max(0.4, ct - 0.1)), true),
-                () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"compositor\":{\"contrast\":%.2f}}", Math.min(2.2, ct + 0.1)), true)));
-            vfxStudioBody.addView(makeVfxStepperRow("Saturation", String.format(Locale.US, "%.2f", sa),
-                () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"compositor\":{\"saturation\":%.2f}}", Math.max(0.0, sa - 0.15)), true),
-                () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"compositor\":{\"saturation\":%.2f}}", Math.min(2.5, sa + 0.15)), true)));
-            vfxStudioBody.addView(makeVfxStepperRow("Vignette", String.format(Locale.US, "%.2f", vg),
-                () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"compositor\":{\"vignette\":%.2f}}", Math.max(0.0, vg - 0.1)), true),
-                () -> sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"compositor\":{\"vignette\":%.2f}}", Math.min(1.0, vg + 0.1)), true)));
+            box.addView(makeVfxStepperRow("Bloom", String.format(Locale.US, "%.2f", bl),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"compositor\":{\"bloom\":%.2f}}", Math.max(0, bl - 0.15)), true),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"compositor\":{\"bloom\":%.2f}}", Math.min(2.5, bl + 0.15)), true)));
+            box.addView(makeVfxStepperRow("Exposure", String.format(Locale.US, "%.2f", ex),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"compositor\":{\"exposure\":%.2f}}", Math.max(0.3, ex - 0.1)), true),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"compositor\":{\"exposure\":%.2f}}", Math.min(3.0, ex + 0.1)), true)));
+            box.addView(makeVfxStepperRow("Contrast", String.format(Locale.US, "%.2f", ct),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"compositor\":{\"contrast\":%.2f}}", Math.max(0.4, ct - 0.1)), true),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"compositor\":{\"contrast\":%.2f}}", Math.min(2.2, ct + 0.1)), true)));
+            box.addView(makeVfxStepperRow("Saturation", String.format(Locale.US, "%.2f", sa),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"compositor\":{\"saturation\":%.2f}}", Math.max(0.0, sa - 0.15)), true),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"compositor\":{\"saturation\":%.2f}}", Math.min(2.5, sa + 0.15)), true)));
+            box.addView(makeVfxStepperRow("Vignette", String.format(Locale.US, "%.2f", vg),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"compositor\":{\"vignette\":%.2f}}", Math.max(0.0, vg - 0.1)), true),
+                () -> sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"compositor\":{\"vignette\":%.2f}}", Math.min(1.0, vg + 0.1)), true)));
 
             String[] tints = new String[]{"Clean", "Warm", "Cool", "Emerald", "Magenta"};
             double[][] tRgb = new double[][]{{1.0,1.0,1.0},{1.12,1.02,0.90},{0.90,1.02,1.15},{0.90,1.14,0.96},{1.14,0.92,1.12}};
-            vfxStudioBody.addView(makeVfxChipRow(tints, -1, idx -> {
+            box.addView(makeVfxChipRow(tints, -1, idx -> {
                 double[] t = tRgb[idx];
-                sendVfxCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"compositor\":{\"tint\":[%.2f,%.2f,%.2f]}}", t[0], t[1], t[2]), true);
+                sendVfxNodeCmd(String.format(Locale.US, "{\"cmd\":\"vfx_update\",\"compositor\":{\"tint\":[%.2f,%.2f,%.2f]}}", t[0], t[1], t[2]), true);
             }));
         }
     }
