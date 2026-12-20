@@ -31,6 +31,19 @@ use crate::wgpu_renderer::WgpuRendererHost;
 use std::slice;
 use std::sync::{Mutex, OnceLock};
 
+#[derive(Clone, Debug)]
+pub(crate) struct TransformTween {
+    pub obj_id: u64,
+    pub from_pos: Vec3,
+    pub to_pos: Vec3,
+    pub from_rot: Vec3,
+    pub to_rot: Vec3,
+    pub from_scale: Vec3,
+    pub to_scale: Vec3,
+    pub elapsed: f32,
+    pub duration: f32,
+}
+
 pub(crate) struct AppState {
     pub(crate) scene: Scene,
     pub(crate) camera: OrbitCamera,
@@ -70,6 +83,8 @@ pub(crate) struct AppState {
     last_export_buf: Vec<u8>,
     scene_generation: u64,
     wireframe_overlay: bool,
+    pub(crate) ai_live_watch: bool,
+    pub(crate) active_tweens: Vec<TransformTween>,
 }
 
 static APP: OnceLock<Mutex<AppState>> = OnceLock::new();
@@ -130,6 +145,8 @@ pub(crate) fn state() -> &'static Mutex<AppState> {
             last_export_buf: Vec::new(),
             scene_generation: 0,
             wireframe_overlay: false,
+            ai_live_watch: true,
+            active_tweens: Vec::new(),
         };
         st.reset_to_default_cube();
         Mutex::new(st)
@@ -236,6 +253,117 @@ impl AppState {
                 self.camera = cam;
             }
         }
+    }
+
+    pub(crate) fn set_active_tool(&mut self, tool: &str) {
+        self.active_tool = tool.to_string();
+        self.gizmo_axis_lock = None;
+    }
+
+    pub(crate) fn start_transform_tween(
+        &mut self,
+        obj_id: u64,
+        from_pos: Vec3,
+        from_rot: Vec3,
+        from_scale: Vec3,
+        to_pos: Vec3,
+        to_rot: Vec3,
+        to_scale: Vec3,
+        duration: f32,
+    ) {
+        if !self.ai_live_watch || duration <= 0.001 {
+            return;
+        }
+        let changed = (to_pos - from_pos).length() > 1e-4
+            || (to_rot - from_rot).length() > 1e-3
+            || (to_scale - from_scale).length() > 1e-4;
+        if !changed {
+            return;
+        }
+        self.active_tweens.retain(|t| t.obj_id != obj_id);
+        if let Some(obj) = self.scene.objects.iter_mut().find(|o| o.id == obj_id) {
+            obj.transform.position = from_pos;
+            obj.transform.rotation_deg = from_rot;
+            obj.transform.scale = from_scale;
+        }
+        self.active_tweens.push(TransformTween {
+            obj_id,
+            from_pos,
+            to_pos,
+            from_rot,
+            to_rot,
+            from_scale,
+            to_scale,
+            elapsed: 0.0,
+            duration: duration.clamp(0.05, 1.0),
+        });
+        self.rebuild_buffers();
+    }
+
+    pub(crate) fn start_spawn_pop_tween(&mut self, obj_id: u64, duration: f32) {
+        if !self.ai_live_watch || duration <= 0.001 {
+            return;
+        }
+        let target = match self.scene.objects.iter().find(|o| o.id == obj_id) {
+            Some(o) => (o.transform.position, o.transform.rotation_deg, o.transform.scale),
+            None => return,
+        };
+        let start_scale = Vec3::new(
+            (target.2.x * 0.08).max(0.02),
+            (target.2.y * 0.08).max(0.02),
+            (target.2.z * 0.08).max(0.02),
+        );
+        self.start_transform_tween(
+            obj_id,
+            target.0,
+            target.1,
+            start_scale,
+            target.0,
+            target.1,
+            target.2,
+            duration,
+        );
+    }
+
+    pub(crate) fn step_tweens(&mut self, dt_sec: f32) -> bool {
+        if self.active_tweens.is_empty() {
+            return false;
+        }
+        let dt = dt_sec.clamp(0.0, 0.1);
+        let mut finished_ids = Vec::new();
+        for tw in &mut self.active_tweens {
+            tw.elapsed += dt;
+            let raw_t = (tw.elapsed / tw.duration).clamp(0.0, 1.0);
+            let u = 1.0 - (1.0 - raw_t).powi(3);
+            if let Some(obj) = self.scene.objects.iter_mut().find(|o| o.id == tw.obj_id) {
+                obj.transform.position = tw.from_pos + (tw.to_pos - tw.from_pos) * u;
+                obj.transform.rotation_deg = tw.from_rot + (tw.to_rot - tw.from_rot) * u;
+                obj.transform.scale = tw.from_scale + (tw.to_scale - tw.from_scale) * u;
+            }
+            if raw_t >= 1.0 {
+                finished_ids.push(tw.obj_id);
+            }
+        }
+        if !finished_ids.is_empty() {
+            self.active_tweens.retain(|t| !finished_ids.contains(&t.obj_id));
+        }
+        self.rebuild_buffers();
+        true
+    }
+
+    pub(crate) fn finish_all_tweens(&mut self) {
+        if self.active_tweens.is_empty() {
+            return;
+        }
+        let tweens = std::mem::take(&mut self.active_tweens);
+        for tw in tweens {
+            if let Some(obj) = self.scene.objects.iter_mut().find(|o| o.id == tw.obj_id) {
+                obj.transform.position = tw.to_pos;
+                obj.transform.rotation_deg = tw.to_rot;
+                obj.transform.scale = tw.to_scale;
+            }
+        }
+        self.rebuild_buffers();
     }
 
     fn gizmo_origin(&self, anim_t: Option<f32>) -> Option<Vec3> {
@@ -3422,6 +3550,7 @@ pub extern "C" fn forgemesh_wgpu_render_frame(dt_sec: f32) -> i32 {
     let aspect = host.aspect();
     let (vp, eye, shading_mode, wire_ov, show_grid, env_preset, env_params, l_pos, l_col, needs_upload, gen, mesh_b, wire_b, sel_b, pts_b, gz_b, atlas_b, atlas_w, atlas_h) = {
         let mut app = state().lock().unwrap();
+        app.step_tweens(dt_sec);
         if app.anim_playing {
             let dt = dt_sec.clamp(0.0, 0.1);
             let fps = app.scene.timeline.fps.max(1.0);
