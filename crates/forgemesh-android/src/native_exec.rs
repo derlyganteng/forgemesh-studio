@@ -1390,6 +1390,131 @@ fn cmd_set_keyframe_value(st: &mut crate::AppState, req: &JsonVal) -> String {
     ok_json(format!("\"updated\":{}", ok))
 }
 
+fn cmd_set_physics(st: &mut crate::AppState, req: &JsonVal) -> String {
+    if let Some(gy) = req.get_f32("gravity") {
+        st.scene.physics.gravity.y = gy.clamp(-40.0, 40.0);
+    }
+    if let Some(fl) = req.get_bool("floor_enabled") {
+        st.scene.physics.floor_enabled = fl;
+    }
+    let target_name = req.get_str("object").map(|s| s.to_string());
+    let obj_opt = if let Some(ref name) = target_name {
+        st.scene.objects.iter_mut().find(|o| o.name.eq_ignore_ascii_case(name))
+    } else {
+        st.scene.selected_mut()
+    };
+    if let Some(obj) = obj_opt {
+        if let Some(bt) = req.get_str("body_type") {
+            obj.physics.body_type = forgemesh_core::physics::RigidBodyType::from_str_loose(bt);
+        }
+        if let Some(sh) = req.get_str("shape") {
+            obj.physics.shape = forgemesh_core::physics::ColliderShape::from_str_loose(sh);
+        }
+        if let Some(m) = req.get_f32("mass") {
+            obj.physics.mass = m.clamp(0.05, 1000.0);
+        }
+        if let Some(b) = req.get_f32("bounciness") {
+            obj.physics.bounciness = b.clamp(0.0, 1.0);
+        }
+        if let Some(f) = req.get_f32("friction") {
+            obj.physics.friction = f.clamp(0.0, 1.0);
+        }
+        if let Some(v) = req.get("velocity") {
+            let a = parse_f32_vec(v);
+            if a.len() >= 3 {
+                obj.physics.initial_velocity = Vec3::new(a[0], a[1], a[2]);
+                obj.physics.velocity = obj.physics.initial_velocity;
+            }
+        }
+    }
+    st.rebuild_buffers();
+    ok_json(format!(
+        "\"physics_live\":{},\"gravity\":{:.2},\"floor\":{}",
+        st.physics_live, st.scene.physics.gravity.y, st.scene.physics.floor_enabled
+    ))
+}
+
+fn cmd_physics_control(st: &mut crate::AppState, req: &JsonVal) -> String {
+    let action = req.get_str("action").unwrap_or("toggle").to_ascii_lowercase();
+    match action.as_str() {
+        "play" => {
+            if forgemesh_core::physics::active_body_count(&st.scene) == 0 {
+                return err_json("Set at least one object to Active rigid body first");
+            }
+            if !st.scene.physics.sim_running {
+                forgemesh_core::physics::snapshot_initial_poses(&mut st.scene);
+            }
+            st.physics_live = true;
+            ok_json("\"physics_live\":true,\"msg\":\"Physics Sim Playing\"".into())
+        }
+        "pause" => {
+            st.physics_live = false;
+            ok_json("\"physics_live\":false,\"msg\":\"Physics Sim Paused\"".into())
+        }
+        "toggle" => {
+            if st.physics_live {
+                st.physics_live = false;
+                ok_json("\"physics_live\":false,\"msg\":\"Physics Sim Paused\"".into())
+            } else {
+                if forgemesh_core::physics::active_body_count(&st.scene) == 0 {
+                    return err_json("Set an object to Active first (or tap +Tower Demo)");
+                }
+                if !st.scene.physics.sim_running {
+                    forgemesh_core::physics::snapshot_initial_poses(&mut st.scene);
+                }
+                st.physics_live = true;
+                ok_json("\"physics_live\":true,\"msg\":\"Physics Sim Playing\"".into())
+            }
+        }
+        "step" => {
+            st.physics_live = false;
+            let stepped = forgemesh_core::physics::step_scene_physics(&mut st.scene, 1.0 / 30.0);
+            st.rebuild_buffers();
+            ok_json(format!("\"stepped\":{},\"msg\":\"Stepped Physics\"", stepped))
+        }
+        "reset" => {
+            st.physics_live = false;
+            forgemesh_core::physics::reset_physics(&mut st.scene);
+            st.rebuild_buffers();
+            ok_json("\"physics_live\":false,\"msg\":\"Physics Reset to Start Pose\"".into())
+        }
+        "bake" => {
+            st.physics_live = false;
+            let s_f = st.scene.timeline.start_frame;
+            let e_f = st.scene.timeline.end_frame;
+            let keys = forgemesh_core::physics::bake_physics_to_keyframes(&mut st.scene, s_f, e_f);
+            st.rebuild_buffers();
+            ok_json(format!(
+                "\"baked_keys\":{},\"msg\":\"Baked {} physics keyframes (F{}-F{})\"",
+                keys, keys, s_f, e_f
+            ))
+        }
+        "demo_tower" => {
+            st.physics_live = false;
+            forgemesh_core::physics::spawn_tower_demo(&mut st.scene);
+            st.camera.yaw_deg = 32.0;
+            st.camera.pitch_deg = 22.0;
+            st.camera.distance = 12.0;
+            st.camera.target = Vec3::new(0.0, 1.4, 0.5);
+            st.physics_live = true;
+            st.rebuild_buffers();
+            ok_json("\"physics_live\":true,\"msg\":\"Tower Smash Demo Running!\"".into())
+        }
+        "demo_bounce" => {
+            st.physics_live = false;
+            forgemesh_core::physics::spawn_bounce_demo(&mut st.scene);
+            st.camera.yaw_deg = 12.0;
+            st.camera.pitch_deg = 16.0;
+            st.camera.distance = 10.5;
+            st.camera.target = Vec3::new(0.0, 2.0, 0.0);
+            st.physics_live = true;
+            st.rebuild_buffers();
+            ok_json("\"physics_live\":true,\"msg\":\"Bounce Demo Running!\"".into())
+        }
+        other => err_json(&format!("Unknown physics_control action '{}'", other)),
+    }
+}
+
 pub fn execute_json_command(raw: &str) -> String {
     let req = match JsonVal::parse(raw) {
         Ok(v) => v,
@@ -1428,6 +1553,8 @@ pub fn execute_json_command(raw: &str) -> String {
         "ai_focus" => cmd_ai_focus(&mut st, &req),
         "set_keyframe_curve" => cmd_set_keyframe_curve(&mut st, &req),
         "set_keyframe_value" => cmd_set_keyframe_value(&mut st, &req),
+        "set_physics" => cmd_set_physics(&mut st, &req),
+        "physics_control" => cmd_physics_control(&mut st, &req),
         other => err_json(&format!("Unknown native cmd '{}'", other)),
     }
 }
