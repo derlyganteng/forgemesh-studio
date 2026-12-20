@@ -52,6 +52,14 @@ pub struct LineVertex {
     pub color: [f32; 3],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct GizmoSolidVertex {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub color: [f32; 4],
+}
+
 pub const PBR_SHADER_WGSL: &str = r#"
 struct FrameUniforms {
     vp: mat4x4<f32>,
@@ -478,6 +486,67 @@ fn fs_grid(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+pub const GIZMO_SOLID_SHADER_WGSL: &str = r#"
+struct FrameUniforms {
+    vp: mat4x4<f32>,
+    eye: vec4<f32>,
+    flags: vec4<u32>,
+    env_params: vec4<f32>,
+    light_pos_type: array<vec4<f32>, 4>,
+    light_col_int: array<vec4<f32>, 4>,
+    comp_a: vec4<f32>,
+    comp_b: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> u: FrameUniforms;
+
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec4<f32>,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_n: vec3<f32>,
+    @location(2) color: vec4<f32>,
+};
+
+@vertex
+fn vs_main(in: VsIn) -> VsOut {
+    var out: VsOut;
+    var cp = u.vp * vec4<f32>(in.pos, 1.0);
+    cp.z = cp.z * 0.5 + cp.w * 0.5;
+    out.clip_pos = cp;
+    out.world_pos = in.pos;
+    out.world_n = in.normal;
+    out.color = in.color;
+    return out;
+}
+
+@fragment
+fn fs_gizmo(in: VsOut) -> @location(0) vec4<f32> {
+    let v = normalize(u.eye.xyz - in.world_pos);
+    let n_len = length(in.world_n);
+    let n = select(v, in.world_n / n_len, n_len > 0.0001);
+    let n_facing = select(-n, n, dot(n, v) >= 0.0);
+    let key_dir = normalize(v * 0.72 + vec3<f32>(0.35, 0.62, 0.25));
+    let diff = max(dot(n_facing, key_dir), 0.0);
+    let h = normalize(key_dir + v);
+    let spec = pow(max(dot(n_facing, h), 0.0), 28.0) * 0.28;
+    let shade = 0.58 + 0.42 * diff;
+    var col = in.color.rgb * shade + vec3<f32>(spec);
+    if (u.flags.y == 1u) {
+        col = pow(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+    } else {
+        col = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    return vec4<f32>(col, in.color.a);
+}
+"#;
+
 pub struct WgpuRenderer {
     #[allow(dead_code)]
     instance: wgpu::Instance,
@@ -499,6 +568,7 @@ pub struct WgpuRenderer {
     grid_pipeline: wgpu::RenderPipeline,
     line_depth_pipeline: wgpu::RenderPipeline,
     line_overlay_pipeline: wgpu::RenderPipeline,
+    gizmo_solid_pipeline: wgpu::RenderPipeline,
 
     grid_buf: wgpu::Buffer,
     grid_vert_count: u32,
@@ -512,6 +582,8 @@ pub struct WgpuRenderer {
     edit_pts_vert_count: u32,
     gizmo_buf: Option<wgpu::Buffer>,
     gizmo_vert_count: u32,
+    gizmo_solid_buf: Option<wgpu::Buffer>,
+    gizmo_solid_vert_count: u32,
 
     pub last_generation: u64,
     pub backend_label: String,
@@ -897,6 +969,55 @@ impl WgpuRendererHost {
             cache: None,
         });
 
+        let gizmo_solid_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("GizmoSolidShader"),
+            source: wgpu::ShaderSource::Wgsl(GIZMO_SOLID_SHADER_WGSL.into()),
+        });
+        let gizmo_solid_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<GizmoSolidVertex>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { offset: 12, shader_location: 1, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { offset: 24, shader_location: 2, format: wgpu::VertexFormat::Float32x4 },
+            ],
+        };
+        let gizmo_solid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("GizmoSolidPipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &gizmo_solid_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[gizmo_solid_layout],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &gizmo_solid_shader,
+                entry_point: Some("fs_gizmo"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let grid_verts = build_studio_grid();
         let grid_vert_count = grid_verts.len() as u32;
         let grid_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -924,6 +1045,7 @@ impl WgpuRendererHost {
             grid_pipeline,
             line_depth_pipeline,
             line_overlay_pipeline,
+            gizmo_solid_pipeline,
             grid_buf,
             grid_vert_count,
             mesh_buf: None,
@@ -936,6 +1058,8 @@ impl WgpuRendererHost {
             edit_pts_vert_count: 0,
             gizmo_buf: None,
             gizmo_vert_count: 0,
+            gizmo_solid_buf: None,
+            gizmo_solid_vert_count: 0,
             last_generation: 0,
             backend_label,
             is_srgb_surface,
@@ -968,6 +1092,7 @@ impl WgpuRendererHost {
         sel_f32: &[f32],
         edit_pts_f32: &[f32],
         gizmo_f32: &[f32],
+        gizmo_solid_f32: &[f32],
         atlas_rgba: &[u8],
         atlas_w: u32,
         atlas_h: u32,
@@ -1055,6 +1180,17 @@ impl WgpuRendererHost {
             Some(r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("GizmoVBO"),
                 contents: bytemuck::cast_slice(gizmo_f32),
+                usage: wgpu::BufferUsages::VERTEX,
+            }))
+        } else {
+            None
+        };
+
+        r.gizmo_solid_vert_count = (gizmo_solid_f32.len() / 10) as u32;
+        r.gizmo_solid_buf = if r.gizmo_solid_vert_count > 0 {
+            Some(r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("GizmoSolidVBO"),
+                contents: bytemuck::cast_slice(gizmo_solid_f32),
                 usage: wgpu::BufferUsages::VERTEX,
             }))
         } else {
@@ -1201,6 +1337,37 @@ impl WgpuRendererHost {
             }
         }
 
+        // 7. Solid 3D Transform Gizmos (cleared depth so always on top, with real 3D self-occlusion)
+        if r.gizmo_solid_vert_count > 0 {
+            if let Some(ref gsb) = r.gizmo_solid_buf {
+                let mut gpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("GizmoSolidPass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &r.depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                gpass.set_pipeline(&r.gizmo_solid_pipeline);
+                gpass.set_bind_group(0, &r.uniform_bg, &[]);
+                gpass.set_vertex_buffer(0, gsb.slice(..));
+                gpass.draw(0..r.gizmo_solid_vert_count, 0..1);
+            }
+        }
+
         r.queue.submit(std::iter::once(encoder.finish()));
         frame.present();
         1
@@ -1333,7 +1500,7 @@ mod wgpu_shader_tests {
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::all(),
         );
-        for (name, src) in [("PBR_SHADER_WGSL", PBR_SHADER_WGSL), ("LINE_SHADER_WGSL", LINE_SHADER_WGSL)] {
+        for (name, src) in [("PBR_SHADER_WGSL", PBR_SHADER_WGSL), ("LINE_SHADER_WGSL", LINE_SHADER_WGSL), ("GIZMO_SOLID_SHADER_WGSL", GIZMO_SOLID_SHADER_WGSL)] {
             let module = naga::front::wgsl::parse_str(src)
                 .unwrap_or_else(|e| panic!("WGSL parse failed in {}: {}", name, e.emit_to_string(src)));
             validator
@@ -1342,6 +1509,7 @@ mod wgpu_shader_tests {
         }
         assert_eq!(std::mem::size_of::<PbrVertex>(), 56);
         assert_eq!(std::mem::size_of::<LineVertex>(), 24);
+        assert_eq!(std::mem::size_of::<GizmoSolidVertex>(), 40);
         assert_eq!(std::mem::size_of::<FrameUniforms>(), 272);
     }
 }
