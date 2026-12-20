@@ -72,6 +72,7 @@ pub(crate) struct AppState {
     symmetry_x: bool,
     anim_playing: bool,
     anim_time: f32,
+    pub physics_live: bool,
     last_vertex_buf: Vec<f32>,
     last_atlas_rgba: Vec<u8>,
     last_atlas_w: u32,
@@ -134,6 +135,7 @@ pub(crate) fn state() -> &'static Mutex<AppState> {
             symmetry_x: true,
             anim_playing: false,
             anim_time: 0.0,
+            physics_live: false,
             last_vertex_buf: Vec::new(),
             last_atlas_rgba: vec![255, 255, 255, 255],
             last_atlas_w: 1,
@@ -1118,21 +1120,37 @@ pub extern "C" fn forgemesh_pan(dx: f32, dy: f32) {
 #[no_mangle]
 pub extern "C" fn forgemesh_tick(dt_sec: f32) -> i32 {
     let mut app = state().lock().unwrap();
-    if !app.anim_playing { return 0; }
-    let dt = dt_sec.clamp(0.0, 0.1);
-    let fps = app.scene.timeline.fps.max(1.0);
-    let start = app.scene.timeline.start_frame as f32;
-    let end = app.scene.timeline.end_frame as f32;
-    let mut next_frame = app.scene.timeline.current_frame + dt * fps;
-    if next_frame > end {
-        if app.scene.timeline.loop_playback {
-            next_frame = start + (next_frame - end);
+    let dt = dt_sec.clamp(0.0, 0.05);
+    let mut dirty = false;
+
+    if app.physics_live {
+        if forgemesh_core::physics::step_scene_physics(&mut app.scene, dt) {
+            dirty = true;
         } else {
-            next_frame = end;
-            app.anim_playing = false;
+            app.physics_live = false;
         }
     }
-    app.evaluate_timeline_frame(next_frame);
+
+    if app.anim_playing {
+        let fps = app.scene.timeline.fps.max(1.0);
+        let start = app.scene.timeline.start_frame as f32;
+        let end = app.scene.timeline.end_frame as f32;
+        let mut next_frame = app.scene.timeline.current_frame + dt * fps;
+        if next_frame > end {
+            if app.scene.timeline.loop_playback {
+                next_frame = start + (next_frame - end);
+            } else {
+                next_frame = end;
+                app.anim_playing = false;
+            }
+        }
+        app.evaluate_timeline_frame(next_frame);
+        dirty = true;
+    }
+
+    if !dirty {
+        return 0;
+    }
     app.rebuild_buffers();
     1
 }
@@ -1769,8 +1787,21 @@ pub extern "C" fn forgemesh_scene_hierarchy_json() -> *mut c_char {
         } else {
             ("Solid", 4.0f32, false, String::new(), String::new(), String::new())
         };
+    let (sel_p_type, sel_p_shape, sel_p_mass, sel_p_bounce, sel_p_fric) =
+        if let Some(o) = app.scene.selected() {
+            (
+                o.physics.body_type.as_str(),
+                o.physics.shape.as_str(),
+                o.physics.mass,
+                o.physics.bounciness,
+                o.physics.friction,
+            )
+        } else {
+            ("None", "Auto", 1.0f32, 0.35f32, 0.50f32)
+        };
+    let phys_active_count = forgemesh_core::physics::active_body_count(&app.scene);
     let json = format!(
-        r#"{{"selected_id":{},"selected_count":{},"active_camera_id":{},"camera_pov":{},"knife_active":{},"knife_mid":{},"knife_axis":{},"knife_angle":{},"knife_thru":{},"mode":"{}","sub_select":"{}","shading_mode":{},"sel_faces":{},"sel_verts":{},"total_verts":{},"total_faces":{},"total_tris":{},"frame":{:.0},"total_frames":{},"fps":{:.0},"playing":{},"sel_shader":"{}","sel_shader_scale":{:.1},"sel_emissive":{},"sel_modifiers":[{}],"sel_shapekeys":[{}],"sel_fcurves":[{}],"objects":[{}]}}"#,
+        r#"{{"selected_id":{},"selected_count":{},"active_camera_id":{},"camera_pov":{},"knife_active":{},"knife_mid":{},"knife_axis":{},"knife_angle":{},"knife_thru":{},"mode":"{}","sub_select":"{}","shading_mode":{},"sel_faces":{},"sel_verts":{},"total_verts":{},"total_faces":{},"total_tris":{},"frame":{:.0},"total_frames":{},"fps":{:.0},"playing":{},"physics_live":{},"phys_gravity":{:.2},"phys_floor":{},"phys_active_count":{},"sel_phys_type":"{}","sel_phys_shape":"{}","sel_phys_mass":{:.2},"sel_phys_bounce":{:.2},"sel_phys_friction":{:.2},"sel_shader":"{}","sel_shader_scale":{:.1},"sel_emissive":{},"sel_modifiers":[{}],"sel_shapekeys":[{}],"sel_fcurves":[{}],"objects":[{}]}}"#,
         sel_id, sel_count, active_cam_json, app.camera_pov_mode,
         app.active_tool == "knife",
         app.knife_mid_snap,
@@ -1782,6 +1813,8 @@ pub extern "C" fn forgemesh_scene_hierarchy_json() -> *mut c_char {
         total_verts, total_faces, total_tris,
         app.scene.timeline.current_frame, app.scene.timeline.end_frame.max(2),
         app.scene.timeline.fps, app.anim_playing,
+        app.physics_live, app.scene.physics.gravity.y, app.scene.physics.floor_enabled, phys_active_count,
+        sel_p_type, sel_p_shape, sel_p_mass, sel_p_bounce, sel_p_fric,
         sel_shader, sel_shader_scale, sel_emissive, mods_json, sk_json, fc_json,
         objs_json.join(",")
     );
