@@ -1450,6 +1450,285 @@ impl TextureCanvas {
     }
 }
 
+/// Paints a specific list of faces with `color` and `opacity`.
+/// When `sharp_edges` is true, vertices shared with unpainted faces are split
+/// so the painted faces keep crisp, razor-sharp color boundaries (like Blender/Roblox face paint).
+pub fn paint_faces(
+    mesh: &mut Mesh,
+    faces: &[usize],
+    color: Color,
+    opacity: f32,
+    sharp_edges: bool,
+) -> usize {
+    if faces.is_empty() || mesh.faces.is_empty() {
+        return 0;
+    }
+    mesh.ensure_attributes();
+    let a = opacity.clamp(0.0, 1.0);
+    let target_set: std::collections::HashSet<usize> = faces
+        .iter()
+        .copied()
+        .filter(|&fi| fi < mesh.faces.len())
+        .collect();
+    if target_set.is_empty() {
+        return 0;
+    }
+
+    if !sharp_edges {
+        let mut touched_verts = std::collections::HashSet::new();
+        for &fi in &target_set {
+            for &vi in &mesh.faces[fi] {
+                if vi < mesh.colors.len() && touched_verts.insert(vi) {
+                    mesh.colors[vi] = mesh.colors[vi].lerp(color, a);
+                }
+            }
+        }
+        return target_set.len();
+    }
+
+    let mut external_verts = std::collections::HashSet::new();
+    for (fi, face) in mesh.faces.iter().enumerate() {
+        if !target_set.contains(&fi) {
+            for &vi in face {
+                external_verts.insert(vi);
+            }
+        }
+    }
+
+    let mut remapped: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut painted_internal = std::collections::HashSet::new();
+    let mut sorted_faces: Vec<usize> = target_set.into_iter().collect();
+    sorted_faces.sort_unstable();
+
+    for &fi in &sorted_faces {
+        let f_len = mesh.faces[fi].len();
+        for k in 0..f_len {
+            let vi = mesh.faces[fi][k];
+            if vi >= mesh.vertices.len() {
+                continue;
+            }
+            if external_verts.contains(&vi) {
+                let new_vi = *remapped.entry(vi).or_insert_with(|| {
+                    let nv = mesh.vertices.len();
+                    mesh.vertices.push(mesh.vertices[vi]);
+                    let uv = mesh.uvs.get(vi).copied().unwrap_or(Vec2::ZERO);
+                    mesh.uvs.push(uv);
+                    let old_c = mesh.colors.get(vi).copied().unwrap_or(Color::WHITE);
+                    mesh.colors.push(old_c.lerp(color, a));
+                    if vi < mesh.skin.len() {
+                        let sw = mesh.skin[vi].clone();
+                        mesh.skin.push(sw);
+                    }
+                    if vi < mesh.pinned_uvs.len() {
+                        let pin = mesh.pinned_uvs[vi];
+                        mesh.pinned_uvs.push(pin);
+                    }
+                    nv
+                });
+                mesh.faces[fi][k] = new_vi;
+            } else if painted_internal.insert(vi) {
+                mesh.colors[vi] = mesh.colors[vi].lerp(color, a);
+            }
+        }
+    }
+    sorted_faces.len()
+}
+
+/// Samples the average vertex color of a face (used by the Eyedropper tool).
+pub fn sample_face_color(mesh: &Mesh, face_idx: usize) -> Option<Color> {
+    let face = mesh.faces.get(face_idx)?;
+    if face.is_empty() {
+        return None;
+    }
+    let mut r = 0.0f32;
+    let mut g = 0.0f32;
+    let mut b = 0.0f32;
+    let mut n = 0.0f32;
+    for &vi in face {
+        let c = mesh.colors.get(vi).copied().unwrap_or(Color::WHITE);
+        r += c.r;
+        g += c.g;
+        b += c.b;
+        n += 1.0;
+    }
+    if n <= 0.0 {
+        return None;
+    }
+    Some(Color::rgb(r / n, g / n, b / n))
+}
+
+fn compute_face_normal(mesh: &Mesh, face: &[usize]) -> Vec3 {
+    if face.len() < 3 {
+        return Vec3::Y;
+    }
+    let a = mesh.vertices[face[0]];
+    let b = mesh.vertices[face[1]];
+    let c = mesh.vertices[face[2]];
+    let n = (b - a).cross(c - a);
+    if n.length_sq() > 1e-10 { n.normalize() } else { Vec3::Y }
+}
+
+/// Bucket flood-fill across contiguous edge-adjacent faces starting from `seed_face`.
+pub fn paint_bucket_flood(
+    mesh: &mut Mesh,
+    seed_face: usize,
+    color: Color,
+    opacity: f32,
+    angle_threshold_deg: f32,
+    color_tolerance: f32,
+) -> usize {
+    if seed_face >= mesh.faces.len() {
+        return 0;
+    }
+    mesh.ensure_attributes();
+    let cos_thresh = angle_threshold_deg.clamp(1.0, 180.0).to_radians().cos();
+    let tol = color_tolerance.clamp(0.01, 2.0);
+    let seed_col = sample_face_color(mesh, seed_face).unwrap_or(Color::WHITE);
+
+    let mut edge_faces: std::collections::HashMap<(usize, usize), Vec<usize>> =
+        std::collections::HashMap::new();
+    let mut face_normals: Vec<Vec3> = Vec::with_capacity(mesh.faces.len());
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        face_normals.push(compute_face_normal(mesh, f));
+        let fl = f.len();
+        for k in 0..fl {
+            let a = f[k];
+            let b = f[(k + 1) % fl];
+            let key = if a < b { (a, b) } else { (b, a) };
+            edge_faces.entry(key).or_default().push(fi);
+        }
+    }
+
+    let mut visited = std::collections::HashSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    visited.insert(seed_face);
+    queue.push_back(seed_face);
+
+    while let Some(cur) = queue.pop_front() {
+        let cur_n = face_normals[cur];
+        let f = &mesh.faces[cur];
+        let fl = f.len();
+        for k in 0..fl {
+            let a = f[k];
+            let b = f[(k + 1) % fl];
+            let key = if a < b { (a, b) } else { (b, a) };
+            if let Some(nbrs) = edge_faces.get(&key) {
+                for &nf in nbrs {
+                    if visited.contains(&nf) {
+                        continue;
+                    }
+                    if cur_n.dot(face_normals[nf]) < cos_thresh {
+                        continue;
+                    }
+                    let nc = sample_face_color(mesh, nf).unwrap_or(Color::WHITE);
+                    let dc = ((nc.r - seed_col.r).powi(2)
+                        + (nc.g - seed_col.g).powi(2)
+                        + (nc.b - seed_col.b).powi(2))
+                    .sqrt();
+                    if dc <= tol {
+                        visited.insert(nf);
+                        queue.push_back(nf);
+                    }
+                }
+            }
+        }
+    }
+
+    let flooded: Vec<usize> = visited.into_iter().collect();
+    paint_faces(mesh, &flooded, color, opacity, true)
+}
+
+/// Smudges / blurs vertex colors within a spherical brush radius.
+pub fn paint_smudge_vertices(mesh: &mut Mesh, center: Vec3, radius: f32, strength: f32) -> usize {
+    mesh.ensure_attributes();
+    let r = radius.max(1e-4);
+    let mut sum_r = 0.0f32;
+    let mut sum_g = 0.0f32;
+    let mut sum_b = 0.0f32;
+    let mut w_sum = 0.0f32;
+    let mut inside: Vec<(usize, f32)> = Vec::new();
+    for (i, &v) in mesh.vertices.iter().enumerate() {
+        let d = v.distance(center);
+        if d < r {
+            let w = (1.0 - d / r).max(0.0);
+            let w2 = w * w;
+            let c = mesh.colors[i];
+            sum_r += c.r * w2;
+            sum_g += c.g * w2;
+            sum_b += c.b * w2;
+            w_sum += w2;
+            inside.push((i, w2));
+        }
+    }
+    if w_sum <= 1e-6 || inside.is_empty() {
+        return 0;
+    }
+    let avg = Color::rgb(sum_r / w_sum, sum_g / w_sum, sum_b / w_sum);
+    for &(i, w2) in &inside {
+        let blend = (w2 * strength).clamp(0.0, 1.0);
+        mesh.colors[i] = mesh.colors[i].lerp(avg, blend);
+    }
+    inside.len()
+}
+
+/// Erases vertex colors within a spherical brush radius back to neutral white.
+pub fn paint_erase_vertices(mesh: &mut Mesh, center: Vec3, radius: f32, strength: f32) -> usize {
+    paint_vertices(mesh, center, radius, Color::WHITE, strength)
+}
+
+/// Resets vertex colors of specified faces back to neutral white.
+pub fn paint_erase_faces(mesh: &mut Mesh, faces: &[usize]) -> usize {
+    paint_faces(mesh, faces, Color::WHITE, 1.0, false)
+}
+
+/// Applies a smooth 3D linear color gradient across the mesh (or selected faces) along `axis` (0=X, 1=Y, 2=Z).
+pub fn paint_gradient_mesh(
+    mesh: &mut Mesh,
+    color_a: Color,
+    color_b: Color,
+    axis: u8,
+    faces: Option<&[usize]>,
+) -> usize {
+    mesh.ensure_attributes();
+    let target_verts: Vec<usize> = match faces {
+        Some(fl) if !fl.is_empty() => {
+            let mut set = std::collections::HashSet::new();
+            for &fi in fl {
+                if let Some(f) = mesh.faces.get(fi) {
+                    for &vi in f {
+                        if vi < mesh.vertices.len() {
+                            set.insert(vi);
+                        }
+                    }
+                }
+            }
+            set.into_iter().collect()
+        }
+        _ => (0..mesh.vertices.len()).collect(),
+    };
+    if target_verts.is_empty() {
+        return 0;
+    }
+    let coord = |v: Vec3| match axis {
+        0 => v.x,
+        2 => v.z,
+        _ => v.y,
+    };
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for &vi in &target_verts {
+        let c = coord(mesh.vertices[vi]);
+        if c < lo { lo = c; }
+        if c > hi { hi = c; }
+    }
+    let span = (hi - lo).max(1e-5);
+    for &vi in &target_verts {
+        let t = ((coord(mesh.vertices[vi]) - lo) / span).clamp(0.0, 1.0);
+        mesh.colors[vi] = color_a.lerp(color_b, t);
+    }
+    target_verts.len()
+}
+
 pub fn paint_vertices(mesh: &mut Mesh, center: Vec3, radius: f32, color: Color, strength: f32) -> usize {
     mesh.ensure_attributes();
     let r = radius.max(1e-4);
