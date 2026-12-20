@@ -925,6 +925,336 @@ fn cmd_set_texture_image(st: &mut AppState, req: &JsonVal) -> String {
     ))
 }
 
+fn serialize_tex_settings_json(obj: &forgemesh_core::scene::SceneObject) -> String {
+    let ts = &obj.tex_settings;
+    let pinned_count = obj.mesh.pinned_uvs.iter().filter(|&&b| b).count();
+    let seam_count = obj.mesh.uv_seams.len();
+    format!(
+        concat!(
+            "\"id\":{},\"has_texture\":{},\"width\":{},\"height\":{},\"pinned_count\":{},\"seam_count\":{},",
+            "\"wrap_mode\":\"{}\",\"offset\":[{:.3},{:.3}],\"rotation_deg\":{:.2},\"scale\":[{:.3},{:.3}],",
+            "\"translation\":[{:.3},{:.3},{:.3}],\"mapping_enabled\":{},\"tiling\":[{:.3},{:.3}],\"seamless_tiling\":{},",
+            "\"coord_mode\":\"{}\",",
+            "\"projection\":\"{}\",\"interpolation\":\"{}\",\"color_space\":\"{}\",",
+            "\"mipmap\":{},\"anisotropic\":{},\"filter_size\":{:.2},\"resolution\":{},\"bit_depth\":{},",
+            "\"alpha_mode\":\"{}\",\"compression\":\"{}\",\"filtering\":\"{}\",",
+            "\"location\":[{:.3},{:.3},{:.3}],\"rotation_xyz\":[{:.2},{:.2},{:.2}],\"transform_scale\":[{:.3},{:.3},{:.3}],",
+            "\"pivot\":[{:.3},{:.3}],\"mapping_type\":\"{}\",\"transform_orientation\":\"{}\",",
+            "\"active_channel\":\"{}\",\"base_color_strength\":{:.3},\"roughness_strength\":{:.3},\"metallic_strength\":{:.3},",
+            "\"normal_strength\":{:.3},\"bump_strength\":{:.3},\"displacement_strength\":{:.3},\"alpha_strength\":{:.3},",
+            "\"emission_strength\":{:.3},\"ao_strength\":{:.3},\"height_strength\":{:.3},\"specular_strength\":{:.3},",
+            "\"image_name\":\"{}\",\"packed\":{},",
+            "\"active_node\":\"{}\",\"node_scale\":{:.2},\"node_detail\":{:.2},\"node_distortion\":{:.2},",
+            "\"preview_mode\":\"{}\",\"preview_resolution\":{},\"uv_overlay\":{}"
+        ),
+        obj.id, obj.has_custom_texture, obj.texture.width, obj.texture.height, pinned_count, seam_count,
+        ts.wrap_mode.as_str(), ts.offset[0], ts.offset[1], ts.rotation_deg, ts.scale[0], ts.scale[1],
+        ts.translation[0], ts.translation[1], ts.translation[2], ts.mapping_enabled, ts.tiling[0], ts.tiling[1], ts.seamless_tiling,
+        ts.coord_mode.as_str(),
+        ts.projection.as_str(), ts.interpolation.as_str(), ts.color_space.as_str(),
+        ts.mipmap, ts.anisotropic, ts.filter_size, ts.resolution, ts.bit_depth,
+        ts.alpha_mode.as_str(), ts.compression.as_str(), ts.filtering.as_str(),
+        ts.location[0], ts.location[1], ts.location[2], ts.rotation_xyz[0], ts.rotation_xyz[1], ts.rotation_xyz[2],
+        ts.transform_scale[0], ts.transform_scale[1], ts.transform_scale[2],
+        ts.pivot[0], ts.pivot[1], ts.mapping_type.as_str(), ts.transform_orientation.as_str(),
+        ts.active_channel.as_str(), ts.base_color_strength, ts.roughness_strength, ts.metallic_strength,
+        ts.normal_strength, ts.bump_strength, ts.displacement_strength, ts.alpha_strength,
+        ts.emission_strength, ts.ao_strength, ts.height_strength, ts.specular_strength,
+        escape_json(&ts.image_name), ts.packed,
+        ts.active_node.as_str(), ts.node_scale, ts.node_detail, ts.node_distortion,
+        ts.preview_mode.as_str(), ts.preview_resolution, ts.uv_overlay
+    )
+}
+
+fn cmd_texture_get_settings(st: &mut AppState, req: &JsonVal) -> String {
+    let id = match find_target_id(st, req, "id") {
+        Some(v) => v,
+        None => return err_json("No target object selected"),
+    };
+    let obj = match st.scene.objects.iter().find(|o| o.id == id) {
+        Some(o) => o,
+        None => return err_json("Object not found"),
+    };
+    ok_json(serialize_tex_settings_json(obj))
+}
+
+fn cmd_texture_update(st: &mut AppState, req: &JsonVal) -> String {
+    use forgemesh_core::material::*;
+    let id = match find_target_id(st, req, "id") {
+        Some(v) => v,
+        None => return err_json("No target object selected"),
+    };
+    let obj = match st.scene.objects.iter_mut().find(|o| o.id == id) {
+        Some(o) => o,
+        None => return err_json("Object not found"),
+    };
+    let ts = &mut obj.tex_settings;
+
+    if let Some(s) = req.get_str("wrap_mode") { ts.wrap_mode = TextureWrapMode::from_str(s); }
+    if let Some(v) = req.get_f32("offset_u") { ts.offset[0] = v.clamp(-10.0, 10.0); }
+    if let Some(v) = req.get_f32("offset_v") { ts.offset[1] = v.clamp(-10.0, 10.0); }
+    if let Some(v) = req.get_f32("rotation_deg") { ts.rotation_deg = v.clamp(-360.0, 360.0); }
+    if let Some(v) = req.get_f32("scale_u") { ts.scale[0] = v.clamp(0.05, 32.0); }
+    if let Some(v) = req.get_f32("scale_v") { ts.scale[1] = v.clamp(0.05, 32.0); }
+    if let Some(v) = req.get_f32("tiling_u") { ts.tiling[0] = v.clamp(0.25, 32.0); }
+    if let Some(v) = req.get_f32("tiling_v") { ts.tiling[1] = v.clamp(0.25, 32.0); }
+    if let Some(v) = req.get_vec3("translation") { ts.translation = v; }
+    if let Some(b) = req.get_bool("mapping_enabled") { ts.mapping_enabled = b; }
+    if let Some(b) = req.get_bool("seamless_tiling") {
+        ts.seamless_tiling = b;
+        if b && obj.has_custom_texture {
+            obj.texture.make_seamless();
+        }
+    }
+
+    if let Some(s) = req.get_str("coord_mode") { ts.coord_mode = TextureCoordMode::from_str(s); }
+
+    if let Some(s) = req.get_str("projection") { ts.projection = TextureProjection::from_str(s); }
+    if let Some(s) = req.get_str("interpolation") { ts.interpolation = TextureInterpolation::from_str(s); }
+    if let Some(s) = req.get_str("color_space") { ts.color_space = TextureColorSpace::from_str(s); }
+
+    if let Some(b) = req.get_bool("mipmap") { ts.mipmap = b; }
+    if let Some(v) = req.get_usize("anisotropic") { ts.anisotropic = (v as u32).clamp(1, 16); }
+    if let Some(v) = req.get_f32("filter_size") { ts.filter_size = v.clamp(0.1, 4.0); }
+    if let Some(v) = req.get_usize("resolution") {
+        let r = (v as u32).clamp(32, 512);
+        ts.resolution = r;
+        if obj.has_custom_texture {
+            obj.texture.resize(r as usize, r as usize);
+        }
+    }
+    if let Some(v) = req.get_usize("bit_depth") {
+        ts.bit_depth = match v { 16 => 16, 32 => 32, _ => 8 };
+    }
+    if let Some(s) = req.get_str("alpha_mode") { ts.alpha_mode = TextureAlphaMode::from_str(s); }
+    if let Some(s) = req.get_str("compression") { ts.compression = TextureCompression::from_str(s); }
+    if let Some(s) = req.get_str("filtering") { ts.filtering = TextureFilterMode::from_str(s); }
+
+    if let Some(v) = req.get_vec3("location") { ts.location = v; }
+    if let Some(v) = req.get_f32("loc_x") { ts.location[0] = v.clamp(-10.0, 10.0); }
+    if let Some(v) = req.get_f32("loc_y") { ts.location[1] = v.clamp(-10.0, 10.0); }
+    if let Some(v) = req.get_vec3("rotation_xyz") { ts.rotation_xyz = v; }
+    if let Some(v) = req.get_f32("rot_z") { ts.rotation_xyz[2] = v.clamp(-360.0, 360.0); }
+    if let Some(v) = req.get_vec3("transform_scale") { ts.transform_scale = [v[0].max(0.05), v[1].max(0.05), v[2].max(0.05)]; }
+    if let Some(v) = req.get_f32("pivot_u") { ts.pivot[0] = v.clamp(0.0, 1.0); }
+    if let Some(v) = req.get_f32("pivot_v") { ts.pivot[1] = v.clamp(0.0, 1.0); }
+    if let Some(s) = req.get_str("mapping_type") { ts.mapping_type = TextureMappingType::from_str(s); }
+    if let Some(s) = req.get_str("transform_orientation") { ts.transform_orientation = TextureOrientation::from_str(s); }
+
+    if let Some(s) = req.get_str("active_channel") { ts.active_channel = TextureChannelSlot::from_str(s); }
+    if let Some(v) = req.get_f32("base_color_strength") { ts.base_color_strength = v.clamp(0.0, 1.0); }
+    if let Some(v) = req.get_f32("roughness_strength") { ts.roughness_strength = v.clamp(0.0, 1.0); }
+    if let Some(v) = req.get_f32("metallic_strength") { ts.metallic_strength = v.clamp(0.0, 1.0); }
+    if let Some(v) = req.get_f32("normal_strength") { ts.normal_strength = v.clamp(0.0, 2.0); }
+    if let Some(v) = req.get_f32("bump_strength") { ts.bump_strength = v.clamp(0.0, 2.0); }
+    if let Some(v) = req.get_f32("displacement_strength") { ts.displacement_strength = v.clamp(-1.0, 2.0); }
+    if let Some(v) = req.get_f32("alpha_strength") { ts.alpha_strength = v.clamp(0.0, 1.0); }
+    if let Some(v) = req.get_f32("emission_strength") { ts.emission_strength = v.clamp(0.0, 2.0); }
+    if let Some(v) = req.get_f32("ao_strength") { ts.ao_strength = v.clamp(0.0, 1.0); }
+    if let Some(v) = req.get_f32("height_strength") { ts.height_strength = v.clamp(0.0, 2.0); }
+    if let Some(v) = req.get_f32("specular_strength") { ts.specular_strength = v.clamp(0.0, 1.0); }
+
+    if let Some(s) = req.get_str("image_name") { ts.image_name = s.to_string(); }
+    if let Some(b) = req.get_bool("packed") { ts.packed = b; }
+
+    if let Some(v) = req.get_f32("node_scale") { ts.node_scale = v.clamp(1.0, 64.0); }
+    if let Some(v) = req.get_f32("node_detail") { ts.node_detail = v.clamp(1.0, 6.0); }
+    if let Some(v) = req.get_f32("node_distortion") { ts.node_distortion = v.clamp(0.0, 4.0); }
+
+    if let Some(s) = req.get_str("preview_mode") { ts.preview_mode = TexturePreviewMode::from_str(s); }
+    if let Some(v) = req.get_usize("preview_resolution") { ts.preview_resolution = (v as u32).clamp(64, 512); }
+    if let Some(b) = req.get_bool("uv_overlay") { ts.uv_overlay = b; }
+
+    let out = serialize_tex_settings_json(obj);
+    st.rebuild_buffers();
+    ok_json(out)
+}
+
+fn cmd_texture_node(st: &mut AppState, req: &JsonVal) -> String {
+    use forgemesh_core::material::TextureNodeKind;
+    let id = match find_target_id(st, req, "id") {
+        Some(v) => v,
+        None => return err_json("No target object selected"),
+    };
+    let node_str = req.get_str("node").unwrap_or("noise");
+    let node = TextureNodeKind::from_str(node_str);
+    let obj = match st.scene.objects.iter_mut().find(|o| o.id == id) {
+        Some(o) => o,
+        None => return err_json("Object not found"),
+    };
+    let res = req.get_usize("resolution").unwrap_or(obj.tex_settings.resolution as usize).clamp(32, 512);
+    if obj.texture.width != res || obj.texture.height != res {
+        obj.texture.resize(res, res);
+    }
+    let scale = req.get_f32("scale").unwrap_or(obj.tex_settings.node_scale).clamp(1.0, 64.0);
+    let detail = req.get_f32("detail").unwrap_or(obj.tex_settings.node_detail).clamp(1.0, 6.0);
+    let dist = req.get_f32("distortion").unwrap_or(obj.tex_settings.node_distortion).clamp(0.0, 4.0);
+    let ca = req.get_vec3("color_a").map(|c| Color::rgb(c[0], c[1], c[2])).unwrap_or(obj.material.base_color);
+    let cb = req.get_vec3("color_b").map(|c| Color::rgb(c[0], c[1], c[2])).unwrap_or(Color::rgb(0.14, 0.16, 0.22));
+
+    obj.texture.generate_node(node, scale, detail, dist, ca, cb);
+    if obj.tex_settings.seamless_tiling {
+        obj.texture.make_seamless();
+    }
+    if obj.mesh.uvs.len() != obj.mesh.vertices.len() {
+        obj.mesh.uv_unwrap_smart_box();
+    }
+    obj.has_custom_texture = true;
+    obj.tex_settings.active_node = node;
+    obj.tex_settings.node_scale = scale;
+    obj.tex_settings.node_detail = detail;
+    obj.tex_settings.node_distortion = dist;
+    obj.tex_settings.resolution = res as u32;
+    obj.tex_settings.image_name = format!("Node_{}", node.as_str());
+    let out = serialize_tex_settings_json(obj);
+    st.rebuild_buffers();
+    ok_json(out)
+}
+
+fn cmd_texture_image_op(st: &mut AppState, req: &JsonVal) -> String {
+    let id = match find_target_id(st, req, "id") {
+        Some(v) => v,
+        None => return err_json("No target object selected"),
+    };
+    let op = req.get_str("op").unwrap_or("").to_ascii_lowercase();
+    let obj = match st.scene.objects.iter_mut().find(|o| o.id == id) {
+        Some(o) => o,
+        None => return err_json("Object not found"),
+    };
+    match op.as_str() {
+        "new" | "new_image" => {
+            let res = req.get_usize("resolution").unwrap_or(256).clamp(32, 512);
+            let fill = req.get_vec3("color").map(|c| Color::rgb(c[0], c[1], c[2])).unwrap_or(obj.material.base_color);
+            obj.texture = forgemesh_core::material::TextureCanvas::new(res, res, fill);
+            obj.has_custom_texture = true;
+            obj.tex_settings.resolution = res as u32;
+            obj.tex_settings.image_name = req.get_str("name").unwrap_or("NewImage").to_string();
+        }
+        "generate_uv_grid" | "generate" => {
+            let res = req.get_usize("resolution").unwrap_or(obj.tex_settings.resolution as usize).clamp(32, 512);
+            if obj.texture.width != res || obj.texture.height != res {
+                obj.texture = forgemesh_core::material::TextureCanvas::new(res, res, Color::WHITE);
+            }
+            obj.texture.generate_test_image("uv_grid", Color::WHITE);
+            obj.has_custom_texture = true;
+            obj.tex_settings.image_name = "UV_Grid".to_string();
+        }
+        "generate_color_grid" => {
+            let res = req.get_usize("resolution").unwrap_or(obj.tex_settings.resolution as usize).clamp(32, 512);
+            if obj.texture.width != res || obj.texture.height != res {
+                obj.texture = forgemesh_core::material::TextureCanvas::new(res, res, Color::WHITE);
+            }
+            obj.texture.generate_test_image("color_grid", Color::WHITE);
+            obj.has_custom_texture = true;
+            obj.tex_settings.image_name = "Color_Grid".to_string();
+        }
+        "resize" => {
+            let res = req.get_usize("resolution").unwrap_or(256).clamp(32, 512);
+            obj.texture.resize(res, res);
+            obj.tex_settings.resolution = res as u32;
+        }
+        "flip_h" => { obj.texture.flip(true, false); obj.has_custom_texture = true; }
+        "flip_v" => { obj.texture.flip(false, true); obj.has_custom_texture = true; }
+        "rotate_cw" | "rotate" => { obj.texture.rotate_90(true); obj.has_custom_texture = true; }
+        "rotate_ccw" => { obj.texture.rotate_90(false); obj.has_custom_texture = true; }
+        "invert" | "invert_colors" => { obj.texture.invert_colors(); obj.has_custom_texture = true; }
+        "convert_grayscale" => { obj.texture.convert_image("grayscale"); obj.has_custom_texture = true; }
+        "convert_normal" => { obj.texture.convert_image("normal"); obj.has_custom_texture = true; }
+        "convert_height" => { obj.texture.convert_image("height"); obj.has_custom_texture = true; }
+        "convert_srgb_to_linear" => { obj.texture.convert_image("srgb_to_linear"); obj.has_custom_texture = true; }
+        "convert_linear_to_srgb" => { obj.texture.convert_image("linear_to_srgb"); obj.has_custom_texture = true; }
+        "make_seamless" => { obj.texture.make_seamless(); obj.tex_settings.seamless_tiling = true; obj.has_custom_texture = true; }
+        "pack" => { obj.tex_settings.packed = true; }
+        "unpack" => { obj.tex_settings.packed = false; }
+        "export_rgb" => {
+            let rgb = obj.texture.to_rgb_bytes();
+            let b64 = forgemesh_core::io_import::encode_base64(&rgb);
+            return ok_json(format!(
+                "\"id\":{},\"width\":{},\"height\":{},\"image_name\":\"{}\",\"rgb_b64\":\"{}\"",
+                id, obj.texture.width, obj.texture.height, escape_json(&obj.tex_settings.image_name), b64
+            ));
+        }
+        other => return err_json(&format!("Unknown texture_image_op '{}'", other)),
+    }
+    let out = serialize_tex_settings_json(obj);
+    st.rebuild_buffers();
+    ok_json(out)
+}
+
+fn cmd_uv_edit(st: &mut AppState, req: &JsonVal) -> String {
+    let id = match find_target_id(st, req, "id") {
+        Some(v) => v,
+        None => return err_json("No target object selected"),
+    };
+    let op = req.get_str("op").unwrap_or("").to_ascii_lowercase();
+    st.scene.push_undo(&format!("UV {}", op));
+    let (cam_right, cam_up) = {
+        let dir = (st.camera.target - st.camera.eye()).normalize();
+        let right = dir.cross(Vec3::Y).normalize();
+        let up = right.cross(dir).normalize();
+        (right, up)
+    };
+    let obj = match st.scene.objects.iter_mut().find(|o| o.id == id) {
+        Some(o) => o,
+        None => return err_json("Object not found"),
+    };
+    let msg: String = match op.as_str() {
+        "unwrap" => { obj.mesh.uv_unwrap(); "UV Unwrapped".into() }
+        "smart_project" | "smart_uv" => { obj.mesh.uv_unwrap_smart_box(); "Smart UV Projected".into() }
+        "cube_project" | "cube" => {
+            let sz = req.get_f32("cube_size").unwrap_or(2.0);
+            obj.mesh.uv_unwrap_cube(sz);
+            "Cube UV Projected".into()
+        }
+        "cylinder_project" | "cylinder" => { obj.mesh.uv_unwrap_cylindrical(); "Cylinder UV Projected".into() }
+        "sphere_project" | "sphere" => { obj.mesh.uv_unwrap_spherical(); "Sphere UV Projected".into() }
+        "project_from_view" | "view" => { obj.mesh.uv_project_from_view(cam_right, cam_up); "Projected UV from View".into() }
+        "pack_islands" | "pack" => { obj.mesh.uv_pack_islands(); "Packed UV Islands".into() }
+        "average_islands_scale" | "avg_scale" => { obj.mesh.uv_average_islands_scale(); "Averaged Island Scale".into() }
+        "minimize_stretch" | "relax" => {
+            let iters = req.get_usize("iterations").unwrap_or(6);
+            obj.mesh.uv_minimize_stretch(iters);
+            "Minimized UV Stretch".into()
+        }
+        "pin" => {
+            let n = obj.mesh.uv_pin(&[]);
+            format!("Pinned {} UV vertices", n)
+        }
+        "unpin" => {
+            let n = obj.mesh.uv_unpin();
+            format!("Unpinned {} UV vertices", n)
+        }
+        "stitch" => {
+            let thr = req.get_f32("threshold").unwrap_or(0.04);
+            let n = obj.mesh.uv_stitch(thr);
+            format!("Stitched {} UV pairs", n)
+        }
+        "mark_seam" | "seams" => {
+            let angle = req.get_f32("angle_deg").unwrap_or(45.0);
+            let n = obj.mesh.uv_mark_seam(&[], angle);
+            format!("Marked {} UV seams (total {})", n, obj.mesh.uv_seams.len())
+        }
+        "clear_seam" | "clear_seams" => {
+            let n = obj.mesh.uv_clear_seams();
+            format!("Cleared {} UV seams", n)
+        }
+        "reset" => { obj.mesh.uv_reset(); "Reset UVs to unit quad".into() }
+        "align_u" | "align_x" => { obj.mesh.uv_align("u"); "Aligned UVs (U)".into() }
+        "align_v" | "align_y" => { obj.mesh.uv_align("v"); "Aligned UVs (V)".into() }
+        "align" | "align_center" => { obj.mesh.uv_align("center"); "Aligned UVs (Center)".into() }
+        "mirror_u" | "mirror" => { obj.mesh.uv_flip(true, false); "Mirrored UVs (U)".into() }
+        "mirror_v" => { obj.mesh.uv_flip(false, true); "Mirrored UVs (V)".into() }
+        other => return err_json(&format!("Unknown uv_edit op '{}'", other)),
+    };
+    let pinned_count = obj.mesh.pinned_uvs.iter().filter(|&&b| b).count();
+    let seam_count = obj.mesh.uv_seams.len();
+    st.rebuild_buffers();
+    ok_json(format!(
+        "\"id\":{},\"message\":\"{}\",\"pinned_count\":{},\"seam_count\":{}",
+        id, escape_json(&msg), pinned_count, seam_count
+    ))
+}
+
 fn cmd_voxel_ops(st: &mut AppState, req: &JsonVal) -> String {
     let op = req.get_str("op").unwrap_or("add").to_ascii_lowercase();
     let c = req.get_vec3("color").unwrap_or([0.85, 0.25, 0.25]);
@@ -1861,6 +2191,11 @@ pub fn execute_json_command(raw: &str) -> String {
         "add_light" => cmd_add_light(&mut st, &req),
         "set_camera_pov" => cmd_set_camera_pov(&mut st, &req),
         "set_texture_image" => cmd_set_texture_image(&mut st, &req),
+        "texture_get_settings" => cmd_texture_get_settings(&mut st, &req),
+        "texture_update" => cmd_texture_update(&mut st, &req),
+        "texture_node" => cmd_texture_node(&mut st, &req),
+        "texture_image_op" => cmd_texture_image_op(&mut st, &req),
+        "uv_edit" => cmd_uv_edit(&mut st, &req),
         "set_ai_watch" => cmd_set_ai_watch(&mut st, &req),
         "flush_tweens" => cmd_flush_tweens(&mut st),
         "ai_focus" => cmd_ai_focus(&mut st, &req),
