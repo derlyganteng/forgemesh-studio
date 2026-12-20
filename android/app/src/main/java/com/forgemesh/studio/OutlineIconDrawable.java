@@ -667,6 +667,15 @@ public class OutlineIconDrawable extends Drawable {
             c.drawLine(12.0f, 3.8f, 12.0f, 20.2f, subtle);
             c.drawRoundRect(rf(3.6f, 6.6f, 9.2f, 17.4f), 1.8f, 1.8f, stroke);
             c.drawRoundRect(rf(14.8f, 6.6f, 20.4f, 17.4f), 1.8f, 1.8f, stroke);
+        } else if ("brush_size_down".equals(k)) {
+            // Brush radius minus: circle + minus
+            c.drawCircle(12.0f, 12.0f, 7.2f, stroke);
+            c.drawLine(8.6f, 12.0f, 15.4f, 12.0f, stroke);
+        } else if ("brush_size_up".equals(k)) {
+            // Brush radius plus: circle + plus
+            c.drawCircle(12.0f, 12.0f, 8.2f, stroke);
+            c.drawLine(8.4f, 12.0f, 15.6f, 12.0f, stroke);
+            c.drawLine(12.0f, 8.4f, 12.0f, 15.6f, stroke);
         } else if ("mode_sculpt".equals(k) || "smooth".equals(k) || k.startsWith("brush_")) {
             c.drawCircle(12.0f, 12.0f, 8.0f, stroke);
             c.drawOval(rf(4.0f, 8.8f, 20.0f, 15.2f), subtle);
@@ -674,12 +683,125 @@ public class OutlineIconDrawable extends Drawable {
             c.drawRoundRect(rf(3.6f, 10.6f, 20.4f, 19.4f), 2.0f, 2.0f, stroke);
             c.drawRoundRect(rf(5.8f, 6.4f, 10.4f, 10.6f), 1.2f, 1.2f, stroke);
             c.drawRoundRect(rf(13.6f, 6.4f, 18.2f, 10.6f), 1.2f, 1.2f, stroke);
+        } else if ("edit_paint_brush".equals(k)) {
+            // Artist Paintbrush: angled handle + ferrule + tapered bristle tip
+            Path handle = new Path();
+            handle.moveTo(19.6f, 4.4f);
+            handle.lineTo(11.6f, 12.4f);
+            handle.lineTo(13.6f, 14.4f);
+            handle.lineTo(20.6f, 6.2f);
+            handle.close();
+            c.drawPath(handle, stroke);
+            c.drawLine(10.6f, 11.4f, 14.6f, 15.4f, stroke);
+            Path tip = new Path();
+            tip.moveTo(11.4f, 12.6f);
+            tip.quadTo(7.2f, 13.0f, 6.4f, 16.6f);
+            tip.quadTo(5.8f, 19.2f, 3.8f, 19.8f);
+            tip.quadTo(8.2f, 20.4f, 11.0f, 17.8f);
+            tip.quadTo(12.6f, 16.2f, 13.4f, 14.6f);
+            tip.close();
+            c.drawPath(tip, stroke);
+        } else if ("edit_paint_bucket".equals(k)) {
+            // Paint Bucket: tilted bucket + handle + pouring paint drop
+            Path bkt = new Path();
+            bkt.moveTo(5.2f, 11.6f);
+            bkt.lineTo(11.8f, 5.0f);
+            bkt.lineTo(18.0f, 11.2f);
+            bkt.lineTo(11.4f, 17.8f);
+            bkt.close();
+            c.drawPath(bkt, stroke);
+            c.drawLine(8.2f, 4.6f, 11.8f, 8.2f, stroke);
+            Path drop = new Path();
+            drop.moveTo(19.2f, 14.2f);
+            drop.quadTo(21.2f, 17.2f, 19.2f, 19.2f);
+            drop.quadTo(17.2f, 17.2f, 19.2f, 14.2f);
+            drop.close();
+            c.drawPath(drop, fill);
+        } else if ("edit_paint_smudge".equals(k)) {
+            // Smudge / Blend: soft swirling blend stroke + fingertip dot
+            Path sw1 = new Path();
+            sw1.moveTo(4.2f, 16.4f);
+            sw1.cubicTo(7.4f, 10.0f, 11.2f, 18.8f, 15.8f, 11.2f);
+            c.drawPath(sw1, stroke);
+            Path sw2 = new Path();
+            sw2.moveTo(6.2f, 19.4f);
+            sw2.cubicTo(10.0f, 15.2f, 13.6f, 20.6f, 18.8f, 14.8f);
+            c.drawPath(sw2, subtle);
+            c.drawCircle(17.4f, 7.4f, 2.6f, stroke);
+        } else if ("edit_paint_erase".equals(k)) {
+            // Tilted Studio Eraser + clean baseline
+            Path er = new Path();
+            er.moveTo(4.6f, 14.4f);
+            er.lineTo(13.0f, 6.0f);
+            er.quadTo(14.4f, 4.6f, 15.8f, 6.0f);
+            er.lineTo(19.4f, 9.6f);
+            er.quadTo(20.8f, 11.0f, 19.4f, 12.4f);
+            er.lineTo(12.2f, 19.6f);
+            er.lineTo(7.6f, 19.6f);
+            er.lineTo(4.6f, 16.6f);
+            er.quadTo(3.6f, 15.6f, 4.6f, 14.4f);
+            er.close();
+            c.drawPath(er, stroke);
+            c.drawLine(9.4f, 9.8f, 15.6f, 16.0f, subtle);
+            c.drawLine(12.2f, 19.6f, 20.2f, 19.6f, stroke);
+        } else if ("edit_paint_eyedrop".equals(k)) {
+            // Eyedropper Pipette
+            c.drawLine(14.2f, 6.2f, 17.8f, 9.8f, stroke);
+            Path bulb = new Path();
+            bulb.moveTo(15.2f, 7.2f);
+            bulb.lineTo(17.6f, 4.8f);
+            bulb.quadTo(19.2f, 3.6f, 20.2f, 4.8f);
+            bulb.quadTo(21.2f, 6.0f, 19.8f, 7.4f);
+            bulb.lineTo(17.2f, 9.4f);
+            c.drawPath(bulb, stroke);
+            Path tube = new Path();
+            tube.moveTo(14.8f, 8.2f);
+            tube.lineTo(7.2f, 15.8f);
+            tube.lineTo(4.8f, 19.2f);
+            tube.lineTo(8.2f, 16.8f);
+            tube.lineTo(15.8f, 9.2f);
+            c.drawPath(tube, stroke);
+        } else if ("edit_paint_grad".equals(k)) {
+            // Linear Gradient Frame
+            c.drawRoundRect(rf(4.0f, 4.0f, 20.0f, 20.0f), 2.6f, 2.6f, stroke);
+            c.drawRect(rf(4.8f, 4.8f, 9.4f, 19.2f), fill);
+            c.drawLine(12.6f, 5.2f, 12.6f, 18.8f, stroke);
+            c.drawLine(16.0f, 5.2f, 16.0f, 18.8f, subtle);
+        } else if ("paint_fill".equals(k)) {
+            // Fill All Mesh: rounded cube/frame filled lower half + sparkle
+            c.drawRoundRect(rf(4.0f, 4.0f, 20.0f, 20.0f), 2.8f, 2.8f, stroke);
+            c.drawRoundRect(rf(5.2f, 12.0f, 18.8f, 18.8f), 1.4f, 1.4f, fill);
+            c.drawCircle(12.0f, 8.2f, 1.4f, stroke);
+        } else if ("paint_color_wheel".equals(k)) {
+            // Circular Color Wheel Picker: outer hue ring + 6 radial spokes + center selector dot
+            c.drawCircle(12.0f, 12.0f, 8.4f, stroke);
+            c.drawCircle(12.0f, 12.0f, 3.6f, stroke);
+            for (int i = 0; i < 6; i++) {
+                double a = i * Math.PI / 3.0;
+                c.drawLine(
+                    12.0f + (float) Math.cos(a) * 3.8f, 12.0f + (float) Math.sin(a) * 3.8f,
+                    12.0f + (float) Math.cos(a) * 8.2f, 12.0f + (float) Math.sin(a) * 8.2f,
+                    subtle);
+            }
+            c.drawCircle(12.0f, 12.0f, 1.5f, fill);
         } else if ("mode_paint".equals(k) || k.startsWith("paint_")) {
             c.drawCircle(12.0f, 12.0f, 8.0f, stroke);
             c.drawCircle(9.0f, 9.6f, 1.4f, fill);
             c.drawCircle(14.8f, 9.2f, 1.4f, fill);
             c.drawCircle(9.2f, 14.6f, 1.4f, fill);
-        } else if ("mode_rig".equals(k) || "bone_select".equals(k) || "bone_add".equals(k) || k.startsWith("rig_")) {
+        } else if ("bone_add".equals(k)) {
+            // Octahedral Bone + crisp '+' badge
+            c.drawCircle(6.2f, 17.8f, 2.0f, stroke);
+            Path b = new Path();
+            b.moveTo(7.8f, 16.2f);
+            b.lineTo(9.2f, 11.4f);
+            b.lineTo(14.2f, 9.8f);
+            b.lineTo(12.4f, 14.8f);
+            b.close();
+            c.drawPath(b, stroke);
+            c.drawLine(17.6f, 4.2f, 17.6f, 9.8f, stroke);
+            c.drawLine(14.8f, 7.0f, 20.4f, 7.0f, stroke);
+        } else if ("mode_rig".equals(k) || "bone_select".equals(k) || k.startsWith("rig_")) {
             // SF Octahedral Armature Bone (diagonal joint-to-joint)
             c.drawCircle(6.8f, 17.2f, 2.2f, stroke);
             c.drawCircle(17.2f, 6.8f, 1.8f, stroke);
