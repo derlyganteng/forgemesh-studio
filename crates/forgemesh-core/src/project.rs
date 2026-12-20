@@ -175,6 +175,21 @@ pub fn save_project_json(scene: &Scene) -> String {
             ));
         }
 
+        // Rigid Body Physics
+        if obj.physics.body_type != crate::physics::RigidBodyType::None {
+            out.push_str(&format!(
+                "\"phys\":{{\"t\":\"{}\",\"sh\":\"{}\",\"m\":{:.3},\"b\":{:.3},\"f\":{:.3},\"iv\":[{:.3},{:.3},{:.3}]}},",
+                obj.physics.body_type.as_str(),
+                obj.physics.shape.as_str(),
+                obj.physics.mass,
+                obj.physics.bounciness,
+                obj.physics.friction,
+                obj.physics.initial_velocity.x,
+                obj.physics.initial_velocity.y,
+                obj.physics.initial_velocity.z,
+            ));
+        }
+
         // Animation keyframes
         out.push_str("\"keys\":[");
         for (ki, kf) in obj.anim_track.keyframes.iter().enumerate() {
@@ -360,6 +375,20 @@ pub fn load_project_json(raw: &str) -> Result<Scene, String> {
                     obj.has_custom_texture = true;
                 }
             }
+        }
+
+        if let Some(ph) = item.get("phys") {
+            obj.physics.body_type = crate::physics::RigidBodyType::from_str_loose(
+                ph.get("t").and_then(|v| v.as_str()).unwrap_or("None")
+            );
+            obj.physics.shape = crate::physics::ColliderShape::from_str_loose(
+                ph.get("sh").and_then(|v| v.as_str()).unwrap_or("Auto")
+            );
+            obj.physics.mass = ph.get("m").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            obj.physics.bounciness = ph.get("b").and_then(|v| v.as_f64()).unwrap_or(0.35) as f32;
+            obj.physics.friction = ph.get("f").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+            obj.physics.initial_velocity = j_vec3(ph.get("iv"), Vec3::ZERO);
+            obj.physics.velocity = obj.physics.initial_velocity;
         }
 
         if let Some(ka) = item.get("keys").and_then(|v| v.as_array()) {
