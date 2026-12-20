@@ -987,19 +987,41 @@ impl Scene {
         selected_faces: &HashSet<usize>,
         uv_checker: bool,
     ) -> (Vec<f32>, Vec<u8>, u32, u32) {
+        let (out, atlas, w, h, _) = self.build_gl_pbr_vertex_buffer_with_atlas_and_vfx(
+            anim_time_sec, edit_mode_active, selected_faces, uv_checker,
+        );
+        (out, atlas, w, h)
+    }
+
+    pub fn build_gl_pbr_vertex_buffer_with_atlas_and_vfx(
+        &self,
+        anim_time_sec: Option<f32>,
+        edit_mode_active: bool,
+        selected_faces: &HashSet<usize>,
+        uv_checker: bool,
+    ) -> (Vec<f32>, Vec<u8>, u32, u32, std::collections::HashMap<u64, (f32, f32, f32, f32)>) {
         let mut tex_obj_ids: Vec<u64> = Vec::new();
         for obj in &self.objects {
             if obj.visible && obj.is_renderable_mesh() && obj.has_custom_texture {
-                if tex_obj_ids.len() < 16 {
+                if tex_obj_ids.len() < 12 {
                     tex_obj_ids.push(obj.id);
                 }
             }
         }
-        let (grid, tile_px): (usize, usize) = if tex_obj_ids.is_empty() {
+        let mut vfx_tex_ids: Vec<u64> = Vec::new();
+        for em in &self.vfx.emitters {
+            if em.enabled && em.custom_texture.is_some() {
+                if tex_obj_ids.len() + vfx_tex_ids.len() < 16 {
+                    vfx_tex_ids.push(em.id);
+                }
+            }
+        }
+        let total_slots = tex_obj_ids.len() + vfx_tex_ids.len();
+        let (grid, tile_px): (usize, usize) = if total_slots == 0 {
             (1, 1)
-        } else if tex_obj_ids.len() == 1 {
+        } else if total_slots == 1 {
             (1, 256)
-        } else if tex_obj_ids.len() <= 4 {
+        } else if total_slots <= 4 {
             (2, 256)
         } else {
             (4, 256)
@@ -1023,6 +1045,35 @@ impl Scene {
                             atlas[idx + 2] = (c.b.clamp(0.0, 1.0) * 255.0).round() as u8;
                             atlas[idx + 3] = 255;
                         }
+                    }
+                }
+            }
+        }
+        let mut vfx_tex_rects = std::collections::HashMap::new();
+        if !vfx_tex_ids.is_empty() {
+            let base_slot = tex_obj_ids.len();
+            let inv_grid = 1.0 / (grid as f32);
+            for (vi, &eid) in vfx_tex_ids.iter().enumerate() {
+                let slot = base_slot + vi;
+                if let Some(em) = self.vfx.emitters.iter().find(|e| e.id == eid) {
+                    if let Some(ref tex) = em.custom_texture {
+                        let tx = (slot % grid) * tile_px;
+                        let ty = (slot / grid) * tile_px;
+                        for py in 0..tile_px {
+                            let v = (py as f32 + 0.5) / (tile_px as f32);
+                            for px in 0..tile_px {
+                                let u = (px as f32 + 0.5) / (tile_px as f32);
+                                let c = tex.sample_bilinear(u, v);
+                                let idx = ((ty + py) * atlas_w + (tx + px)) * 4;
+                                atlas[idx] = c[0];
+                                atlas[idx + 1] = c[1];
+                                atlas[idx + 2] = c[2];
+                                atlas[idx + 3] = c[3];
+                            }
+                        }
+                        let u0 = (slot % grid) as f32 * inv_grid;
+                        let v0 = (slot / grid) as f32 * inv_grid;
+                        vfx_tex_rects.insert(eid, (u0, v0, inv_grid, inv_grid));
                     }
                 }
             }
@@ -1123,6 +1174,6 @@ impl Scene {
                 }
             }
         }
-        (out, atlas, atlas_w as u32, atlas_h as u32)
+        (out, atlas, atlas_w as u32, atlas_h as u32, vfx_tex_rects)
     }
 }
