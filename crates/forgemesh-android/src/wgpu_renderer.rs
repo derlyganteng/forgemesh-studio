@@ -518,7 +518,9 @@ struct VsOut {
 fn vs_main(in: VsIn) -> VsOut {
     var out: VsOut;
     var cp = u.vp * vec4<f32>(in.pos, 1.0);
-    cp.z = cp.z * 0.5 + cp.w * 0.5;
+    let gl_z = cp.z * 0.5 + cp.w * 0.5;
+    let ndc_z = clamp(gl_z / max(abs(cp.w), 0.0001), 0.0, 1.0);
+    cp.z = (0.0002 + ndc_z * 0.012) * cp.w;
     out.clip_pos = cp;
     out.world_pos = in.pos;
     out.world_n = in.normal;
@@ -568,6 +570,7 @@ pub struct WgpuRenderer {
     grid_pipeline: wgpu::RenderPipeline,
     line_depth_pipeline: wgpu::RenderPipeline,
     line_overlay_pipeline: wgpu::RenderPipeline,
+    gizmo_depth_pipeline: wgpu::RenderPipeline,
     gizmo_solid_pipeline: wgpu::RenderPipeline,
 
     grid_buf: wgpu::Buffer,
@@ -583,7 +586,9 @@ pub struct WgpuRenderer {
     gizmo_buf: Option<wgpu::Buffer>,
     gizmo_vert_count: u32,
     gizmo_solid_buf: Option<wgpu::Buffer>,
+    gizmo_solid_cap: usize,
     gizmo_solid_vert_count: u32,
+    pub last_gizmo_generation: u64,
 
     pub last_generation: u64,
     pub backend_label: String,
@@ -982,6 +987,41 @@ impl WgpuRendererHost {
                 wgpu::VertexAttribute { offset: 24, shader_location: 2, format: wgpu::VertexFormat::Float32x4 },
             ],
         };
+        let gizmo_depth_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("GizmoDepthPrepassPipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &gizmo_solid_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[gizmo_solid_layout.clone()],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &gizmo_solid_shader,
+                entry_point: Some("fs_gizmo"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::empty(),
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
         let gizmo_solid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("GizmoSolidPipeline"),
             layout: Some(&pipeline_layout),
@@ -1008,7 +1048,7 @@ impl WgpuRendererHost {
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
+                depth_write_enabled: false,
                 depth_compare: wgpu::CompareFunction::LessEqual,
                 stencil: Default::default(),
                 bias: Default::default(),
@@ -1045,6 +1085,7 @@ impl WgpuRendererHost {
             grid_pipeline,
             line_depth_pipeline,
             line_overlay_pipeline,
+            gizmo_depth_pipeline,
             gizmo_solid_pipeline,
             grid_buf,
             grid_vert_count,
@@ -1059,7 +1100,9 @@ impl WgpuRendererHost {
             gizmo_buf: None,
             gizmo_vert_count: 0,
             gizmo_solid_buf: None,
+            gizmo_solid_cap: 0,
             gizmo_solid_vert_count: 0,
+            last_gizmo_generation: 0,
             last_generation: 0,
             backend_label,
             is_srgb_surface,
@@ -1186,16 +1229,31 @@ impl WgpuRendererHost {
             None
         };
 
+        self.upload_gizmo_solid(generation, gizmo_solid_f32);
+    }
+
+    pub fn upload_gizmo_solid(&mut self, gizmo_gen: u64, gizmo_solid_f32: &[f32]) {
+        let r = &mut self.renderer;
+        r.last_gizmo_generation = gizmo_gen;
         r.gizmo_solid_vert_count = (gizmo_solid_f32.len() / 10) as u32;
-        r.gizmo_solid_buf = if r.gizmo_solid_vert_count > 0 {
-            Some(r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        if r.gizmo_solid_vert_count == 0 {
+            return;
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(gizmo_solid_f32);
+        if r.gizmo_solid_buf.is_none() || bytes.len() > r.gizmo_solid_cap {
+            let new_cap = bytes.len().max(65536).next_power_of_two();
+            let buf = r.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("GizmoSolidVBO"),
-                contents: bytemuck::cast_slice(gizmo_solid_f32),
-                usage: wgpu::BufferUsages::VERTEX,
-            }))
-        } else {
-            None
-        };
+                size: new_cap as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            r.queue.write_buffer(&buf, 0, bytes);
+            r.gizmo_solid_buf = Some(buf);
+            r.gizmo_solid_cap = new_cap;
+        } else if let Some(ref buf) = r.gizmo_solid_buf {
+            r.queue.write_buffer(buf, 0, bytes);
+        }
     }
 
     pub fn render(
@@ -1326,7 +1384,7 @@ impl WgpuRendererHost {
                 }
             }
 
-            // 6. 3D Axis-Constrained XYZ Gizmos (always rendered cleanly on top)
+            // 6. 3D Line Overlay Gizmos (Knife preview, Octahedral Bones)
             if r.gizmo_vert_count > 0 {
                 if let Some(ref gb) = r.gizmo_buf {
                     pass.set_pipeline(&r.line_overlay_pipeline);
@@ -1335,36 +1393,20 @@ impl WgpuRendererHost {
                     pass.draw(0..r.gizmo_vert_count, 0..1);
                 }
             }
-        }
 
-        // 7. Solid 3D Transform Gizmos (cleared depth so always on top, with real 3D self-occlusion)
-        if r.gizmo_solid_vert_count > 0 {
-            if let Some(ref gsb) = r.gizmo_solid_buf {
-                let mut gpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("GizmoSolidPass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &r.depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                gpass.set_pipeline(&r.gizmo_solid_pipeline);
-                gpass.set_bind_group(0, &r.uniform_bg, &[]);
-                gpass.set_vertex_buffer(0, gsb.slice(..));
-                gpass.draw(0..r.gizmo_solid_vert_count, 0..1);
+            // 7. Shaded Semi-Transparent 3D Solid Transform Gizmos (single-pass depth pre-pass + alpha pass, zero flicker)
+            if r.gizmo_solid_vert_count > 0 {
+                if let Some(ref gsb) = r.gizmo_solid_buf {
+                    pass.set_pipeline(&r.gizmo_depth_pipeline);
+                    pass.set_bind_group(0, &r.uniform_bg, &[]);
+                    pass.set_vertex_buffer(0, gsb.slice(..));
+                    pass.draw(0..r.gizmo_solid_vert_count, 0..1);
+
+                    pass.set_pipeline(&r.gizmo_solid_pipeline);
+                    pass.set_bind_group(0, &r.uniform_bg, &[]);
+                    pass.set_vertex_buffer(0, gsb.slice(..));
+                    pass.draw(0..r.gizmo_solid_vert_count, 0..1);
+                }
             }
         }
 
