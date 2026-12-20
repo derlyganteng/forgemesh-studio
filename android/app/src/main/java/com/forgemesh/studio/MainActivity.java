@@ -4130,8 +4130,10 @@ public class MainActivity extends Activity {
             applyThemeLive();
             showSettingsModal();
         });
-        ((LinearLayout.LayoutParams) myChip.getLayoutParams()).leftMargin = dp(4);
-        themeChips.addView(myChip);
+        LinearLayout.LayoutParams myLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        myLp.leftMargin = dp(4);
+        themeChips.addView(myChip, myLp);
         themeRow.addView(themeChips);
         body.addView(themeRow);
 
@@ -4161,7 +4163,7 @@ public class MainActivity extends Activity {
         sensCtrls.setGravity(Gravity.CENTER_VERTICAL);
         sensCtrls.addView(makeWinIconCtrl("minus", v -> {
             orbitSensitivity = Math.max(0.4f, Math.round((orbitSensitivity - 0.2f) * 10f) / 10f);
-            glView.setOrbitSensitivity(orbitSensitivity);
+            if (glView != null) glView.setOrbitSensitivity(orbitSensitivity);
             saveStudioPrefs();
             showSettingsModal();
         }));
@@ -4174,7 +4176,7 @@ public class MainActivity extends Activity {
         sensCtrls.addView(sensVal);
         sensCtrls.addView(makeWinIconCtrl("plus", v -> {
             orbitSensitivity = Math.min(2.4f, Math.round((orbitSensitivity + 0.2f) * 10f) / 10f);
-            glView.setOrbitSensitivity(orbitSensitivity);
+            if (glView != null) glView.setOrbitSensitivity(orbitSensitivity);
             saveStudioPrefs();
             showSettingsModal();
         }));
@@ -4184,7 +4186,7 @@ public class MainActivity extends Activity {
         LinearLayout invRow = makeSettingsRow("Invert Orbit Y", "Flip vertical pitch drag");
         invRow.addView(makeStudioToggleChip(invertOrbitY ? "ON" : "OFF", invertOrbitY, v -> {
             invertOrbitY = !invertOrbitY;
-            glView.setInvertOrbitY(invertOrbitY);
+            if (glView != null) glView.setInvertOrbitY(invertOrbitY);
             saveStudioPrefs();
             showSettingsModal();
         }));
@@ -4258,7 +4260,7 @@ public class MainActivity extends Activity {
             String info = NativeBridge.wgpuBackendInfo();
             if (info != null && !info.trim().isEmpty()) backend = info.trim();
         } catch (Exception ignored) {}
-        engInfo.setText("ForgeMesh Studio v3.1  •  " + backend);
+        engInfo.setText("ForgeMesh Studio v5.5.2  •  " + backend);
         engInfo.setTextSize(10.5f);
         engInfo.setTypeface(Typeface.MONOSPACE);
         engInfo.setTextColor(Color.parseColor("#9C9C9C"));
@@ -4285,8 +4287,8 @@ public class MainActivity extends Activity {
             orbitSensitivity = 1.0f;
             invertOrbitY = false;
             defaultShadingIdx = 0;
-            glView.setOrbitSensitivity(orbitSensitivity);
-            glView.setInvertOrbitY(invertOrbitY);
+            if (glView != null) glView.setOrbitSensitivity(orbitSensitivity);
+            if (glView != null) glView.setInvertOrbitY(invertOrbitY);
             if (statsBadge != null) statsBadge.setVisibility(View.VISIBLE);
             saveStudioPrefs();
             applyThemeLive();
@@ -4306,6 +4308,7 @@ public class MainActivity extends Activity {
             dp(360), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
         modalOverlay.addView(card, lp);
         modalOverlay.setVisibility(View.VISIBLE);
+        modalOverlay.bringToFront();
     }
 
     private void copyTextToClipboard(String label, String text) {
