@@ -915,11 +915,9 @@ impl AppState {
                 for k in 0..4 {
                     let a = ring[k];
                     let b_pt = ring[(k + 1) % 4];
-                    // Head to collar
+                    // Crisp octahedral wireframe edges
                     gizmo.extend_from_slice(&[h.x, h.y, h.z, r, g, b, a.x, a.y, a.z, r, g, b]);
-                    // Collar ring
                     gizmo.extend_from_slice(&[a.x, a.y, a.z, r, g, b, b_pt.x, b_pt.y, b_pt.z, r, g, b]);
-                    // Collar to tail tip
                     gizmo.extend_from_slice(&[a.x, a.y, a.z, r, g, b, tail.x, tail.y, tail.z, r, g, b]);
                 }
                 // Joint diamond highlight at head & tail
@@ -967,9 +965,71 @@ impl AppState {
         (self.camera.distance * 0.25).clamp(0.65, 3.0)
     }
 
+    fn append_bone_solids(&self, solid: &mut Vec<f32>, anim_t: Option<f32>) {
+        for obj in &self.scene.objects {
+            if !obj.visible || obj.skeleton.bones.is_empty() { continue; }
+            let is_active_obj = self.scene.selected_id == Some(obj.id);
+            let m = obj.transform.matrix();
+            let rots_override = if let (Some(tm), Some(clip)) = (anim_t, &obj.clip) {
+                Some(clip.sample(tm, obj.skeleton.bones.len()))
+            } else {
+                None
+            };
+            let segs = obj.skeleton.posed_segments(rots_override.as_ref());
+            for (bi, &(lh, lt)) in segs.iter().enumerate() {
+                let h = m.transform_point(lh);
+                let tail = m.transform_point(lt);
+                let axis = tail - h;
+                let len = axis.length();
+                if len < 1e-4 { continue; }
+                let dir = axis * (1.0 / len);
+                let ref_up = if dir.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+                let u = dir.cross(ref_up).normalize();
+                let v = dir.cross(u).normalize();
+
+                let is_sel_bone = is_active_obj && self.selected_bone == Some(bi);
+                let rgba: [f32; 4] = if is_sel_bone {
+                    [0.24, 0.88, 1.0, 0.68]
+                } else if is_active_obj {
+                    [0.86, 0.89, 0.94, 0.46]
+                } else {
+                    [0.52, 0.56, 0.64, 0.34]
+                };
+                let joint_rgba = if is_sel_bone {
+                    [1.0, 0.72, 0.22, 0.88]
+                } else {
+                    [rgba[0], rgba[1], rgba[2], (rgba[3] + 0.16).min(0.85)]
+                };
+
+                let collar = h + dir * (len * 0.22);
+                let rad = (len * 0.11).clamp(0.04, 0.18);
+                let ring = [
+                    collar + u * rad,
+                    collar + v * rad,
+                    collar - u * rad,
+                    collar - v * rad,
+                ];
+                for k in 0..4 {
+                    let a = ring[k];
+                    let b_pt = ring[(k + 1) % 4];
+                    let n1 = (a - h).cross(b_pt - h);
+                    let n1 = if n1.length() > 1e-6 { n1.normalize() } else { dir };
+                    push_gizmo_tri(solid, h, a, b_pt, n1, rgba);
+                    let n2 = (b_pt - tail).cross(a - tail);
+                    let n2 = if n2.length() > 1e-6 { n2.normalize() } else { dir };
+                    push_gizmo_tri(solid, a, tail, b_pt, n2, rgba);
+                }
+                let jr = (rad * 0.55).clamp(0.025, 0.085);
+                push_gizmo_sphere(solid, h, jr, joint_rgba);
+                push_gizmo_sphere(solid, tail, jr * 0.82, joint_rgba);
+            }
+        }
+    }
+
     fn rebuild_gizmo_solid_buf(&mut self, anim_t: Option<f32>) {
         let mut solid: Vec<f32> = Vec::new();
         self.last_gizmo_cam_dist = self.camera.distance;
+        self.append_bone_solids(&mut solid, anim_t);
         if !matches!(self.active_tool.as_str(), "move" | "rotate" | "scale" | "gizmo") {
             self.last_gizmo_solid_buf = solid;
             return;
@@ -1674,7 +1734,7 @@ pub extern "C" fn forgemesh_viewport_touch(
             return 0;
         }
         if mode == "rig" {
-            if app.selected_bone.is_some() {
+            if tool != "bone_place" && app.selected_bone.is_some() {
                 app.selected_bone = None;
                 app.gizmo_axis_lock = None;
                 app.rebuild_buffers();
@@ -1885,7 +1945,16 @@ pub extern "C" fn forgemesh_viewport_touch(
                     if !obj.skeleton.bones.is_empty() {
                         let bi = bi_opt.unwrap_or(0).min(obj.skeleton.bones.len() - 1);
                         if let Some(md) = move_delta {
+                            let old_tail = obj.skeleton.bones[bi].rest_tail;
                             obj.skeleton.bones[bi].rest_tail += md;
+                            // Keep connected child bones attached to parent tail (Blender style)
+                            for ci in 0..obj.skeleton.bones.len() {
+                                if obj.skeleton.bones[ci].parent == Some(bi)
+                                    && obj.skeleton.bones[ci].rest_head.distance(old_tail) < 0.08
+                                {
+                                    obj.skeleton.bones[ci].rest_head += md;
+                                }
+                            }
                             obj.skeleton.auto_weight_mesh(&mut obj.mesh);
                         } else if let Some(rd) = rot_delta_deg {
                             obj.skeleton.bones[bi].local_rotation_deg += rd;
@@ -1931,7 +2000,7 @@ pub extern "C" fn forgemesh_viewport_touch(
         tool.as_str(),
         "edit_paint_bucket" | "edit_paint_brush" | "edit_paint_smudge" | "edit_paint_erase" | "edit_paint_eyedrop"
     );
-    if (mode == "edit" || mode == "paint") && is_edit_paint_tool {
+    if mode == "paint" && is_edit_paint_tool {
         if let Some((hit_id, fi, hit_pt, _)) = app.raycast_scene_face(orig, dir) {
             let col = app.paint_color;
             let rad = app.brush_radius;
@@ -2047,27 +2116,29 @@ pub extern "C" fn forgemesh_viewport_touch(
         return 0;
     }
 
-    // 2b. Rig Mode tap-to-select bone or tap-to-place/extrude bone in 3D
-    if mode == "rig" && phase == 0 && (tool == "bone_select" || tool == "bone_place") {
+    // 2b. Rig Mode: Blender-style Bone Select (tap) & Draw/Extrude Bone (tap or drag Head->Tail)
+    if mode == "rig" && (tool == "bone_select" || tool == "bone_place") {
         let vp = app.camera.view_proj(aspect);
-        if tool == "bone_select" {
+        if tool == "bone_select" && phase == 0 {
             let mut best_bi: Option<usize> = None;
-            let mut best_d = 0.16f32;
+            let mut best_d = 0.22f32;
             if let Some(obj) = app.scene.selected() {
                 let m = obj.transform.matrix();
                 let segs = obj.skeleton.posed_segments(None);
                 for (bi, &(lh, lt)) in segs.iter().enumerate() {
-                    let mid = m.transform_point((lh + lt) * 0.5);
-                    let mvp = vp.m;
-                    let cx = mvp[0][0]*mid.x + mvp[1][0]*mid.y + mvp[2][0]*mid.z + mvp[3][0];
-                    let cy = mvp[0][1]*mid.x + mvp[1][1]*mid.y + mvp[2][1]*mid.z + mvp[3][1];
-                    let cw = mvp[0][3]*mid.x + mvp[1][3]*mid.y + mvp[2][3]*mid.z + mvp[3][3];
-                    if cw > 1e-4 {
-                        let (px, py) = (cx / cw, cy / cw);
-                        let d = ((px - ndc_x).powi(2) + (py - ndc_y).powi(2)).sqrt();
-                        if d < best_d {
-                            best_d = d;
-                            best_bi = Some(bi);
+                    for pt in [lh, (lh + lt) * 0.5, lt] {
+                        let wp = m.transform_point(pt);
+                        let mvp = vp.m;
+                        let cx = mvp[0][0]*wp.x + mvp[1][0]*wp.y + mvp[2][0]*wp.z + mvp[3][0];
+                        let cy = mvp[0][1]*wp.x + mvp[1][1]*wp.y + mvp[2][1]*wp.z + mvp[3][1];
+                        let cw = mvp[0][3]*wp.x + mvp[1][3]*wp.y + mvp[2][3]*wp.z + mvp[3][3];
+                        if cw > 1e-4 {
+                            let (px, py) = (cx / cw, cy / cw);
+                            let d = ((px - ndc_x).powi(2) + (py - ndc_y).powi(2)).sqrt();
+                            if d < best_d {
+                                best_d = d;
+                                best_bi = Some(bi);
+                            }
                         }
                     }
                 }
@@ -2078,34 +2149,71 @@ pub extern "C" fn forgemesh_viewport_touch(
                 return 1;
             }
         } else if tool == "bone_place" {
-            // Intersect ray with camera-facing plane passing through object center
+            // Auto-select first renderable mesh if nothing (or a non-mesh) is selected
+            let need_mesh = app.scene.selected().map(|o| !o.is_renderable_mesh()).unwrap_or(true);
+            if need_mesh {
+                if let Some(mid) = app.scene.objects.iter().find(|o| o.visible && o.is_renderable_mesh()).map(|o| o.id) {
+                    app.scene.select_single(mid);
+                }
+            }
             let eye = app.camera.eye();
             let fwd = (app.camera.target - eye).normalize();
             let center = app.scene.selected().map(|o| o.transform.position).unwrap_or(Vec3::ZERO);
             let denom = dir.dot(fwd);
             if denom.abs() > 1e-4 {
                 let t_hit = (center - orig).dot(fwd) / denom;
-                if t_hit > 0.1 && t_hit < 50.0 {
+                if t_hit > 0.05 && t_hit < 120.0 {
                     let world_pt = orig + dir * t_hit;
-                    app.scene.push_undo("Place Bone");
-                    let cur_bi = app.selected_bone;
-                    if let Some(obj) = app.scene.selected_mut() {
-                        let local_pt = world_pt - obj.transform.position;
-                        let new_idx = if obj.skeleton.bones.is_empty() {
-                            let h = Vec3::new(local_pt.x, (local_pt.y - 0.5).max(-1.0), local_pt.z);
-                            obj.skeleton.add_bone("Root", None, h, local_pt)
-                        } else {
-                            let parent = cur_bi.unwrap_or(obj.skeleton.bones.len() - 1).min(obj.skeleton.bones.len() - 1);
-                            let head = obj.skeleton.bones[parent].rest_tail;
-                            let name = format!("Bone_{}", obj.skeleton.bones.len() + 1);
-                            obj.skeleton.add_bone(name, Some(parent), head, local_pt)
-                        };
-                        obj.skeleton.auto_weight_mesh(&mut obj.mesh);
-                        app.selected_bone = Some(new_idx);
-                        app.rebuild_buffers();
+                    if phase == 0 {
+                        app.scene.push_undo("Draw Bone");
+                        let cur_bi = app.selected_bone;
+                        if let Some(obj) = app.scene.selected_mut() {
+                            let local_pt = world_pt - obj.transform.position;
+                            let new_idx = if obj.skeleton.bones.is_empty() {
+                                let tail = local_pt + Vec3::new(0.0, 0.65, 0.0);
+                                obj.skeleton.add_bone("Root", None, local_pt, tail)
+                            } else {
+                                let parent = cur_bi.unwrap_or(obj.skeleton.bones.len() - 1).min(obj.skeleton.bones.len() - 1);
+                                let head = obj.skeleton.bones[parent].rest_tail;
+                                let tail = if local_pt.distance(head) < 0.12 {
+                                    let pdir = obj.skeleton.bones[parent].rest_tail - obj.skeleton.bones[parent].rest_head;
+                                    let d = if pdir.length() > 1e-3 { pdir.normalize() * 0.55 } else { Vec3::new(0.0, 0.55, 0.0) };
+                                    head + d
+                                } else {
+                                    local_pt
+                                };
+                                let name = format!("Bone_{}", obj.skeleton.bones.len() + 1);
+                                obj.skeleton.add_bone(name, Some(parent), head, tail)
+                            };
+                            obj.skeleton.auto_weight_mesh(&mut obj.mesh);
+                            app.selected_bone = Some(new_idx);
+                            app.rebuild_buffers();
+                            return 1;
+                        }
+                    } else if phase == 1 {
+                        if let Some(bi) = app.selected_bone {
+                            if let Some(obj) = app.scene.selected_mut() {
+                                if let Some(bone) = obj.skeleton.bones.get_mut(bi) {
+                                    let local_pt = world_pt - obj.transform.position;
+                                    if local_pt.distance(bone.rest_head) > 0.08 {
+                                        bone.rest_tail = local_pt;
+                                    }
+                                }
+                                app.rebuild_buffers();
+                                return 1;
+                            }
+                        }
+                    } else if phase == 2 {
+                        if let Some(obj) = app.scene.selected_mut() {
+                            obj.skeleton.auto_weight_mesh(&mut obj.mesh);
+                            app.rebuild_buffers();
+                        }
                         return 1;
                     }
                 }
+            }
+            if phase == 1 || phase == 2 {
+                return 1;
             }
         }
     }
@@ -2643,19 +2751,24 @@ pub unsafe extern "C" fn forgemesh_dispatch_action(action_id: *const c_char) -> 
         "mode_edit" => { app.workspace_mode = "edit".into(); app.active_tool = "select".into(); app.sub_select_mode = "face".into(); app.scene.mode = EditMode::Poly; Ok("Edit Mode (Tap Faces)".into()) }
         "mode_sculpt" => { app.workspace_mode = "sculpt".into(); app.active_tool = "brush_clay".into(); app.clear_sub_selection(); app.scene.mode = EditMode::Sculpt; Ok("Sculpt Mode".into()) }
         "mode_voxel" => { app.workspace_mode = "voxel".into(); app.active_tool = "voxel_add".into(); app.clear_sub_selection(); app.scene.mode = EditMode::Voxel; Ok("Voxel Mode".into()) }
-        "mode_paint" => { app.workspace_mode = "paint".into(); app.active_tool = "paint_white".into(); app.clear_sub_selection(); app.scene.mode = EditMode::Paint; Ok("Vertex Paint Mode".into()) }
+        "mode_paint" => { app.workspace_mode = "paint".into(); app.active_tool = "edit_paint_brush".into(); app.clear_sub_selection(); app.scene.mode = EditMode::Paint; Ok("Coloring & Paint Mode".into()) }
         "mode_animate" => { app.workspace_mode = "animate".into(); app.active_tool = "move".into(); app.clear_sub_selection(); app.scene.mode = EditMode::Rig; Ok("Film Animator Mode".into()) }
         "mode_rig" => {
             app.workspace_mode = "rig".into();
-            app.active_tool = "bone_select".into();
+            app.active_tool = "bone_place".into();
             app.clear_sub_selection();
             app.scene.mode = EditMode::Rig;
+            if app.scene.selected().map(|o| !o.is_renderable_mesh()).unwrap_or(true) {
+                if let Some(mid) = app.scene.objects.iter().find(|o| o.visible && o.is_renderable_mesh()).map(|o| o.id) {
+                    app.scene.select_single(mid);
+                }
+            }
             if app.selected_bone.is_none() {
                 if let Some(o) = app.scene.selected() {
                     if !o.skeleton.bones.is_empty() { app.selected_bone = Some(0); }
                 }
             }
-            Ok("Rig & Bone Mode".into())
+            Ok("Rig Mode (Tap/Drag to Draw Bone, or tap AddBone)".into())
         }
         "mode_render" => { app.workspace_mode = "render".into(); app.active_tool = "render_snap".into(); app.clear_sub_selection(); app.scene.mode = EditMode::Render; Ok("Render Mode".into()) }
 
@@ -3237,6 +3350,11 @@ pub unsafe extern "C" fn forgemesh_dispatch_action(action_id: *const c_char) -> 
         "bone_select" => { app.active_tool = "bone_select".into(); Ok("Bone Select (Tap Bone)".into()) }
         "bone_place" => { app.active_tool = "bone_place".into(); Ok("Place Bone (Tap Viewport)".into()) }
         "bone_add" => {
+            if app.scene.selected().map(|o| !o.is_renderable_mesh()).unwrap_or(true) {
+                if let Some(mid) = app.scene.objects.iter().find(|o| o.visible && o.is_renderable_mesh()).map(|o| o.id) {
+                    app.scene.select_single(mid);
+                }
+            }
             app.scene.push_undo("Add Bone");
             let cur_b = app.selected_bone;
             let mut next_b = None;
@@ -3258,6 +3376,11 @@ pub unsafe extern "C" fn forgemesh_dispatch_action(action_id: *const c_char) -> 
             out
         }
         "bone_extrude" => {
+            if app.scene.selected().map(|o| !o.is_renderable_mesh()).unwrap_or(true) {
+                if let Some(mid) = app.scene.objects.iter().find(|o| o.visible && o.is_renderable_mesh()).map(|o| o.id) {
+                    app.scene.select_single(mid);
+                }
+            }
             app.scene.push_undo("Extrude Bone");
             let cur_b = app.selected_bone;
             let mut next_b = None;
@@ -4088,9 +4211,6 @@ pub extern "C" fn forgemesh_dock_tools_json() -> *mut c_char {
         "edit" => &[
             ("sub_vert", "Vert"), ("sub_edge", "Edge"), ("sub_face", "Face"), ("select_all", "All"),
             ("gizmo", "Gizmo"), ("move", "Move"), ("scale", "Scale"), ("knife", "Knife"),
-            ("edit_paint_bucket", "Bucket"), ("edit_paint_brush", "Brush"), ("edit_paint_smudge", "Smudge"),
-            ("edit_paint_erase", "Erase"), ("edit_paint_eyedrop", "PickCol"), ("edit_paint_grad", "Grad"),
-            ("edit_paint_color", "Color"), ("brush_size_down", "Size-"), ("brush_size_up", "Size+"),
             ("extrude", "Extrude"), ("inset", "Inset"), ("bevel", "Bevel"), ("loop_cut", "LoopCut"),
             ("subdivide", "Subdiv"), ("poke", "Poke"), ("triangulate", "Triang"), ("smooth", "Smooth"),
             ("deform_twist", "Twist"), ("deform_taper", "Taper"), ("deform_bend", "Bend"),
@@ -4107,17 +4227,16 @@ pub extern "C" fn forgemesh_dock_tools_json() -> *mut c_char {
         "paint" => &[
             ("edit_paint_brush", "Brush"), ("edit_paint_bucket", "Bucket"), ("edit_paint_smudge", "Smudge"),
             ("edit_paint_erase", "Erase"), ("edit_paint_eyedrop", "PickCol"), ("edit_paint_grad", "Grad"),
-            ("paint_fill", "FillAll"), ("brush_size_down", "Size-"), ("brush_size_up", "Size+"),
-            ("paint_white", "White"), ("paint_silver", "Silver"), ("paint_charcoal", "Dark"),
-            ("paint_red", "Crimson"), ("paint_teal", "Teal"), ("paint_gold", "Gold"),
+            ("paint_fill", "FillAll"), ("paint_color_wheel", "Color"),
+            ("brush_size_down", "Size-"), ("brush_size_up", "Size+"),
         ],
         "animate" => &[
             ("select", "Select"), ("gizmo", "Gizmo"), ("move", "Move"), ("rotate", "Rotate"), ("scale", "Scale"),
             ("duplicate", "Dup"), ("toggle_shade", "Shade"), ("delete_obj", "Delete"),
         ],
         "rig" => &[
-            ("bone_select", "Select"), ("bone_place", "Place"), ("bone_extrude", "Extrude"),
-            ("move", "MoveTip"), ("rotate", "Pose"), ("bone_subdiv", "Subdiv"),
+            ("bone_add", "AddBone"), ("bone_place", "DrawBone"), ("bone_extrude", "Extrude"),
+            ("bone_select", "Select"), ("move", "MoveTip"), ("rotate", "Pose"), ("bone_subdiv", "Subdiv"),
             ("bone_mirror", "Sym X"), ("bone_ik_reach", "IK"), ("bone_bind", "Bind"), ("bone_humanoid", "Human"),
             ("bone_reset_pose", "Reset"), ("bone_delete", "Del"),
         ],
