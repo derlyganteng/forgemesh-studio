@@ -573,7 +573,7 @@ impl AppState {
         // 2. Full wireframe buffer
         let mut wire = Vec::new();
         for obj in &self.scene.objects {
-            if !obj.visible { continue; }
+            if !self.scene.is_effectively_visible(obj.id) { continue; }
             let wm = self.scene.object_world_mesh(obj, t);
             let is_sel = self.scene.is_selected(obj.id);
             let (r, g, b) = if is_sel { (0.95, 0.96, 1.0) } else { (0.34, 0.37, 0.42) };
@@ -655,7 +655,7 @@ impl AppState {
         // Multi-select outlines for additional selected objects
         if !is_edit {
             for obj in &self.scene.objects {
-                if !obj.visible || self.scene.selected_id == Some(obj.id) || !self.scene.is_selected(obj.id) {
+                if !self.scene.is_effectively_visible(obj.id) || self.scene.selected_id == Some(obj.id) || !self.scene.is_selected(obj.id) {
                     continue;
                 }
                 let wm = self.scene.object_world_mesh(obj, t);
@@ -669,7 +669,7 @@ impl AppState {
         // 3D Viewport Camera Frustum & Movable Light Object Gizmos
         let active_cam_id = self.scene.active_camera_object().map(|c| c.id);
         for obj in &self.scene.objects {
-            if !obj.visible { continue; }
+            if !self.scene.is_effectively_visible(obj.id) { continue; }
             let is_sel = self.scene.is_selected(obj.id);
             let wm = self.scene.world_matrix_of(obj.id);
             match obj.kind {
@@ -728,7 +728,7 @@ impl AppState {
                         sel_ov.extend_from_slice(&[p.x, p.y, p.z, r, g, b, tip.x, tip.y, tip.z, r, g, b]);
                     }
                 }
-                ObjectKind::Mesh => {}
+                ObjectKind::Mesh | ObjectKind::Group => {}
             }
         }
         self.last_sel_overlay_buf = sel_ov;
@@ -992,7 +992,7 @@ impl AppState {
     fn raycast_scene_face(&self, origin: Vec3, dir: Vec3) -> Option<(u64, usize, Vec3, f32)> {
         let mut best: Option<(u64, usize, Vec3, f32)> = None;
         for obj in &self.scene.objects {
-            if !obj.visible { continue; }
+            if !self.scene.is_effectively_visible(obj.id) { continue; }
             let wm = self.scene.object_world_mesh(obj, None);
             for (fi, face) in wm.faces.iter().enumerate() {
                 if face.len() < 3 { continue; }
