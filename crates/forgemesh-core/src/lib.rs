@@ -8,6 +8,7 @@ pub mod material;
 pub mod math;
 pub mod mesh;
 pub mod physics;
+pub mod vfx;
 pub mod poly_ops;
 pub mod primitives;
 pub mod project;
