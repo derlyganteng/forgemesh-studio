@@ -52,7 +52,7 @@ public final class McpBridgeService {
 
     public static final String DEFAULT_WORKER_BASE = "https://forgemesh-studio.od8684688.workers.dev";
     public static final int LOCAL_MCP_PORT = 8765;
-    public static final String APP_VERSION = "6.0.0";
+    public static final String APP_VERSION = "6.1.0";
     private static final String[] PROTOCOL_VERSIONS = { "2025-06-18", "2025-03-26", "2024-11-05" };
     private static final long CLIENT_IDLE_MS = 10L * 60L * 1000L;
     private static final long REGISTER_REFRESH_MS = 15L * 60L * 1000L;
@@ -1323,7 +1323,7 @@ public final class McpBridgeService {
                 return executeTool("edit_object", new JSONObject().put("operation", "clear_scene"));
 
             default:
-                return textToolResult("Unknown tool: " + name, true);
+                return execNativeJson(name, args);
         }
     }
 
@@ -1715,6 +1715,17 @@ public final class McpBridgeService {
                 .put("steps", prop("array", "Ordered array of { tool: string, arguments: object }"))
                 .put("screenshot", prop("string", "Optional final screenshot mode: 'quad' (4-view) or 'single'"))
                 .put("step_delay_ms", prop("integer", "Optional delay 0..500 ms between steps to watch live build-up"))));
+
+        try {
+            String rawExtra = runOnMain(() -> NativeBridge.execJson("{\"cmd\":\"mcp_extra_tools\"}"));
+            JSONObject extraObj = new JSONObject(rawExtra);
+            JSONArray extraArr = extraObj.optJSONArray("tools");
+            if (extraArr != null) {
+                for (int i = 0; i < extraArr.length(); i++) {
+                    tools.put(extraArr.getJSONObject(i));
+                }
+            }
+        } catch (Throwable ignored) {}
 
         return tools;
     }
