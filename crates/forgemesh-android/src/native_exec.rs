@@ -1516,12 +1516,52 @@ fn cmd_physics_control(st: &mut crate::AppState, req: &JsonVal) -> String {
 }
 
 
+fn cmd_vfx_set_texture(st: &mut crate::AppState, req: &JsonVal) -> String {
+    use forgemesh_core::vfx::{FlipbookLayout, VfxTexture};
+    let clear = req.get_bool("clear").unwrap_or(false);
+    let em = match st.scene.vfx.selected_mut() {
+        Some(e) => e,
+        None => return err_json("No ParticleEmitter selected"),
+    };
+    if clear {
+        em.custom_texture = None;
+        em.texture_name = em.flipbook.style.as_str().to_string();
+        st.rebuild_buffers();
+        return ok_json(format!(r#""vfx":{}"#, st.scene.vfx.to_json()));
+    }
+    let w = req.get_usize("width").unwrap_or(0);
+    let h = req.get_usize("height").unwrap_or(0);
+    let b64 = match req.get_str("rgba_b64") {
+        Some(s) if !s.is_empty() => s,
+        _ => return err_json("Missing 'rgba_b64' field"),
+    };
+    if w == 0 || h == 0 || w > 512 || h > 512 {
+        return err_json("VFX texture width/height must be between 1 and 512");
+    }
+    let bytes = forgemesh_core::io_import::decode_base64(b64);
+    if bytes.len() < w * h * 4 {
+        return err_json("Decoded RGBA byte length does not match width * height * 4");
+    }
+    let name = req.get_str("name").unwrap_or("CustomTexture").trim();
+    em.custom_texture = Some(VfxTexture {
+        width: w as u32,
+        height: h as u32,
+        rgba: bytes[..(w * h * 4)].to_vec(),
+    });
+    em.texture_name = if name.is_empty() { "CustomTexture".to_string() } else { name.to_string() };
+    if req.get_bool("auto_flipbook").unwrap_or(false) && em.flipbook.layout == FlipbookLayout::None {
+        em.flipbook.set_layout(FlipbookLayout::Grid4x4);
+    }
+    st.rebuild_buffers();
+    ok_json(format!(r#""vfx":{}"#, st.scene.vfx.to_json()))
+}
+
 fn cmd_vfx_get_state(st: &mut crate::AppState) -> String {
     ok_json(format!("\"vfx\":{}", st.scene.vfx.to_json()))
 }
 
 fn cmd_vfx_update(st: &mut crate::AppState, req: &JsonVal) -> String {
-    use forgemesh_core::vfx::{ColorStop, EmitterShape, FlipbookStyle, NumberKey, NumberSequence, ColorSequence};
+    use forgemesh_core::vfx::{ColorStop, EmissionDirection, EmitterShape, FlipbookLayout, FlipbookMode, FlipbookStyle, NumberKey, NumberSequence, ColorSequence, ParticleOrientation, ShapeStyle};
     let act_s = req.get_str("action").unwrap_or("");
     if !matches!(act_s, "delete_emitter" | "add_emitter" | "toggle_emitter" | "select_emitter") {
         if st.scene.vfx.emitters.is_empty() && req.get("compositor").is_none() {
@@ -1540,7 +1580,7 @@ fn cmd_vfx_update(st: &mut crate::AppState, req: &JsonVal) -> String {
             }
             "reset" => { st.scene.vfx.reset(); }
             "add_emitter" => {
-                let preset = req.get_str("preset").unwrap_or("fire");
+                let preset = req.get_str("preset").unwrap_or("default");
                 st.scene.vfx.add_emitter(preset);
             }
             "delete_emitter" => {
@@ -1616,16 +1656,38 @@ fn cmd_vfx_update(st: &mut crate::AppState, req: &JsonVal) -> String {
     if let Some(em) = st.scene.vfx.selected_mut() {
         if let Some(pv) = req.get("pos") {
             let a = parse_f32_vec(pv);
-            if a.len() >= 3 { em.position = Vec3::new(a[0], a[1], a[2]); }
+            if a.len() >= 3 {
+                let new_pos = Vec3::new(a[0], a[1], a[2]);
+                let delta = new_pos - em.position;
+                em.position = new_pos;
+                if em.locked_to_part {
+                    for p in &mut em.particles {
+                        p.pos += delta;
+                    }
+                }
+            }
         }
         if let Some(sh) = req.get_str("shape") { em.shape = EmitterShape::from_str_loose(sh); }
+        if let Some(ss) = req.get_str("shape_style") { em.shape_style = ShapeStyle::from_str_loose(ss); }
+        if let Some(ed) = req.get_str("emission_dir") { em.emission_dir = EmissionDirection::from_str_loose(ed); }
+        if let Some(or) = req.get_str("orientation") { em.orientation = ParticleOrientation::from_str_loose(or); }
         if let Some(v) = req.get_f32("radius") { em.shape_radius = v.clamp(0.05, 10.0); }
-        if let Some(v) = req.get_f32("rate") { em.rate = v.clamp(1.0, 200.0); }
+        if let Some(v) = req.get_f32("rate") { em.rate = v.clamp(0.0, 200.0); }
         if let Some(v) = req.get_f32("lifetime") { em.lifetime = v.clamp(0.15, 10.0); }
         if let Some(v) = req.get_f32("speed") { em.speed = v.clamp(0.0, 20.0); }
         if let Some(v) = req.get_f32("spread") { em.spread_deg = v.clamp(0.0, 180.0); }
         if let Some(v) = req.get_f32("size") { em.base_size = v.clamp(0.05, 5.0); }
-        if let Some(v) = req.get_f32("glow") { em.glow = v.clamp(0.2, 4.0); }
+        if let Some(v) = req.get_f32("glow") { em.glow = v.clamp(0.2, 6.0); }
+        if let Some(v) = req.get_f32("light_emission") { em.light_emission = v.clamp(0.0, 1.0); }
+        if let Some(v) = req.get_f32("squash") { em.squash = v.clamp(-2.0, 2.0); }
+        if let Some(v) = req.get_f32("rot_speed") { em.rot_speed = v.clamp(-360.0, 360.0); }
+        if let Some(v) = req.get_f32("time_scale") { em.time_scale = v.clamp(0.0, 3.0); }
+        if let Some(b) = req.get_bool("locked_to_part") { em.locked_to_part = b; }
+        if let Some(tn) = req.get_str("texture_style") {
+            em.flipbook.style = FlipbookStyle::from_str_loose(tn);
+            em.custom_texture = None;
+            em.texture_name = em.flipbook.style.as_str().to_string();
+        }
         if let Some(cv) = req.get("curve") {
             let a = parse_f32_vec(cv);
             if a.len() >= 4 {
@@ -1664,11 +1726,33 @@ fn cmd_vfx_update(st: &mut crate::AppState, req: &JsonVal) -> String {
             }
         }
         if let Some(fb) = req.get("flipbook") {
-            if let Some(st_s) = fb.get_str("style") { em.flipbook.style = FlipbookStyle::from_str_loose(st_s); }
-            if let Some(r) = fb.get_f32("rows") { em.flipbook.rows = (r.round() as u32).clamp(1, 8); }
-            if let Some(c) = fb.get_f32("cols") { em.flipbook.cols = (c.round() as u32).clamp(1, 8); }
+            if let Some(st_s) = fb.get_str("style") {
+                em.flipbook.style = FlipbookStyle::from_str_loose(st_s);
+                if em.custom_texture.is_none() {
+                    em.texture_name = em.flipbook.style.as_str().to_string();
+                }
+            }
+            if let Some(ly) = fb.get_str("layout") {
+                em.flipbook.set_layout(FlipbookLayout::from_str_loose(ly));
+            }
+            if let Some(md) = fb.get_str("mode") {
+                em.flipbook.mode = FlipbookMode::from_str_loose(md);
+                em.flipbook.play_over_life = em.flipbook.mode == FlipbookMode::OneShot;
+            }
+            if let Some(r) = fb.get_f32("rows") {
+                em.flipbook.rows = (r.round() as u32).clamp(1, 8);
+                em.flipbook.sync_layout_from_dims();
+            }
+            if let Some(c) = fb.get_f32("cols") {
+                em.flipbook.cols = (c.round() as u32).clamp(1, 8);
+                em.flipbook.sync_layout_from_dims();
+            }
             if let Some(fps) = fb.get_f32("fps") { em.flipbook.fps = fps.clamp(1.0, 60.0); }
-            if let Some(ol) = fb.get_bool("over_life") { em.flipbook.play_over_life = ol; }
+            if let Some(ol) = fb.get_bool("over_life") {
+                em.flipbook.play_over_life = ol;
+                em.flipbook.mode = if ol { FlipbookMode::OneShot } else { FlipbookMode::Loop };
+            }
+            if let Some(sr) = fb.get_bool("start_random") { em.flipbook.start_random = sr; }
         }
         if let Some(ff) = req.get("forces") {
             if let Some(gy) = ff.get_f32("grav_y") { em.forces.gravity.y = gy.clamp(-25.0, 25.0); }
@@ -1742,6 +1826,7 @@ pub fn execute_json_command(raw: &str) -> String {
         "physics_control" => cmd_physics_control(&mut st, &req),
         "vfx_get_state" => cmd_vfx_get_state(&mut st),
         "vfx_update" => cmd_vfx_update(&mut st, &req),
+        "vfx_set_texture" => cmd_vfx_set_texture(&mut st, &req),
         other => err_json(&format!("Unknown native cmd '{}'", other)),
     }
 }
