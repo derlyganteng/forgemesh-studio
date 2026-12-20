@@ -21,7 +21,8 @@ import javax.microedition.khronos.opengles.GL10;
  */
 public class ForgeGLView extends GLSurfaceView {
     private final RendererImpl renderer;
-    private float prevX, prevY, prevPinchDist = -1f, prevMidX, prevMidY;
+    private float prevX, prevY, downX, downY, maxMoveDist = 0f, prevPinchDist = -1f, prevMidX, prevMidY;
+    private boolean wasMultiTouch = false;
     private boolean toolCapturedTouch = false;
     private Runnable onSceneChanged;
 
@@ -65,6 +66,7 @@ public class ForgeGLView extends GLSurfaceView {
             case MotionEvent.ACTION_DOWN: {
                 prevX = e.getX();
                 prevY = e.getY();
+                downX = prevX; downY = prevY; maxMoveDist = 0f; wasMultiTouch = false;
                 prevPinchDist = -1f;
                 float ndcX = (prevX / w) * 2f - 1f;
                 float ndcY = 1f - (prevY / h) * 2f;
@@ -77,6 +79,7 @@ public class ForgeGLView extends GLSurfaceView {
             case MotionEvent.ACTION_POINTER_DOWN: {
                 if (count >= 2) {
                     toolCapturedTouch = false;
+                    wasMultiTouch = true;
                     prevPinchDist = pinchDist(e);
                     prevMidX = (e.getX(0) + e.getX(1)) * 0.5f;
                     prevMidY = (e.getY(0) + e.getY(1)) * 0.5f;
@@ -98,6 +101,8 @@ public class ForgeGLView extends GLSurfaceView {
                 } else {
                     float cx = e.getX(), cy = e.getY();
                     float dx = cx - prevX, dy = cy - prevY;
+                    float dd = (float) Math.hypot(cx - downX, cy - downY);
+                    if (dd > maxMoveDist) maxMoveDist = dd;
                     prevX = cx; prevY = cy;
                     if (toolCapturedTouch) {
                         float ndcX = (cx / w) * 2f - 1f;
@@ -112,12 +117,21 @@ public class ForgeGLView extends GLSurfaceView {
             }
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL: {
+                float ndcX = (e.getX() / w) * 2f - 1f;
+                float ndcY = 1f - (e.getY() / h) * 2f;
                 if (toolCapturedTouch) {
-                    float ndcX = (e.getX() / w) * 2f - 1f;
-                    float ndcY = 1f - (e.getY() / h) * 2f;
                     NativeBridge.viewportTouch(2, ndcX, ndcY, 0f, 0f, aspect);
                     reloadMesh();
                     notifySceneChanged();
+                } else if (e.getActionMasked() == MotionEvent.ACTION_UP && !wasMultiTouch) {
+                    float tapSlop = 14f * getResources().getDisplayMetrics().density;
+                    if (maxMoveDist < tapSlop) {
+                        int tapChanged = NativeBridge.viewportTouch(3, ndcX, ndcY, 0f, 0f, aspect);
+                        if (tapChanged != 0) {
+                            reloadMesh();
+                            notifySceneChanged();
+                        }
+                    }
                 }
                 toolCapturedTouch = false;
                 prevPinchDist = -1f;
