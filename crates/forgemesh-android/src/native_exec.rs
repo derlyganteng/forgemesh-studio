@@ -1517,13 +1517,17 @@ fn cmd_physics_control(st: &mut crate::AppState, req: &JsonVal) -> String {
 
 
 fn cmd_vfx_get_state(st: &mut crate::AppState) -> String {
-    st.scene.vfx.ensure_default_emitter();
     ok_json(format!("\"vfx\":{}", st.scene.vfx.to_json()))
 }
 
 fn cmd_vfx_update(st: &mut crate::AppState, req: &JsonVal) -> String {
     use forgemesh_core::vfx::{ColorStop, EmitterShape, FlipbookStyle, NumberKey, NumberSequence, ColorSequence};
-    st.scene.vfx.ensure_default_emitter();
+    let act_s = req.get_str("action").unwrap_or("");
+    if !matches!(act_s, "delete_emitter" | "add_emitter" | "toggle_emitter" | "select_emitter") {
+        if st.scene.vfx.emitters.is_empty() && req.get("compositor").is_none() {
+            st.scene.vfx.ensure_default_emitter();
+        }
+    }
 
     if let Some(act) = req.get_str("action") {
         match act.to_ascii_lowercase().as_str() {
@@ -1540,12 +1544,33 @@ fn cmd_vfx_update(st: &mut crate::AppState, req: &JsonVal) -> String {
                 st.scene.vfx.add_emitter(preset);
             }
             "delete_emitter" => {
-                if st.scene.vfx.emitters.len() > 1 {
-                    let idx = st.scene.vfx.selected_emitter.min(st.scene.vfx.emitters.len() - 1);
+                if !st.scene.vfx.emitters.is_empty() {
+                    let idx = req.get_f32("idx").map(|v| v.round() as usize).unwrap_or(st.scene.vfx.selected_emitter);
+                    let idx = idx.min(st.scene.vfx.emitters.len() - 1);
                     st.scene.vfx.emitters.remove(idx);
-                    st.scene.vfx.selected_emitter = idx.min(st.scene.vfx.emitters.len() - 1);
-                } else {
-                    st.scene.vfx.reset();
+                    if st.scene.vfx.emitters.is_empty() {
+                        st.scene.vfx.selected_emitter = 0;
+                        st.scene.vfx.playing = false;
+                    } else {
+                        st.scene.vfx.selected_emitter = idx.min(st.scene.vfx.emitters.len() - 1);
+                    }
+                }
+            }
+            "toggle_emitter" => {
+                if !st.scene.vfx.emitters.is_empty() {
+                    let idx = req.get_f32("idx").map(|v| v.round() as usize).unwrap_or(st.scene.vfx.selected_emitter);
+                    let idx = idx.min(st.scene.vfx.emitters.len() - 1);
+                    st.scene.vfx.emitters[idx].enabled = !st.scene.vfx.emitters[idx].enabled;
+                }
+            }
+            "rename_emitter" => {
+                if let Some(nm) = req.get_str("name") {
+                    let clean = nm.trim();
+                    if !clean.is_empty() {
+                        if let Some(em) = st.scene.vfx.selected_mut() {
+                            em.name = clean.to_string();
+                        }
+                    }
                 }
             }
             "select_emitter" => {
@@ -1589,6 +1614,10 @@ fn cmd_vfx_update(st: &mut crate::AppState, req: &JsonVal) -> String {
     }
 
     if let Some(em) = st.scene.vfx.selected_mut() {
+        if let Some(pv) = req.get("pos") {
+            let a = parse_f32_vec(pv);
+            if a.len() >= 3 { em.position = Vec3::new(a[0], a[1], a[2]); }
+        }
         if let Some(sh) = req.get_str("shape") { em.shape = EmitterShape::from_str_loose(sh); }
         if let Some(v) = req.get_f32("radius") { em.shape_radius = v.clamp(0.05, 10.0); }
         if let Some(v) = req.get_f32("rate") { em.rate = v.clamp(1.0, 200.0); }
