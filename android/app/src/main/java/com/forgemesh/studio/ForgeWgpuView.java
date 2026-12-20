@@ -16,7 +16,7 @@ public class ForgeWgpuView extends SurfaceView implements SurfaceHolder.Callback
     private boolean running = false;
     private boolean wireOverlay = false;
     private long lastFrameNanos = 0L;
-    private float prevX, prevY, prevPinchDist = -1f, prevMidX, prevMidY;
+    private float prevX, prevY, downX, downY, maxMoveDist = 0f, prevPinchDist = -1f, prevMidX, prevMidY;
     private int activePointerId = MotionEvent.INVALID_POINTER_ID;
     private boolean wasMultiTouch = false;
     private boolean toolCapturedTouch = false;
@@ -121,6 +121,9 @@ public class ForgeWgpuView extends SurfaceView implements SurfaceHolder.Callback
                 wasMultiTouch = false;
                 prevX = e.getX(0);
                 prevY = e.getY(0);
+                downX = prevX;
+                downY = prevY;
+                maxMoveDist = 0f;
                 prevPinchDist = -1f;
                 float ndcX = (prevX / w) * 2f - 1f;
                 float ndcY = 1f - (prevY / h) * 2f;
@@ -187,6 +190,8 @@ public class ForgeWgpuView extends SurfaceView implements SurfaceHolder.Callback
                     }
                     float cx = e.getX(idx), cy = e.getY(idx);
                     float dx = cx - prevX, dy = cy - prevY;
+                    float distFromDown = (float) Math.hypot(cx - downX, cy - downY);
+                    if (distFromDown > maxMoveDist) maxMoveDist = distFromDown;
                     prevX = cx;
                     prevY = cy;
                     // After a 2-finger pinch/pan, ignore residual single-finger drift until all fingers lift
@@ -208,11 +213,19 @@ public class ForgeWgpuView extends SurfaceView implements SurfaceHolder.Callback
             }
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL: {
+                float ndcX = (e.getX() / w) * 2f - 1f;
+                float ndcY = 1f - (e.getY() / h) * 2f;
                 if (toolCapturedTouch) {
-                    float ndcX = (e.getX() / w) * 2f - 1f;
-                    float ndcY = 1f - (e.getY() / h) * 2f;
                     NativeBridge.viewportTouch(2, ndcX, ndcY, 0f, 0f, aspect);
                     notifySceneChanged();
+                } else if (e.getActionMasked() == MotionEvent.ACTION_UP && !wasMultiTouch) {
+                    float tapSlop = 14f * getResources().getDisplayMetrics().density;
+                    if (maxMoveDist < tapSlop) {
+                        int tapChanged = NativeBridge.viewportTouch(3, ndcX, ndcY, 0f, 0f, aspect);
+                        if (tapChanged != 0) {
+                            notifySceneChanged();
+                        }
+                    }
                 }
                 activePointerId = MotionEvent.INVALID_POINTER_ID;
                 wasMultiTouch = false;
