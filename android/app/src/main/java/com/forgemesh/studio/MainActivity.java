@@ -76,6 +76,10 @@ public class MainActivity extends Activity {
     private LinearLayout mainMenuOverlay;
     private LinearLayout projectGridContainer;
     private View resumeBtn;
+    private TextView projectsCountLabel;
+    private String projectSearchQuery = "";
+    private boolean projectGridMode = false;
+    private String selectedProjectFile = "";
     private TextView modeTabLabel;
     private ImageView modeTabIcon;
     private TextView explorerTabLabel;
@@ -2850,70 +2854,345 @@ public class MainActivity extends Activity {
 
     // ==================== MAIN MENU ====================
 
+    private View makeLauncherVectorIcon(final String kind, final int color, final int sizeDp) {
+        View v = new View(this) {
+            @Override
+            protected void onDraw(Canvas c) {
+                super.onDraw(c);
+                float w = getWidth(), h = getHeight();
+                float cx = w * 0.5f, cy = h * 0.5f;
+                float r = Math.min(w, h) * 0.42f;
+                Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                p.setColor(color);
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(Math.max(1.5f, (dp(1) * 1.7f)));
+                p.setStrokeCap(Paint.Cap.ROUND);
+                p.setStrokeJoin(Paint.Join.ROUND);
+
+                if ("plus".equals(kind)) {
+                    p.setStrokeWidth(Math.max(2f, (dp(1) * 2.2f)));
+                    c.drawLine(cx - r * 0.72f, cy, cx + r * 0.72f, cy, p);
+                    c.drawLine(cx, cy - r * 0.72f, cx, cy + r * 0.72f, p);
+                } else if ("chevron".equals(kind)) {
+                    p.setStrokeWidth(Math.max(1.5f, (dp(1) * 1.8f)));
+                    android.graphics.Path path = new android.graphics.Path();
+                    path.moveTo(cx - r * 0.28f, cy - r * 0.55f);
+                    path.lineTo(cx + r * 0.30f, cy);
+                    path.lineTo(cx - r * 0.28f, cy + r * 0.55f);
+                    c.drawPath(path, p);
+                } else if ("cube".equals(kind)) {
+                    float dx = r * 0.86f, dy = r * 0.48f;
+                    android.graphics.Path hex = new android.graphics.Path();
+                    hex.moveTo(cx, cy - r);
+                    hex.lineTo(cx + dx, cy - dy);
+                    hex.lineTo(cx + dx, cy + dy);
+                    hex.lineTo(cx, cy + r);
+                    hex.lineTo(cx - dx, cy + dy);
+                    hex.lineTo(cx - dx, cy - dy);
+                    hex.close();
+                    c.drawPath(hex, p);
+                    c.drawLine(cx, cy, cx, cy + r, p);
+                    c.drawLine(cx, cy, cx + dx, cy - dy, p);
+                    c.drawLine(cx, cy, cx - dx, cy - dy, p);
+                } else if ("gear".equals(kind)) {
+                    c.drawCircle(cx, cy, r * 0.34f, p);
+                    c.drawCircle(cx, cy, r * 0.68f, p);
+                    for (int i = 0; i < 8; i++) {
+                        double a = i * Math.PI / 4.0;
+                        float x0 = cx + (float) Math.cos(a) * r * 0.68f;
+                        float y0 = cy + (float) Math.sin(a) * r * 0.68f;
+                        float x1 = cx + (float) Math.cos(a) * r * 0.96f;
+                        float y1 = cy + (float) Math.sin(a) * r * 0.96f;
+                        c.drawLine(x0, y0, x1, y1, p);
+                    }
+                } else if ("folder".equals(kind)) {
+                    android.graphics.Path fp = new android.graphics.Path();
+                    fp.moveTo(cx - r * 0.92f, cy - r * 0.58f);
+                    fp.lineTo(cx - r * 0.22f, cy - r * 0.58f);
+                    fp.lineTo(cx, cy - r * 0.34f);
+                    fp.lineTo(cx + r * 0.92f, cy - r * 0.34f);
+                    fp.lineTo(cx + r * 0.92f, cy + r * 0.66f);
+                    fp.lineTo(cx - r * 0.92f, cy + r * 0.66f);
+                    fp.close();
+                    c.drawPath(fp, p);
+                } else if ("search".equals(kind)) {
+                    float cr = r * 0.58f;
+                    c.drawCircle(cx - r * 0.14f, cy - r * 0.14f, cr, p);
+                    c.drawLine(cx + r * 0.28f, cy + r * 0.28f, cx + r * 0.85f, cy + r * 0.85f, p);
+                } else if ("list".equals(kind)) {
+                    float[] ys = { cy - r * 0.52f, cy, cy + r * 0.52f };
+                    for (float y : ys) {
+                        c.drawLine(cx - r * 0.78f, y, cx - r * 0.62f, y, p);
+                        c.drawLine(cx - r * 0.28f, y, cx + r * 0.78f, y, p);
+                    }
+                } else if ("grid".equals(kind)) {
+                    float g = r * 0.16f, s = r * 0.62f;
+                    c.drawRect(cx - g - s, cy - g - s, cx - g, cy - g, p);
+                    c.drawRect(cx + g, cy - g - s, cx + g + s, cy - g, p);
+                    c.drawRect(cx - g - s, cy + g, cx - g, cy + g + s, p);
+                    c.drawRect(cx + g, cy + g, cx + g + s, cy + g + s, p);
+                } else if ("dots".equals(kind)) {
+                    p.setStyle(Paint.Style.FILL);
+                    float dr = Math.max(1.6f, (dp(1) * 1.5f));
+                    c.drawCircle(cx, cy - r * 0.58f, dr, p);
+                    c.drawCircle(cx, cy, dr, p);
+                    c.drawCircle(cx, cy + r * 0.58f, dr, p);
+                } else if ("db".equals(kind)) {
+                    p.setStrokeWidth(Math.max(1.2f, (dp(1) * 1.2f)));
+                    c.drawOval(cx - r * 0.72f, cy - r * 0.78f, cx + r * 0.72f, cy - r * 0.22f, p);
+                    c.drawLine(cx - r * 0.72f, cy - r * 0.50f, cx - r * 0.72f, cy + r * 0.52f, p);
+                    c.drawLine(cx + r * 0.72f, cy - r * 0.50f, cx + r * 0.72f, cy + r * 0.52f, p);
+                    c.drawArc(cx - r * 0.72f, cy - r * 0.25f, cx + r * 0.72f, cy + r * 0.25f, 0, 180, false, p);
+                    c.drawArc(cx - r * 0.72f, cy + r * 0.24f, cx + r * 0.72f, cy + r * 0.78f, 0, 180, false, p);
+                } else if ("cal".equals(kind)) {
+                    p.setStrokeWidth(Math.max(1.2f, (dp(1) * 1.2f)));
+                    c.drawRoundRect(cx - r * 0.75f, cy - r * 0.56f, cx + r * 0.75f, cy + r * 0.76f, dp(2), dp(2), p);
+                    c.drawLine(cx - r * 0.75f, cy - r * 0.14f, cx + r * 0.75f, cy - r * 0.14f, p);
+                    c.drawLine(cx - r * 0.34f, cy - r * 0.80f, cx - r * 0.34f, cy - r * 0.42f, p);
+                    c.drawLine(cx + r * 0.34f, cy - r * 0.80f, cx + r * 0.34f, cy - r * 0.42f, p);
+                } else if ("play".equals(kind)) {
+                    p.setStyle(Paint.Style.FILL);
+                    android.graphics.Path tri = new android.graphics.Path();
+                    tri.moveTo(cx - r * 0.45f, cy - r * 0.62f);
+                    tri.lineTo(cx + r * 0.68f, cy);
+                    tri.lineTo(cx - r * 0.45f, cy + r * 0.62f);
+                    tri.close();
+                    c.drawPath(tri, p);
+                }
+            }
+        };
+        v.setLayoutParams(new LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp)));
+        return v;
+    }
+
+    private LinearLayout makeLauncherActionPill(String iconKind, String label, Runnable onClick) {
+        LinearLayout pill = new LinearLayout(this);
+        pill.setOrientation(LinearLayout.HORIZONTAL);
+        pill.setGravity(Gravity.CENTER_VERTICAL);
+        pill.setPadding(dp(12), dp(10), dp(14), dp(10));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor("#141417"));
+        bg.setCornerRadius(dp(16));
+        bg.setStroke(dp(1), Color.parseColor("#26262C"));
+        pill.setBackground(bg);
+
+        FrameLayout badge = new FrameLayout(this);
+        GradientDrawable bBg = new GradientDrawable();
+        bBg.setShape(GradientDrawable.OVAL);
+        bBg.setColor(Color.parseColor("#202025"));
+        badge.setBackground(bBg);
+        View ico = makeLauncherVectorIcon(iconKind, Color.parseColor("#EAEAEF"), 16);
+        FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER);
+        badge.addView(ico, ilp);
+        pill.addView(badge, new LinearLayout.LayoutParams(dp(30), dp(30)));
+
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextSize(14f);
+        tv.setTextColor(Color.parseColor("#F0F0F4"));
+        tv.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        pill.addView(tv, tlp);
+
+        pill.addView(makeLauncherVectorIcon("chevron", Color.parseColor("#8A8A94"), 15));
+        pill.setOnClickListener(v -> onClick.run());
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(50));
+        lp.bottomMargin = dp(12);
+        pill.setLayoutParams(lp);
+        return pill;
+    }
+
     private LinearLayout buildSplitMainMenu() {
         LinearLayout split = new LinearLayout(this);
         split.setOrientation(LinearLayout.HORIZONTAL);
-        split.setBackgroundColor(Color.parseColor("#111111"));
+        split.setBackgroundColor(Color.parseColor("#0A0A0C"));
         split.setClickable(true);
+
+        FrameLayout leftWrap = new FrameLayout(this);
+        View watermark = new View(this) {
+            @Override
+            protected void onDraw(Canvas c) {
+                super.onDraw(c);
+                float w = getWidth(), h = getHeight();
+                Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                p.setStyle(Paint.Style.FILL);
+
+                float s = Math.min(w, h) * 0.44f;
+                float cx = w * 0.24f;
+                float cy = h * 0.90f;
+                p.setColor(Color.parseColor("#141418"));
+                android.graphics.Path topFace = new android.graphics.Path();
+                topFace.moveTo(cx, cy - s * 0.92f);
+                topFace.lineTo(cx + s * 0.85f, cy - s * 0.44f);
+                topFace.lineTo(cx, cy + s * 0.04f);
+                topFace.lineTo(cx - s * 0.85f, cy - s * 0.44f);
+                topFace.close();
+                c.drawPath(topFace, p);
+
+                p.setColor(Color.parseColor("#18181D"));
+                android.graphics.Path rightFace = new android.graphics.Path();
+                rightFace.moveTo(cx + s * 0.06f, cy + s * 0.10f);
+                rightFace.lineTo(cx + s * 0.88f, cy - s * 0.36f);
+                rightFace.lineTo(cx + s * 0.88f, cy + s * 0.56f);
+                rightFace.lineTo(cx + s * 0.06f, cy + s * 1.02f);
+                rightFace.close();
+                c.drawPath(rightFace, p);
+
+                float sx = cx + s * 0.96f;
+                float sy = cy - s * 0.66f;
+                float sr = dp(16);
+                p.setColor(Color.parseColor("#1C1C22"));
+                android.graphics.Path star = new android.graphics.Path();
+                star.moveTo(sx, sy - sr);
+                star.quadTo(sx, sy, sx + sr, sy);
+                star.quadTo(sx, sy, sx, sy + sr);
+                star.quadTo(sx, sy, sx - sr, sy);
+                star.quadTo(sx, sy, sx, sy - sr);
+                star.close();
+                c.drawPath(star, p);
+            }
+        };
+        leftWrap.addView(watermark, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         LinearLayout left = new LinearLayout(this);
         left.setOrientation(LinearLayout.VERTICAL);
-        left.setPadding(dp(18), dp(22), dp(18), dp(22));
-        split.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.32f));
+        left.setPadding(dp(18), dp(20), dp(18), dp(20));
 
         LinearLayout newProjBtn = new LinearLayout(this);
         newProjBtn.setOrientation(LinearLayout.HORIZONTAL);
-        newProjBtn.setGravity(Gravity.CENTER);
-        newProjBtn.setPadding(dp(12), dp(10), dp(14), dp(10));
+        newProjBtn.setGravity(Gravity.CENTER_VERTICAL);
+        newProjBtn.setPadding(dp(18), dp(12), dp(16), dp(12));
         GradientDrawable whitePill = new GradientDrawable();
-        whitePill.setColor(Color.parseColor("#F4F4F4"));
-        whitePill.setCornerRadius(dp(12));
-        whitePill.setStroke(dp(1), Color.parseColor("#CCCCCC"));
+        whitePill.setColor(Color.parseColor("#F4F4F6"));
+        whitePill.setCornerRadius(dp(16));
         newProjBtn.setBackground(whitePill);
 
-        TextView plus = new TextView(this);
-        plus.setText("+");
-        plus.setTextSize(18f);
-        plus.setTypeface(Typeface.DEFAULT_BOLD);
-        plus.setTextColor(Color.parseColor("#222222"));
-        newProjBtn.addView(plus);
-
+        LinearLayout centerNew = new LinearLayout(this);
+        centerNew.setOrientation(LinearLayout.HORIZONTAL);
+        centerNew.setGravity(Gravity.CENTER);
+        centerNew.addView(makeLauncherVectorIcon("plus", Color.parseColor("#0D0D0F"), 18));
         TextView newLbl = new TextView(this);
-        newLbl.setText(" new project");
-        newLbl.setTextSize(13f);
+        newLbl.setText("  New Project");
+        newLbl.setTextSize(15f);
         newLbl.setTypeface(Typeface.DEFAULT_BOLD);
-        newLbl.setTextColor(Color.parseColor("#222222"));
-        newProjBtn.addView(newLbl);
+        newLbl.setTextColor(Color.parseColor("#0D0D0F"));
+        centerNew.addView(newLbl);
+        newProjBtn.addView(centerNew, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        newProjBtn.addView(makeLauncherVectorIcon("chevron", Color.parseColor("#0D0D0F"), 16));
         newProjBtn.setOnClickListener(v -> createInstantDefaultCubeProject());
 
         LinearLayout.LayoutParams nLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        nLp.bottomMargin = dp(12);
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(54));
+        nLp.bottomMargin = dp(14);
         left.addView(newProjBtn, nLp);
 
-        left.addView(makeSidebarGhostBtn("import 3D", this::launchModelPicker));
-        left.addView(makeSidebarGhostBtn("settings", this::showSettingsModal));
-        resumeBtn = makeSidebarGhostBtn("resume", this::showEditor);
+        left.addView(makeLauncherActionPill("cube", "Import 3D", this::launchModelPicker));
+        left.addView(makeLauncherActionPill("gear", "Settings", this::showSettingsModal));
+        resumeBtn = makeLauncherActionPill("play", "Resume", this::showEditor);
         resumeBtn.setVisibility(View.GONE);
         left.addView(resumeBtn);
 
+        leftWrap.addView(left, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        split.addView(leftWrap, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.295f));
+
         View vLine = new View(this);
-        vLine.setBackground(new GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM,
-            new int[]{Color.TRANSPARENT, Color.parseColor("#999999"), Color.parseColor("#999999"), Color.TRANSPARENT}
-        ));
-        LinearLayout.LayoutParams vlLp = new LinearLayout.LayoutParams(dp(1), ViewGroup.LayoutParams.MATCH_PARENT);
-        vlLp.setMargins(0, dp(16), 0, dp(16));
-        split.addView(vLine, vlLp);
+        vLine.setBackgroundColor(Color.parseColor("#202026"));
+        split.addView(vLine, new LinearLayout.LayoutParams(dp(1), ViewGroup.LayoutParams.MATCH_PARENT));
+
+        LinearLayout rightCol = new LinearLayout(this);
+        rightCol.setOrientation(LinearLayout.VERTICAL);
+        rightCol.setPadding(dp(22), dp(18), dp(22), dp(12));
+
+        LinearLayout headerRow = new LinearLayout(this);
+        headerRow.setOrientation(LinearLayout.HORIZONTAL);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams hrLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hrLp.bottomMargin = dp(16);
+
+        headerRow.addView(makeLauncherVectorIcon("cube", Color.parseColor("#F2F2F6"), 22));
+
+        TextView projTitle = new TextView(this);
+        projTitle.setText("  Projects ");
+        projTitle.setTextSize(19f);
+        projTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        projTitle.setTextColor(Color.parseColor("#F5F5F8"));
+        headerRow.addView(projTitle);
+
+        projectsCountLabel = new TextView(this);
+        projectsCountLabel.setText("(0)");
+        projectsCountLabel.setTextSize(17f);
+        projectsCountLabel.setTextColor(Color.parseColor("#7D7D88"));
+        headerRow.addView(projectsCountLabel);
+
+        View spacer = new View(this);
+        headerRow.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+
+        LinearLayout searchPill = new LinearLayout(this);
+        searchPill.setOrientation(LinearLayout.HORIZONTAL);
+        searchPill.setGravity(Gravity.CENTER_VERTICAL);
+        searchPill.setPadding(dp(12), 0, dp(12), 0);
+        GradientDrawable sBg = new GradientDrawable();
+        sBg.setColor(Color.parseColor("#141417"));
+        sBg.setCornerRadius(dp(13));
+        sBg.setStroke(dp(1), Color.parseColor("#28282F"));
+        searchPill.setBackground(sBg);
+
+        searchPill.addView(makeLauncherVectorIcon("search", Color.parseColor("#888892"), 15));
+        EditText searchInput = new EditText(this);
+        searchInput.setHint("Search projects...");
+        searchInput.setHintTextColor(Color.parseColor("#70707A"));
+        searchInput.setTextColor(Color.parseColor("#F0F0F4"));
+        searchInput.setTextSize(13f);
+        searchInput.setSingleLine(true);
+        searchInput.setBackground(null);
+        searchInput.setPadding(dp(8), 0, dp(4), 0);
+        searchInput.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {
+                projectSearchQuery = s != null ? s.toString().trim().toLowerCase(Locale.US) : "";
+                refreshProjectList();
+            }
+            @Override public void afterTextChanged(android.text.Editable e) {}
+        });
+        searchPill.addView(searchInput, new LinearLayout.LayoutParams(dp(168), ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38));
+        spLp.rightMargin = dp(10);
+        headerRow.addView(searchPill, spLp);
+
+        final FrameLayout viewToggle = new FrameLayout(this);
+        GradientDrawable vtBg = new GradientDrawable();
+        vtBg.setColor(Color.parseColor("#141417"));
+        vtBg.setCornerRadius(dp(11));
+        vtBg.setStroke(dp(1), Color.parseColor("#28282F"));
+        viewToggle.setBackground(vtBg);
+        viewToggle.addView(makeLauncherVectorIcon("list", Color.parseColor("#E8E8EE"), 18),
+            new FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER));
+        viewToggle.setOnClickListener(v -> {
+            projectGridMode = !projectGridMode;
+            viewToggle.removeAllViews();
+            viewToggle.addView(
+                makeLauncherVectorIcon(projectGridMode ? "grid" : "list", Color.parseColor("#E8E8EE"), 18),
+                new FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER));
+            refreshProjectList();
+        });
+        headerRow.addView(viewToggle, new LinearLayout.LayoutParams(dp(38), dp(38)));
+        rightCol.addView(headerRow, hrLp);
 
         ScrollView rightScroll = new ScrollView(this);
         rightScroll.setVerticalScrollBarEnabled(false);
         projectGridContainer = new LinearLayout(this);
         projectGridContainer.setOrientation(LinearLayout.VERTICAL);
-        projectGridContainer.setPadding(dp(20), dp(22), dp(20), dp(22));
+        projectGridContainer.setPadding(0, dp(2), 0, dp(20));
         rightScroll.addView(projectGridContainer);
-        split.addView(rightScroll, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.68f));
+        rightCol.addView(rightScroll, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
+        split.addView(rightCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.705f));
         return split;
     }
 
@@ -3423,87 +3702,199 @@ public class MainActivity extends Activity {
         return files;
     }
 
+    private View buildLauncherProjectCard(final File f, final boolean isSelected, final SimpleDateFormat sdf) {
+        final String fn = f.getName();
+        final boolean isDir = f.isDirectory();
+
+        FrameLayout outer = new FrameLayout(this);
+        GradientDrawable cardBg = new GradientDrawable();
+        cardBg.setColor(Color.parseColor(isSelected ? "#17171B" : "#121215"));
+        cardBg.setCornerRadius(dp(16));
+        cardBg.setStroke(isSelected ? dp(2) : dp(1), Color.parseColor(isSelected ? "#F4F4F6" : "#24242A"));
+        outer.setBackground(cardBg);
+        outer.setClipToOutline(true);
+
+        if (isSelected) {
+            View accentBar = new View(this);
+            GradientDrawable ab = new GradientDrawable();
+            ab.setColor(Color.parseColor("#F4F4F6"));
+            ab.setCornerRadii(new float[]{ dp(14), dp(14), 0, 0, 0, 0, dp(14), dp(14) });
+            accentBar.setBackground(ab);
+            outer.addView(accentBar, new FrameLayout.LayoutParams(dp(5), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START));
+        }
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(isSelected ? 16 : 14), dp(13), dp(14), dp(13));
+
+        FrameLayout iconBox = new FrameLayout(this);
+        GradientDrawable ibBg = new GradientDrawable();
+        ibBg.setColor(Color.parseColor("#1B1B20"));
+        ibBg.setCornerRadius(dp(11));
+        ibBg.setStroke(dp(1), Color.parseColor("#2D2D34"));
+        iconBox.setBackground(ibBg);
+        iconBox.addView(
+            makeLauncherVectorIcon(isDir ? "folder" : "cube", Color.parseColor("#F0F0F4"), 21),
+            new FrameLayout.LayoutParams(dp(21), dp(21), Gravity.CENTER));
+        row.addView(iconBox, new LinearLayout.LayoutParams(dp(44), dp(44)));
+
+        LinearLayout textCol = new LinearLayout(this);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tlp.leftMargin = dp(14);
+
+        TextView tName = new TextView(this);
+        tName.setText(fn);
+        tName.setTextSize(15f);
+        tName.setTypeface(Typeface.DEFAULT_BOLD);
+        tName.setTextColor(Color.parseColor("#F5F5F8"));
+        tName.setSingleLine(true);
+        tName.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        textCol.addView(tName);
+
+        LinearLayout metaRow = new LinearLayout(this);
+        metaRow.setOrientation(LinearLayout.HORIZONTAL);
+        metaRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams mrLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mrLp.topMargin = dp(4);
+
+        long kb = Math.max(1, f.length() / 1024);
+        metaRow.addView(makeLauncherVectorIcon("db", Color.parseColor("#868690"), 12));
+
+        TextView tSize = new TextView(this);
+        tSize.setText(" " + kb + " KB  •  ");
+        tSize.setTextSize(11.5f);
+        tSize.setTextColor(Color.parseColor("#868690"));
+        metaRow.addView(tSize);
+
+        metaRow.addView(makeLauncherVectorIcon("cal", Color.parseColor("#868690"), 12));
+
+        TextView tDate = new TextView(this);
+        tDate.setText(" " + sdf.format(new Date(f.lastModified())));
+        tDate.setTextSize(11.5f);
+        tDate.setTextColor(Color.parseColor("#868690"));
+        metaRow.addView(tDate);
+
+        textCol.addView(metaRow, mrLp);
+        row.addView(textCol, tlp);
+
+        FrameLayout dotsBtn = new FrameLayout(this);
+        dotsBtn.addView(makeLauncherVectorIcon("dots", Color.parseColor("#9A9AA4"), 16),
+            new FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER));
+        dotsBtn.setOnClickListener(v -> {
+            selectedProjectFile = fn;
+            refreshProjectList();
+            showCustomMenu(v, fn, new MenuEntry[]{
+                new MenuEntry("open", isDir ? "Open Assets" : "Open Project", "", () -> {
+                    if (isDir) { showEditor(); showAssetManagerModal(0); }
+                    else if (isSupported3DModel(fn)) loadModelFromFile(f);
+                    else showStudioToast("File: " + fn);
+                }),
+                new MenuEntry("delete", "Delete", "", () -> {
+                    showCustomConfirmModal("Delete File", "Remove " + fn + " from projects?", "Delete", () -> {
+                        f.delete();
+                        if (fn.equals(selectedProjectFile)) selectedProjectFile = "";
+                        refreshProjectList();
+                    });
+                })
+            });
+        });
+        row.addView(dotsBtn, new LinearLayout.LayoutParams(dp(34), dp(36)));
+
+        row.addView(makeLauncherVectorIcon("chevron", Color.parseColor("#8A8A94"), 15));
+
+        outer.addView(row, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        outer.setOnClickListener(v -> {
+            selectedProjectFile = fn;
+            if (isDir) {
+                showEditor();
+                showAssetManagerModal(0);
+            } else if (isSupported3DModel(fn)) {
+                loadModelFromFile(f);
+            } else {
+                refreshProjectList();
+                showStudioToast("Selected: " + fn);
+            }
+        });
+        outer.setOnLongClickListener(v -> {
+            showCustomConfirmModal("Delete File", "Remove " + fn + " from projects?", "Delete", () -> {
+                f.delete();
+                if (fn.equals(selectedProjectFile)) selectedProjectFile = "";
+                refreshProjectList();
+            });
+            return true;
+        });
+        return outer;
+    }
+
     private void refreshProjectList() {
         projectGridContainer.removeAllViews();
-        File[] files = getProjectFiles();
+        File[] allFiles = getProjectFiles();
+        java.util.List<File> filtered = new java.util.ArrayList<>();
+        for (File f : allFiles) {
+            if (projectSearchQuery.isEmpty() || f.getName().toLowerCase(Locale.US).contains(projectSearchQuery)) {
+                filtered.add(f);
+            }
+        }
+        if (projectsCountLabel != null) {
+            projectsCountLabel.setText("(" + filtered.size() + ")");
+        }
 
-        TextView header = new TextView(this);
-        header.setText("PROJECTS (" + files.length + ")");
-        header.setTextSize(11f);
-        header.setLetterSpacing(0.14f);
-        header.setTextColor(Color.parseColor("#888888"));
-        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        hlp.bottomMargin = dp(12);
-        projectGridContainer.addView(header, hlp);
-
-        if (files.length == 0) {
+        if (filtered.isEmpty()) {
             TextView empty = new TextView(this);
-            empty.setText("Tap  + new project  to start with a Default Cube.");
+            empty.setText(allFiles.length == 0
+                ? "Tap  + New Project  to start with a Default Cube."
+                : "No projects matching '" + projectSearchQuery + "'");
             empty.setTextSize(14f);
-            empty.setTextColor(Color.parseColor("#707070"));
-            empty.setPadding(0, dp(24), 0, dp(24));
+            empty.setTextColor(Color.parseColor("#70707A"));
+            empty.setPadding(dp(4), dp(28), dp(4), dp(28));
             projectGridContainer.addView(empty);
             return;
         }
 
+        if (selectedProjectFile.isEmpty()) {
+            selectedProjectFile = filtered.get(0).getName();
+        }
         SimpleDateFormat sdf = new SimpleDateFormat("MMM dd, HH:mm", Locale.US);
-        for (final File f : files) {
-            LinearLayout card = new LinearLayout(this);
-            card.setOrientation(LinearLayout.HORIZONTAL);
-            card.setGravity(Gravity.CENTER_VERTICAL);
-            card.setPadding(dp(14), dp(12), dp(14), dp(12));
 
-            GradientDrawable bg = new GradientDrawable();
-            bg.setColor(Color.parseColor("#1C1C1C"));
-            bg.setCornerRadius(dp(12));
-            bg.setStroke(dp(1), Color.parseColor("#333333"));
-            card.setBackground(bg);
+        if (!projectGridMode) {
+            for (final File f : filtered) {
+                boolean isSel = f.getName().equals(selectedProjectFile);
+                View card = buildLauncherProjectCard(f, isSel, sdf);
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                clp.bottomMargin = dp(11);
+                projectGridContainer.addView(card, clp);
+            }
+        } else {
+            for (int i = 0; i < filtered.size(); i += 2) {
+                LinearLayout pair = new LinearLayout(this);
+                pair.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                plp.bottomMargin = dp(11);
 
-            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            clp.bottomMargin = dp(10);
-            card.setLayoutParams(clp);
+                File f1 = filtered.get(i);
+                View c1 = buildLauncherProjectCard(f1, f1.getName().equals(selectedProjectFile), sdf);
+                LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                lp1.rightMargin = dp(6);
+                pair.addView(c1, lp1);
 
-            ImageView iv = new ImageView(this);
-            iv.setLayoutParams(new LinearLayout.LayoutParams(dp(22), dp(22)));
-            String fn = f.getName();
-            String iconKey = (fn.endsWith(".glb") || fn.endsWith(".fbx") || fn.endsWith(".usda"))
-                ? "mode_animate" : ((fn.endsWith(".fmproj") || fn.endsWith(".obj")) ? "mode_poly" : "file");
-            iv.setImageDrawable(new OutlineIconDrawable(this, iconKey, true));
-            card.addView(iv);
-
-            LinearLayout textCol = new LinearLayout(this);
-            textCol.setOrientation(LinearLayout.VERTICAL);
-            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            tlp.leftMargin = dp(12);
-
-            TextView tName = new TextView(this);
-            tName.setText(fn);
-            tName.setTextSize(14f);
-            tName.setTextColor(Color.WHITE);
-            textCol.addView(tName);
-
-            long kb = Math.max(1, f.length() / 1024);
-            TextView tMeta = new TextView(this);
-            tMeta.setText(kb + " KB  •  " + sdf.format(new Date(f.lastModified())));
-            tMeta.setTextSize(11f);
-            tMeta.setTextColor(Color.parseColor("#888888"));
-            textCol.addView(tMeta);
-            card.addView(textCol, tlp);
-
-            card.setOnClickListener(v -> {
-                if (isSupported3DModel(fn)) loadModelFromFile(f);
-                else showStudioToast("Exported: " + fn);
-            });
-            card.setOnLongClickListener(v -> {
-                showCustomConfirmModal("Delete File", "Remove " + fn + " from projects?", "Delete", () -> {
-                    f.delete();
-                    refreshProjectList();
-                });
-                return true;
-            });
-            projectGridContainer.addView(card);
+                if (i + 1 < filtered.size()) {
+                    File f2 = filtered.get(i + 1);
+                    View c2 = buildLauncherProjectCard(f2, f2.getName().equals(selectedProjectFile), sdf);
+                    LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                    lp2.leftMargin = dp(6);
+                    pair.addView(c2, lp2);
+                } else {
+                    pair.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+                }
+                projectGridContainer.addView(pair, plp);
+            }
         }
     }
 
