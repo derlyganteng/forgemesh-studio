@@ -162,6 +162,7 @@ pub enum ObjectKind {
     Mesh,
     Camera,
     Light(LightKind),
+    Group,
 }
 
 impl ObjectKind {
@@ -169,6 +170,7 @@ impl ObjectKind {
         match self {
             Self::Mesh => "mesh",
             Self::Camera => "camera",
+            Self::Group => "group",
             Self::Light(LightKind::Sun) => "light_sun",
             Self::Light(LightKind::Point) => "light_point",
             Self::Light(LightKind::Spot) => "light_spot",
@@ -249,6 +251,12 @@ impl SceneObject {
         obj.kind = ObjectKind::Light(kind);
         obj.material.base_color = color;
         obj.light_intensity = intensity.clamp(0.0, 20.0);
+        obj
+    }
+
+    pub fn new_group(id: u64, name: impl Into<String>) -> Self {
+        let mut obj = Self::new(id, name, Mesh::empty());
+        obj.kind = ObjectKind::Group;
         obj
     }
 
@@ -719,7 +727,7 @@ impl Scene {
                     position: world_pos,
                     color: [c.r, c.g, c.b],
                     intensity: obj.light_intensity,
-                    enabled: obj.visible,
+                    enabled: self.is_effectively_visible(obj.id),
                 });
                 if synced.len() >= 4 {
                     break;
@@ -768,6 +776,141 @@ impl Scene {
     /// Evaluates an object's mesh in full scene world space (including parent hierarchy).
     pub fn object_world_mesh(&self, obj: &SceneObject, anim_time_sec: Option<f32>) -> Mesh {
         obj.world_mesh_with_matrix(anim_time_sec, self.world_matrix_of(obj.id))
+    }
+
+    /// Returns true only if this object and every ancestor in its parent chain are visible.
+    pub fn is_effectively_visible(&self, id: u64) -> bool {
+        let mut cur = Some(id);
+        let mut steps = 0usize;
+        while let Some(cid) = cur {
+            if steps > 32 { break; }
+            steps += 1;
+            if let Some(o) = self.objects.iter().find(|o| o.id == cid) {
+                if !o.visible { return false; }
+                cur = o.parent_id;
+            } else {
+                break;
+            }
+        }
+        true
+    }
+
+    /// Creates an empty Group (folder/transform container) node and selects it.
+    pub fn add_group(&mut self, name: impl Into<String>) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let obj = SceneObject::new_group(id, name);
+        self.objects.push(obj);
+        self.selected_id = Some(id);
+        self.selected_ids.clear();
+        self.selected_ids.insert(id);
+        id
+    }
+
+    /// Groups all currently selected objects into a new Group node positioned at their centroid.
+    /// Preserves world positions of direct children. If nothing is selected, creates an empty Group.
+    pub fn group_selected(&mut self, name: impl Into<String>) -> u64 {
+        let sel = self.all_selected_ids();
+        if sel.is_empty() {
+            return self.add_group(name);
+        }
+        let sel_set: std::collections::HashSet<u64> = sel.iter().copied().collect();
+        let mut top_ids: Vec<u64> = Vec::new();
+        for &id in &sel {
+            let mut has_sel_ancestor = false;
+            let mut cur = self.objects.iter().find(|o| o.id == id).and_then(|o| o.parent_id);
+            let mut steps = 0usize;
+            while let Some(pid) = cur {
+                if steps > 32 { break; }
+                steps += 1;
+                if sel_set.contains(&pid) {
+                    has_sel_ancestor = true;
+                    break;
+                }
+                cur = self.objects.iter().find(|o| o.id == pid).and_then(|o| o.parent_id);
+            }
+            if !has_sel_ancestor {
+                top_ids.push(id);
+            }
+        }
+        if top_ids.is_empty() {
+            return self.add_group(name);
+        }
+
+        let first_parent = self.objects.iter().find(|o| o.id == top_ids[0]).and_then(|o| o.parent_id);
+        let common_parent = if top_ids.iter().all(|&id| {
+            self.objects.iter().find(|o| o.id == id).and_then(|o| o.parent_id) == first_parent
+        }) {
+            first_parent
+        } else {
+            None
+        };
+
+        let mut centroid = Vec3::ZERO;
+        let mut cnt = 0.0f32;
+        for &id in &top_ids {
+            if let Some(o) = self.objects.iter().find(|o| o.id == id) {
+                centroid += o.transform.position;
+                cnt += 1.0;
+            }
+        }
+        if cnt > 0.0 {
+            centroid = centroid * (1.0 / cnt);
+        }
+
+        let gid = self.next_id;
+        self.next_id += 1;
+        let mut grp = SceneObject::new_group(gid, name);
+        grp.parent_id = common_parent;
+        grp.transform.position = centroid;
+        self.objects.push(grp);
+
+        for &cid in &top_ids {
+            if let Some(o) = self.objects.iter_mut().find(|o| o.id == cid) {
+                o.parent_id = Some(gid);
+                o.transform.position -= centroid;
+            }
+        }
+        self.selected_id = Some(gid);
+        self.selected_ids.clear();
+        self.selected_ids.insert(gid);
+        gid
+    }
+
+    /// Ungroups a Group node (re-parenting its direct children to its parent and deleting the Group),
+    /// or if called on a non-group parent, unparents its direct children without deleting the mesh.
+    pub fn ungroup(&mut self, group_id: u64) -> Result<usize, String> {
+        let (g_parent, g_pos, g_kind) = match self.objects.iter().find(|o| o.id == group_id) {
+            Some(o) => (o.parent_id, o.transform.position, o.kind),
+            None => return Err(format!("Object {} not found", group_id)),
+        };
+        let child_ids: Vec<u64> = self.objects.iter()
+            .filter(|o| o.parent_id == Some(group_id))
+            .map(|o| o.id)
+            .collect();
+        for &cid in &child_ids {
+            if let Some(c) = self.objects.iter_mut().find(|o| o.id == cid) {
+                c.parent_id = g_parent;
+                c.transform.position += g_pos;
+            }
+        }
+        for em in &mut self.vfx.emitters {
+            if em.parent_id == Some(group_id) {
+                em.parent_id = g_parent;
+            }
+        }
+        if g_kind == ObjectKind::Group {
+            self.objects.retain(|o| o.id != group_id);
+            self.selected_ids.remove(&group_id);
+            if self.selected_id == Some(group_id) {
+                self.selected_id = child_ids.first().copied().or(g_parent);
+                self.selected_ids.clear();
+                if let Some(sid) = self.selected_id {
+                    self.selected_ids.insert(sid);
+                }
+            }
+        }
+        Ok(child_ids.len())
     }
 
     /// Sets or clears an object's parent with cycle detection.
@@ -860,7 +1003,7 @@ impl Scene {
     pub fn build_gl_vertex_buffer(&self, anim_time_sec: Option<f32>) -> Vec<f32> {
         let mut out = Vec::new();
         for obj in &self.objects {
-            if !obj.visible || !obj.is_renderable_mesh() { continue; }
+            if !self.is_effectively_visible(obj.id) || !obj.is_renderable_mesh() { continue; }
             let wm = self.object_world_mesh(obj, anim_time_sec);
             let smooth_normals = if obj.smooth_shaded { Some(wm.compute_vertex_normals()) } else { None };
             let tris = wm.triangulate();
@@ -901,7 +1044,7 @@ impl Scene {
     ) -> Vec<f32> {
         let mut out = Vec::new();
         for obj in &self.objects {
-            if !obj.visible || !obj.is_renderable_mesh() { continue; }
+            if !self.is_effectively_visible(obj.id) || !obj.is_renderable_mesh() { continue; }
             let wm = self.object_world_mesh(obj, anim_time_sec);
             let smooth_normals = if obj.smooth_shaded { Some(wm.compute_vertex_normals()) } else { None };
             let base = obj.material.base_color;
@@ -1002,7 +1145,7 @@ impl Scene {
     ) -> (Vec<f32>, Vec<u8>, u32, u32, std::collections::HashMap<u64, (f32, f32, f32, f32)>) {
         let mut tex_obj_ids: Vec<u64> = Vec::new();
         for obj in &self.objects {
-            if obj.visible && obj.is_renderable_mesh() && obj.has_custom_texture {
+            if self.is_effectively_visible(obj.id) && obj.is_renderable_mesh() && obj.has_custom_texture {
                 if tex_obj_ids.len() < 12 {
                     tex_obj_ids.push(obj.id);
                 }
@@ -1081,7 +1224,7 @@ impl Scene {
 
         let mut out = Vec::new();
         for obj in &self.objects {
-            if !obj.visible || !obj.is_renderable_mesh() { continue; }
+            if !self.is_effectively_visible(obj.id) || !obj.is_renderable_mesh() { continue; }
             let wm = self.object_world_mesh(obj, anim_time_sec);
             let smooth_normals = if obj.smooth_shaded { Some(wm.compute_vertex_normals()) } else { None };
             let base = obj.material.base_color;
