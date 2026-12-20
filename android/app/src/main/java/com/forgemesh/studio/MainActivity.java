@@ -88,6 +88,7 @@ public class MainActivity extends Activity {
     private LinearLayout inspectorContainer;
     private FrameLayout timelinePanel;
     private boolean vfxNodeSelected = false;
+    private final java.util.HashSet<Long> collapsedGroups = new java.util.HashSet<>();
     private int vfxStudioTab = 0;
     private int vfxNumSeqChannel = 0;
     private LinearLayout uvPanel;
@@ -2128,161 +2129,115 @@ public class MainActivity extends Activity {
             }
             explorerTreeContainer.removeAllViews();
 
-            for (int i = 0; i < objs.length(); i++) {
-                JSONObject o = objs.getJSONObject(i);
-                final long id = o.getLong("id");
-                final String name = o.getString("name");
-                final boolean sel = !vfxNodeSelected && o.optBoolean("selected", false);
-                final boolean vis = o.optBoolean("visible", true);
-                final String kind = o.optString("kind", "mesh");
-                final int vCount = o.optInt("verts", 0);
-                final int fCount = o.optInt("faces", 0);
-                final int kCount = o.optInt("keys", 0);
-
-                LinearLayout row = new LinearLayout(this);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                row.setGravity(Gravity.CENTER_VERTICAL);
-                row.setPadding(dp(8), dp(6), dp(6), dp(6));
-                GradientDrawable rbg = new GradientDrawable();
-                rbg.setColor(sel ? Color.parseColor("#383838") : Color.TRANSPARENT);
-                rbg.setCornerRadius(dp(7));
-                if (sel) rbg.setStroke(dp(1), cAccent());
-                row.setBackground(rbg);
-
-                if (multiSelectMode || selCount > 1) {
-                    ImageView chk = new ImageView(this);
-                    chk.setPadding(dp(2), dp(2), dp(4), dp(2));
-                    chk.setImageDrawable(new OutlineIconDrawable(
-                        this, sel ? "check_on" : "check_off",
-                        sel ? Color.parseColor("#FF9A3C") : Color.parseColor("#7C828C")));
-                    chk.setOnClickListener(v -> {
-                        NativeBridge.toggleSelectObject(id);
-                        glView.reloadMesh();
-                        refreshSceneUi();
-                    });
-                    row.addView(chk, new LinearLayout.LayoutParams(dp(20), dp(20)));
-                }
-                ImageView icon = new ImageView(this);
-                icon.setLayoutParams(new LinearLayout.LayoutParams(dp(15), dp(15)));
-                String iconKey = "camera".equals(kind) ? "anim_cam_track"
-                    : (kind.startsWith("light_") ? "light_sun" : (kCount > 0 ? "anim_key_insert" : "add_cube"));
-                icon.setImageDrawable(new OutlineIconDrawable(this, iconKey, sel));
-                row.addView(icon);
-
-                TextView lbl = new TextView(this);
-                String meta;
-                if ("camera".equals(kind)) {
-                    meta = kCount > 0 ? (" [CAM " + kCount + "k]") : " [CAM]";
-                } else if (kind.startsWith("light_")) {
-                    meta = kCount > 0 ? (" [LGT " + kCount + "k]") : " [LGT]";
-                } else {
-                    meta = kCount > 0 ? (" [" + kCount + "k]") : (" (" + vCount + "v " + fCount + "f)");
-                }
-                lbl.setText(" " + name + meta);
-                lbl.setTextSize(11f);
-                lbl.setTextColor(vis ? (sel ? Color.WHITE : Color.parseColor("#CCCCCC")) : Color.parseColor("#666666"));
-                lbl.setSingleLine(true);
-                row.addView(lbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-                ImageView eyeBtn = new ImageView(this);
-                eyeBtn.setPadding(dp(4), dp(4), dp(4), dp(4));
-                eyeBtn.setImageDrawable(new OutlineIconDrawable(
-                    this, vis ? "eye_on" : "eye_off", vis ? Color.WHITE : Color.parseColor("#666666")));
-                eyeBtn.setOnClickListener(v -> {
-                    NativeBridge.toggleVisibility(id);
-                    glView.reloadMesh();
-                    refreshSceneUi();
-                });
-                row.addView(eyeBtn, new LinearLayout.LayoutParams(dp(24), dp(24)));
-
-                row.setOnClickListener(v -> {
-                    vfxNodeSelected = false;
-                    if (multiSelectMode) {
-                        NativeBridge.toggleSelectObject(id);
-                    } else {
-                        NativeBridge.selectObject(id);
-                    }
-                    glView.reloadMesh();
-                    refreshSceneUi();
-                });
-                row.setOnLongClickListener(v -> {
-                    NativeBridge.selectObject(id);
-                    showRenameModal(id, name);
-                    return true;
-                });
-
-                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                rlp.bottomMargin = dp(3);
-                explorerTreeContainer.addView(row, rlp);
-            }
-
-            // First-class editable VFX Emitter Nodes directly in the Scene Explorer hierarchy
+            // First-class VFX state fetched once so VFX nodes can nest inside Groups too
             JSONObject vfxState = fetchVfxState();
             JSONArray vfxEmitters = vfxState != null ? vfxState.optJSONArray("emitters") : null;
             int vfxSelIdx = vfxState != null ? vfxState.optInt("selected_idx", 0) : 0;
             if (vfxEmitters == null || vfxEmitters.length() == 0) {
                 vfxNodeSelected = false;
             }
+
+            // Compact Explorer Grouping Toolbar (+ Group, Ungroup, Parent, Multi)
+            HorizontalScrollView grpHs = new HorizontalScrollView(this);
+            grpHs.setHorizontalScrollBarEnabled(false);
+            LinearLayout grpBar = new LinearLayout(this);
+            grpBar.setOrientation(LinearLayout.HORIZONTAL);
+            grpBar.setPadding(0, 0, 0, dp(5));
+
+            grpBar.addView(makeMiniActionChip(selCount > 0 && !vfxNodeSelected ? "+ Group (" + selCount + ")" : "+ Group", true, v -> {
+                if (selCount > 0 && !vfxNodeSelected) {
+                    NativeBridge.execJson("{\"cmd\":\"group_selected\"}");
+                    multiSelectMode = false;
+                    glView.reloadMesh();
+                    refreshSceneUi();
+                    showStudioToast("Grouped " + selCount + " item(s)");
+                } else {
+                    createEmptyGroupNode();
+                }
+            }));
+            grpBar.addView(makeSpacer(dp(4)));
+
+            boolean canUngroup = !vfxNodeSelected && selectedObj != null &&
+                ("group".equals(selectedObj.optString("kind", "")) || selectedObj.optLong("parent_id", -1L) > 0);
+            if (canUngroup) {
+                final long selObjId = selectedObj.optLong("id", -1L);
+                final boolean isGrp = "group".equals(selectedObj.optString("kind", ""));
+                grpBar.addView(makeMiniActionChip(isGrp ? "Ungroup" : "Unparent", false, v -> {
+                    if (isGrp) {
+                        NativeBridge.execJson("{\"cmd\":\"ungroup\",\"id\":" + selObjId + "}");
+                        showStudioToast("Ungrouped");
+                    } else {
+                        NativeBridge.execJson("{\"cmd\":\"set_parent\",\"id\":" + selObjId + ",\"parent_id\":0}");
+                        showStudioToast("Moved to Root");
+                    }
+                    glView.reloadMesh();
+                    refreshSceneUi();
+                }));
+                grpBar.addView(makeSpacer(dp(4)));
+            }
+
+            if (selectedObj != null || vfxNodeSelected) {
+                final JSONObject finalSelObj = selectedObj;
+                final JSONArray finalObjs = objs;
+                grpBar.addView(makeMiniActionChip("Parent", false, v -> {
+                    if (vfxNodeSelected) {
+                        showMoveToGroupModal(-1L, true, finalObjs);
+                    } else if (finalSelObj != null) {
+                        showMoveToGroupModal(finalSelObj.optLong("id", -1L), false, finalObjs);
+                    }
+                }));
+                grpBar.addView(makeSpacer(dp(4)));
+            }
+
+            grpBar.addView(makeMiniActionChip(multiSelectMode ? "Multi: ON" : "Multi", multiSelectMode, v -> {
+                multiSelectMode = !multiSelectMode;
+                refreshSceneUi();
+            }));
+            grpHs.addView(grpBar);
+            explorerTreeContainer.addView(grpHs);
+
+            // Build parent -> children maps for recursive collapsible Explorer tree
+            java.util.HashMap<Long, JSONObject> objById = new java.util.HashMap<>();
+            java.util.HashMap<Long, java.util.ArrayList<JSONObject>> childrenMap = new java.util.HashMap<>();
+            java.util.ArrayList<JSONObject> roots = new java.util.ArrayList<>();
+            for (int i = 0; i < objs.length(); i++) {
+                JSONObject o = objs.getJSONObject(i);
+                objById.put(o.getLong("id"), o);
+            }
+            for (int i = 0; i < objs.length(); i++) {
+                JSONObject o = objs.getJSONObject(i);
+                long pid = o.isNull("parent_id") ? -1L : o.optLong("parent_id", -1L);
+                if (pid > 0 && objById.containsKey(pid) && pid != o.getLong("id")) {
+                    java.util.ArrayList<JSONObject> list = childrenMap.get(pid);
+                    if (list == null) { list = new java.util.ArrayList<>(); childrenMap.put(pid, list); }
+                    list.add(o);
+                } else {
+                    roots.add(o);
+                }
+            }
+
+            java.util.HashMap<Long, java.util.ArrayList<Integer>> vfxByParent = new java.util.HashMap<>();
+            java.util.ArrayList<Integer> rootVfx = new java.util.ArrayList<>();
             if (vfxEmitters != null) {
                 for (int vi = 0; vi < vfxEmitters.length(); vi++) {
                     JSONObject vo = vfxEmitters.optJSONObject(vi);
                     if (vo == null) continue;
-                    final int emIdx = vi;
-                    final String vName = vo.optString("name", "VFX_" + (vi + 1));
-                    final boolean vEn = vo.optBoolean("enabled", true);
-                    final int pCount = vo.optInt("count", 0);
-                    final boolean vSel = vfxNodeSelected && (vi == vfxSelIdx);
-
-                    LinearLayout vRow = new LinearLayout(this);
-                    vRow.setOrientation(LinearLayout.HORIZONTAL);
-                    vRow.setGravity(Gravity.CENTER_VERTICAL);
-                    vRow.setPadding(dp(8), dp(6), dp(6), dp(6));
-                    GradientDrawable vbg = new GradientDrawable();
-                    vbg.setColor(vSel ? Color.parseColor("#383838") : Color.TRANSPARENT);
-                    vbg.setCornerRadius(dp(7));
-                    if (vSel) vbg.setStroke(dp(1), cAccent());
-                    vRow.setBackground(vbg);
-
-                    ImageView vIcon = new ImageView(this);
-                    vIcon.setLayoutParams(new LinearLayout.LayoutParams(dp(15), dp(15)));
-                    vIcon.setImageDrawable(new OutlineIconDrawable(this, "light_sun", vSel));
-                    vRow.addView(vIcon);
-
-                    TextView vLbl = new TextView(this);
-                    vLbl.setText(" " + vName + " [VFX " + pCount + "p]");
-                    vLbl.setTextSize(11f);
-                    vLbl.setTextColor(vEn ? (vSel ? Color.WHITE : Color.parseColor("#D8C8A0")) : Color.parseColor("#666666"));
-                    vLbl.setSingleLine(true);
-                    vRow.addView(vLbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-                    ImageView vEye = new ImageView(this);
-                    vEye.setPadding(dp(4), dp(4), dp(4), dp(4));
-                    vEye.setImageDrawable(new OutlineIconDrawable(
-                        this, vEn ? "eye_on" : "eye_off", vEn ? Color.WHITE : Color.parseColor("#666666")));
-                    vEye.setOnClickListener(v -> {
-                        NativeBridge.execJson("{\"cmd\":\"vfx_update\",\"action\":\"toggle_emitter\",\"idx\":" + emIdx + "}");
-                        refreshSceneUi();
-                    });
-                    vRow.addView(vEye, new LinearLayout.LayoutParams(dp(24), dp(24)));
-
-                    vRow.setOnClickListener(v -> {
-                        vfxNodeSelected = true;
-                        NativeBridge.execJson("{\"cmd\":\"vfx_update\",\"action\":\"select_emitter\",\"idx\":" + emIdx + "}");
-                        refreshSceneUi();
-                    });
-                    vRow.setOnLongClickListener(v -> {
-                        vfxNodeSelected = true;
-                        NativeBridge.execJson("{\"cmd\":\"vfx_update\",\"action\":\"select_emitter\",\"idx\":" + emIdx + "}");
-                        showRenameVfxNodeModal(vName);
-                        return true;
-                    });
-
-                    LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                    vlp.bottomMargin = dp(3);
-                    explorerTreeContainer.addView(vRow, vlp);
+                    long pid = vo.isNull("parent_id") ? -1L : vo.optLong("parent_id", -1L);
+                    if (pid > 0 && objById.containsKey(pid)) {
+                        java.util.ArrayList<Integer> list = vfxByParent.get(pid);
+                        if (list == null) { list = new java.util.ArrayList<>(); vfxByParent.put(pid, list); }
+                        list.add(vi);
+                    } else {
+                        rootVfx.add(vi);
+                    }
                 }
+            }
+
+            for (JSONObject rObj : roots) {
+                addExplorerObjectTreeRows(rObj, 0, selCount, objs, childrenMap, vfxEmitters, vfxSelIdx, vfxByParent);
+            }
+            for (int vi : rootVfx) {
+                addExplorerVfxRow(vfxEmitters.optJSONObject(vi), vi, vfxSelIdx, 0, objs);
             }
 
             // Expand Explorer drawer slightly when editing a VFX node so Curve/Seq/Node graphs fit comfortably
@@ -3052,6 +3007,7 @@ public class MainActivity extends Activity {
             new MenuEntry("light_sun", "Point Light", "Movable", () -> dispatchAndNotify("add_light_point")),
             new MenuEntry("light_sun", "Spot Light", "Movable", () -> dispatchAndNotify("add_light_spot")),
             new MenuEntry("light_sun", "Area Light", "Movable", () -> dispatchAndNotify("add_light_area")),
+            new MenuEntry("explorer", "Group", "Folder Node", () -> createEmptyGroupNode()),
             new MenuEntry("light_sun", "ParticleEmitter", "VFX Node", () -> addVfxNodeAndSelect("default")),
         });
     }
@@ -5230,6 +5186,318 @@ public class MainActivity extends Activity {
     // =========================================================================
     // VFX NODE INSPECTOR (v5.2.1: Editable VFX Nodes directly inside Scene Explorer)
     // =========================================================================
+    private void createEmptyGroupNode() {
+        NativeBridge.execJson("{\"cmd\":\"create_group\"}");
+        vfxNodeSelected = false;
+        if (!explorerOpen) {
+            explorerOpen = true;
+            explorerDrawer.setVisibility(View.VISIBLE);
+            setTopTabHighlight(explorerTabIcon, explorerTabLabel, "explorer", true);
+        }
+        glView.reloadMesh();
+        refreshSceneUi();
+        showStudioToast("Created Group");
+    }
+
+    private void addExplorerObjectTreeRows(
+        JSONObject o, int depth, int selCount, JSONArray allObjs,
+        java.util.HashMap<Long, java.util.ArrayList<JSONObject>> childrenMap,
+        JSONArray vfxEmitters, int vfxSelIdx,
+        java.util.HashMap<Long, java.util.ArrayList<Integer>> vfxByParent
+    ) {
+        if (o == null || depth > 12) return;
+        final long id = o.optLong("id", -1L);
+        final String name = o.optString("name", "Object");
+        final boolean sel = !vfxNodeSelected && o.optBoolean("selected", false);
+        final boolean vis = o.optBoolean("visible", true);
+        final String kind = o.optString("kind", "mesh");
+        final boolean isGroup = "group".equals(kind);
+        final int vCount = o.optInt("verts", 0);
+        final int fCount = o.optInt("faces", 0);
+        final int kCount = o.optInt("keys", 0);
+        final long parentId = o.isNull("parent_id") ? -1L : o.optLong("parent_id", -1L);
+
+        java.util.ArrayList<JSONObject> kids = childrenMap.get(id);
+        java.util.ArrayList<Integer> vfxKids = vfxByParent.get(id);
+        int totalKids = (kids != null ? kids.size() : 0) + (vfxKids != null ? vfxKids.size() : 0);
+        boolean hasKids = isGroup || totalKids > 0;
+        boolean collapsed = collapsedGroups.contains(id);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(6 + depth * 13), dp(5), dp(6), dp(5));
+        GradientDrawable rbg = new GradientDrawable();
+        rbg.setColor(sel ? Color.parseColor("#383838") : (isGroup ? Color.parseColor("#1A1A1E") : Color.TRANSPARENT));
+        rbg.setCornerRadius(dp(7));
+        if (sel) rbg.setStroke(dp(1), cAccent());
+        row.setBackground(rbg);
+
+        if (hasKids) {
+            TextView chev = new TextView(this);
+            chev.setText(collapsed ? "▸" : "▾");
+            chev.setTextColor(Color.parseColor("#A8A8B4"));
+            chev.setTextSize(11f);
+            chev.setGravity(Gravity.CENTER);
+            chev.setPadding(dp(2), dp(2), dp(4), dp(2));
+            chev.setOnClickListener(v -> {
+                if (collapsedGroups.contains(id)) collapsedGroups.remove(id);
+                else collapsedGroups.add(id);
+                refreshSceneUi();
+            });
+            row.addView(chev, new LinearLayout.LayoutParams(dp(18), dp(20)));
+        }
+
+        if (multiSelectMode || selCount > 1) {
+            ImageView chk = new ImageView(this);
+            chk.setPadding(dp(2), dp(2), dp(4), dp(2));
+            chk.setImageDrawable(new OutlineIconDrawable(
+                this, sel ? "check_on" : "check_off",
+                sel ? Color.parseColor("#FF9A3C") : Color.parseColor("#7C828C")));
+            chk.setOnClickListener(v -> {
+                NativeBridge.toggleSelectObject(id);
+                glView.reloadMesh();
+                refreshSceneUi();
+            });
+            row.addView(chk, new LinearLayout.LayoutParams(dp(20), dp(20)));
+        }
+
+        ImageView icon = new ImageView(this);
+        icon.setLayoutParams(new LinearLayout.LayoutParams(dp(15), dp(15)));
+        String iconKey = isGroup ? "explorer"
+            : ("camera".equals(kind) ? "anim_cam_track"
+            : (kind.startsWith("light_") ? "light_sun" : (kCount > 0 ? "anim_key_insert" : "add_cube")));
+        icon.setImageDrawable(new OutlineIconDrawable(this, iconKey, sel));
+        row.addView(icon);
+
+        TextView lbl = new TextView(this);
+        String meta;
+        if (isGroup) {
+            meta = " [GRP " + totalKids + "]";
+        } else if ("camera".equals(kind)) {
+            meta = kCount > 0 ? (" [CAM " + kCount + "k]") : " [CAM]";
+        } else if (kind.startsWith("light_")) {
+            meta = kCount > 0 ? (" [LGT " + kCount + "k]") : " [LGT]";
+        } else {
+            meta = kCount > 0 ? (" [" + kCount + "k]") : (" (" + vCount + "v " + fCount + "f)");
+        }
+        lbl.setText(" " + name + meta);
+        lbl.setTextSize(11f);
+        lbl.setTypeface(null, isGroup ? Typeface.BOLD : Typeface.NORMAL);
+        lbl.setTextColor(vis ? (sel ? Color.WHITE : (isGroup ? Color.parseColor("#E6E6EE") : Color.parseColor("#CCCCCC"))) : Color.parseColor("#666666"));
+        lbl.setSingleLine(true);
+        row.addView(lbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        ImageView eyeBtn = new ImageView(this);
+        eyeBtn.setPadding(dp(4), dp(4), dp(4), dp(4));
+        eyeBtn.setImageDrawable(new OutlineIconDrawable(
+            this, vis ? "eye_on" : "eye_off", vis ? Color.WHITE : Color.parseColor("#666666")));
+        eyeBtn.setOnClickListener(v -> {
+            NativeBridge.toggleVisibility(id);
+            glView.reloadMesh();
+            refreshSceneUi();
+        });
+        row.addView(eyeBtn, new LinearLayout.LayoutParams(dp(24), dp(24)));
+
+        row.setOnClickListener(v -> {
+            vfxNodeSelected = false;
+            if (multiSelectMode) {
+                NativeBridge.toggleSelectObject(id);
+            } else {
+                NativeBridge.selectObject(id);
+            }
+            glView.reloadMesh();
+            refreshSceneUi();
+        });
+        row.setOnLongClickListener(v -> {
+            vfxNodeSelected = false;
+            NativeBridge.selectObject(id);
+            showExplorerNodeActionsModal(id, name, isGroup, parentId > 0, allObjs);
+            return true;
+        });
+
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.bottomMargin = dp(3);
+        explorerTreeContainer.addView(row, rlp);
+
+        if (!collapsed) {
+            if (kids != null) {
+                for (JSONObject kid : kids) {
+                    addExplorerObjectTreeRows(kid, depth + 1, selCount, allObjs, childrenMap, vfxEmitters, vfxSelIdx, vfxByParent);
+                }
+            }
+            if (vfxKids != null && vfxEmitters != null) {
+                for (int vi : vfxKids) {
+                    addExplorerVfxRow(vfxEmitters.optJSONObject(vi), vi, vfxSelIdx, depth + 1, allObjs);
+                }
+            }
+        }
+    }
+
+    private void addExplorerVfxRow(JSONObject vo, int emIdx, int vfxSelIdx, int depth, JSONArray allObjs) {
+        if (vo == null) return;
+        final String vName = vo.optString("name", "ParticleEmitter");
+        final boolean vEn = vo.optBoolean("enabled", true);
+        final int pCount = vo.optInt("count", 0);
+        final boolean vSel = vfxNodeSelected && (emIdx == vfxSelIdx);
+
+        LinearLayout vRow = new LinearLayout(this);
+        vRow.setOrientation(LinearLayout.HORIZONTAL);
+        vRow.setGravity(Gravity.CENTER_VERTICAL);
+        vRow.setPadding(dp(8 + depth * 13), dp(5), dp(6), dp(5));
+        GradientDrawable vbg = new GradientDrawable();
+        vbg.setColor(vSel ? Color.parseColor("#383838") : Color.TRANSPARENT);
+        vbg.setCornerRadius(dp(7));
+        if (vSel) vbg.setStroke(dp(1), cAccent());
+        vRow.setBackground(vbg);
+
+        ImageView vIcon = new ImageView(this);
+        vIcon.setLayoutParams(new LinearLayout.LayoutParams(dp(15), dp(15)));
+        vIcon.setImageDrawable(new OutlineIconDrawable(this, "light_sun", vSel));
+        vRow.addView(vIcon);
+
+        TextView vLbl = new TextView(this);
+        vLbl.setText(" " + vName + " [VFX " + pCount + "p]");
+        vLbl.setTextSize(11f);
+        vLbl.setTextColor(vEn ? (vSel ? Color.WHITE : Color.parseColor("#D8C8A0")) : Color.parseColor("#666666"));
+        vLbl.setSingleLine(true);
+        vRow.addView(vLbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        ImageView vEye = new ImageView(this);
+        vEye.setPadding(dp(4), dp(4), dp(4), dp(4));
+        vEye.setImageDrawable(new OutlineIconDrawable(
+            this, vEn ? "eye_on" : "eye_off", vEn ? Color.WHITE : Color.parseColor("#666666")));
+        vEye.setOnClickListener(v -> {
+            NativeBridge.execJson("{\"cmd\":\"vfx_update\",\"action\":\"toggle_emitter\",\"idx\":" + emIdx + "}");
+            refreshSceneUi();
+        });
+        vRow.addView(vEye, new LinearLayout.LayoutParams(dp(24), dp(24)));
+
+        vRow.setOnClickListener(v -> {
+            vfxNodeSelected = true;
+            NativeBridge.execJson("{\"cmd\":\"vfx_update\",\"action\":\"select_emitter\",\"idx\":" + emIdx + "}");
+            refreshSceneUi();
+        });
+        vRow.setOnLongClickListener(v -> {
+            vfxNodeSelected = true;
+            NativeBridge.execJson("{\"cmd\":\"vfx_update\",\"action\":\"select_emitter\",\"idx\":" + emIdx + "}");
+            showMoveToGroupModal(-1L, true, allObjs);
+            return true;
+        });
+
+        LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        vlp.bottomMargin = dp(3);
+        explorerTreeContainer.addView(vRow, vlp);
+    }
+
+    private void showExplorerNodeActionsModal(long objId, String name, boolean isGroup, boolean hasParent, JSONArray allObjs) {
+        modalOverlay.removeAllViews();
+        LinearLayout card = makeModalCard(name);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(6);
+
+        card.addView(makeMiniActionChip("Rename", false, v -> {
+            dismissModal();
+            showRenameModal(objId, name);
+        }), lp);
+        card.addView(makeMiniActionChip("Move to Group / Set Parent", true, v -> {
+            dismissModal();
+            showMoveToGroupModal(objId, false, allObjs);
+        }), lp);
+        if (hasParent) {
+            card.addView(makeMiniActionChip("Unparent (Move to Root)", false, v -> {
+                dismissModal();
+                NativeBridge.execJson("{\"cmd\":\"set_parent\",\"id\":" + objId + ",\"parent_id\":0}");
+                glView.reloadMesh();
+                refreshSceneUi();
+                showStudioToast("Moved to Root");
+            }), lp);
+        }
+        if (isGroup) {
+            card.addView(makeMiniActionChip("Ungroup Children", false, v -> {
+                dismissModal();
+                NativeBridge.execJson("{\"cmd\":\"ungroup\",\"id\":" + objId + "}");
+                glView.reloadMesh();
+                refreshSceneUi();
+                showStudioToast("Ungrouped " + name);
+            }), lp);
+        }
+        card.addView(makeMiniActionChip("Cancel", false, v -> dismissModal()));
+        modalOverlay.addView(card, new FrameLayout.LayoutParams(dp(270), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+        modalOverlay.setVisibility(View.VISIBLE);
+    }
+
+    private void showMoveToGroupModal(long targetObjId, boolean isVfxNode, JSONArray allObjs) {
+        modalOverlay.removeAllViews();
+        LinearLayout card = makeModalCard(isVfxNode ? "Parent VFX Node To..." : "Move to Group / Parent");
+
+        ScrollView sv = new ScrollView(this);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(6);
+
+        list.addView(makeMiniActionChip("Root (No Parent)", false, v -> {
+            dismissModal();
+            if (isVfxNode) {
+                NativeBridge.execJson("{\"cmd\":\"vfx_update\",\"parent_id\":0}");
+            } else {
+                NativeBridge.execJson("{\"cmd\":\"set_parent\",\"id\":" + targetObjId + ",\"parent_id\":0}");
+            }
+            glView.reloadMesh();
+            refreshSceneUi();
+            showStudioToast("Moved to Root");
+        }), lp);
+
+        if (allObjs != null) {
+            for (int pass = 0; pass < 2; pass++) {
+                for (int i = 0; i < allObjs.length(); i++) {
+                    JSONObject o = allObjs.optJSONObject(i);
+                    if (o == null) continue;
+                    long cid = o.optLong("id", -1L);
+                    if (!isVfxNode && cid == targetObjId) continue;
+                    boolean isGrp = "group".equals(o.optString("kind", ""));
+                    if ((pass == 0 && !isGrp) || (pass == 1 && isGrp)) continue;
+                    final long parentTarget = cid;
+                    final String pName = o.optString("name", "Object");
+                    String label = (isGrp ? "[GRP] " : "") + pName;
+                    list.addView(makeMiniActionChip(label, isGrp, v -> {
+                        dismissModal();
+                        if (isVfxNode) {
+                            NativeBridge.execJson("{\"cmd\":\"vfx_update\",\"parent_id\":" + parentTarget + "}");
+                        } else {
+                            String res = NativeBridge.execJson("{\"cmd\":\"set_parent\",\"id\":" + targetObjId + ",\"parent_id\":" + parentTarget + "}");
+                            if (res != null && res.contains("\"ok\":false")) {
+                                showStudioToast("Cannot create cycle");
+                                return;
+                            }
+                        }
+                        collapsedGroups.remove(parentTarget);
+                        glView.reloadMesh();
+                        refreshSceneUi();
+                        showStudioToast("Parented to " + pName);
+                    }), lp);
+                }
+            }
+        }
+
+        sv.addView(list);
+        card.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(220)));
+
+        LinearLayout foot = new LinearLayout(this);
+        foot.setGravity(Gravity.END);
+        foot.setPadding(0, dp(8), 0, 0);
+        foot.addView(makeMiniActionChip("Cancel", false, v -> dismissModal()));
+        card.addView(foot);
+        modalOverlay.addView(card, new FrameLayout.LayoutParams(dp(285), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+        modalOverlay.setVisibility(View.VISIBLE);
+    }
+
     private void addVfxNodeAndSelect(String preset) {
         NativeBridge.execJson("{\"cmd\":\"vfx_update\",\"action\":\"add_emitter\",\"preset\":\"" + preset + "\"}");
         NativeBridge.execJson("{\"cmd\":\"vfx_update\",\"action\":\"burst\",\"count\":16}");
