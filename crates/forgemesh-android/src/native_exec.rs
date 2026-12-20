@@ -1135,6 +1135,43 @@ fn cmd_frame_scene(st: &mut AppState, req: &JsonVal) -> String {
     ))
 }
 
+fn cmd_create_group(st: &mut AppState, req: &JsonVal) -> String {
+    let base = req.get_str("name").unwrap_or("Group").trim();
+    let base = if base.is_empty() { "Group" } else { base };
+    let existing = st.scene.objects.iter().filter(|o| o.kind == forgemesh_core::scene::ObjectKind::Group).count();
+    let name = if existing == 0 && base == "Group" { "Group".to_string() } else if base == "Group" { format!("Group_{}", existing + 1) } else { base.to_string() };
+    st.scene.push_undo("Create Group");
+    let id = st.scene.add_group(name.clone());
+    st.rebuild_buffers();
+    ok_json(format!(r#""id":{},"name":"{}","kind":"group""#, id, escape_json(&name)))
+}
+
+fn cmd_group_selected(st: &mut AppState, req: &JsonVal) -> String {
+    let base = req.get_str("name").unwrap_or("Group").trim();
+    let base = if base.is_empty() { "Group" } else { base };
+    let existing = st.scene.objects.iter().filter(|o| o.kind == forgemesh_core::scene::ObjectKind::Group).count();
+    let name = if existing == 0 && base == "Group" { "Group".to_string() } else if base == "Group" { format!("Group_{}", existing + 1) } else { base.to_string() };
+    st.scene.push_undo("Group Selected");
+    let id = st.scene.group_selected(name.clone());
+    st.rebuild_buffers();
+    ok_json(format!(r#""id":{},"name":"{}","kind":"group""#, id, escape_json(&name)))
+}
+
+fn cmd_ungroup(st: &mut AppState, req: &JsonVal) -> String {
+    let id = match find_target_id(st, req, "id") {
+        Some(v) => v,
+        None => return err_json("No group or parent object selected"),
+    };
+    st.scene.push_undo("Ungroup");
+    match st.scene.ungroup(id) {
+        Ok(cnt) => {
+            st.rebuild_buffers();
+            ok_json(format!(r#""id":{},"ungrouped_children":{}"#, id, cnt))
+        }
+        Err(e) => err_json(&e),
+    }
+}
+
 fn cmd_set_parent(st: &mut AppState, req: &JsonVal) -> String {
     let id = match find_target_id(st, req, "id") {
         Some(v) => v,
@@ -1667,6 +1704,10 @@ fn cmd_vfx_update(st: &mut crate::AppState, req: &JsonVal) -> String {
                 }
             }
         }
+        if let Some(pid_v) = req.get("parent_id") {
+            let pid = pid_v.as_f64().map(|v| v.round() as u64).unwrap_or(0);
+            em.parent_id = if pid > 0 { Some(pid) } else { None };
+        }
         if let Some(sh) = req.get_str("shape") { em.shape = EmitterShape::from_str_loose(sh); }
         if let Some(ss) = req.get_str("shape_style") { em.shape_style = ShapeStyle::from_str_loose(ss); }
         if let Some(ed) = req.get_str("emission_dir") { em.emission_dir = EmissionDirection::from_str_loose(ed); }
@@ -1813,6 +1854,9 @@ pub fn execute_json_command(raw: &str) -> String {
         "inspect_bounds" => cmd_inspect_bounds(&mut st, &req),
         "frame_scene" => cmd_frame_scene(&mut st, &req),
         "set_parent" => cmd_set_parent(&mut st, &req),
+        "create_group" => cmd_create_group(&mut st, &req),
+        "group_selected" => cmd_group_selected(&mut st, &req),
+        "ungroup" => cmd_ungroup(&mut st, &req),
         "add_camera" => cmd_add_camera(&mut st, &req),
         "add_light" => cmd_add_light(&mut st, &req),
         "set_camera_pov" => cmd_set_camera_pov(&mut st, &req),
