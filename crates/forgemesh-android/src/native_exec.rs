@@ -1515,6 +1515,162 @@ fn cmd_physics_control(st: &mut crate::AppState, req: &JsonVal) -> String {
     }
 }
 
+
+fn cmd_vfx_get_state(st: &mut crate::AppState) -> String {
+    st.scene.vfx.ensure_default_emitter();
+    ok_json(format!("\"vfx\":{}", st.scene.vfx.to_json()))
+}
+
+fn cmd_vfx_update(st: &mut crate::AppState, req: &JsonVal) -> String {
+    use forgemesh_core::vfx::{ColorStop, EmitterShape, FlipbookStyle, NumberKey, NumberSequence, ColorSequence};
+    st.scene.vfx.ensure_default_emitter();
+
+    if let Some(act) = req.get_str("action") {
+        match act.to_ascii_lowercase().as_str() {
+            "play" => { st.scene.vfx.playing = true; }
+            "pause" => { st.scene.vfx.playing = false; }
+            "toggle" => { st.scene.vfx.playing = !st.scene.vfx.playing; }
+            "burst" => {
+                let cnt = req.get_f32("count").unwrap_or(32.0).round() as u32;
+                st.scene.vfx.burst(cnt);
+            }
+            "reset" => { st.scene.vfx.reset(); }
+            "add_emitter" => {
+                let preset = req.get_str("preset").unwrap_or("fire");
+                st.scene.vfx.add_emitter(preset);
+            }
+            "delete_emitter" => {
+                if st.scene.vfx.emitters.len() > 1 {
+                    let idx = st.scene.vfx.selected_emitter.min(st.scene.vfx.emitters.len() - 1);
+                    st.scene.vfx.emitters.remove(idx);
+                    st.scene.vfx.selected_emitter = idx.min(st.scene.vfx.emitters.len() - 1);
+                } else {
+                    st.scene.vfx.reset();
+                }
+            }
+            "select_emitter" => {
+                if let Some(i) = req.get_f32("idx") {
+                    let idx = (i.round() as usize).min(st.scene.vfx.emitters.len().saturating_sub(1));
+                    st.scene.vfx.selected_emitter = idx;
+                }
+            }
+            "preset" => {
+                let p_name = req.get_str("preset").unwrap_or("fire");
+                if let Some(em) = st.scene.vfx.selected_mut() {
+                    em.apply_preset(p_name);
+                }
+                st.scene.vfx.playing = true;
+            }
+            "comp_preset" => {
+                let p_name = req.get_str("preset").unwrap_or("neutral");
+                st.scene.vfx.compositor.apply_preset(p_name);
+            }
+            "toggle_node" => {
+                if let Some(nid) = req.get_f32("node_id") {
+                    let id = nid.round() as u32;
+                    if let Some(n) = st.scene.vfx.nodes.iter_mut().find(|n| n.id == id) {
+                        n.enabled = !n.enabled;
+                    }
+                }
+            }
+            "move_node" => {
+                if let Some(nid) = req.get_f32("node_id") {
+                    let id = nid.round() as u32;
+                    let nx = req.get_f32("x").unwrap_or(40.0);
+                    let ny = req.get_f32("y").unwrap_or(40.0);
+                    if let Some(n) = st.scene.vfx.nodes.iter_mut().find(|n| n.id == id) {
+                        n.x = nx;
+                        n.y = ny;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(em) = st.scene.vfx.selected_mut() {
+        if let Some(sh) = req.get_str("shape") { em.shape = EmitterShape::from_str_loose(sh); }
+        if let Some(v) = req.get_f32("radius") { em.shape_radius = v.clamp(0.05, 10.0); }
+        if let Some(v) = req.get_f32("rate") { em.rate = v.clamp(1.0, 200.0); }
+        if let Some(v) = req.get_f32("lifetime") { em.lifetime = v.clamp(0.15, 10.0); }
+        if let Some(v) = req.get_f32("speed") { em.speed = v.clamp(0.0, 20.0); }
+        if let Some(v) = req.get_f32("spread") { em.spread_deg = v.clamp(0.0, 180.0); }
+        if let Some(v) = req.get_f32("size") { em.base_size = v.clamp(0.05, 5.0); }
+        if let Some(v) = req.get_f32("glow") { em.glow = v.clamp(0.2, 4.0); }
+        if let Some(cv) = req.get("curve") {
+            let a = parse_f32_vec(cv);
+            if a.len() >= 4 {
+                em.curve = [a[0].clamp(0.0, 1.0), a[1].clamp(-0.8, 1.8), a[2].clamp(0.0, 1.0), a[3].clamp(-0.8, 1.8)];
+            }
+        }
+        for (field, target) in [("size_seq", 0u8), ("speed_seq", 1u8), ("opacity_seq", 2u8)] {
+            if let Some(arr) = req.get(field).and_then(|v| v.as_arr()) {
+                let mut keys = Vec::new();
+                for item in arr {
+                    let t = item.get_f32("t").unwrap_or(0.0).clamp(0.0, 1.0);
+                    let v = item.get_f32("v").unwrap_or(1.0).clamp(0.0, 3.0);
+                    keys.push(NumberKey { time: t, value: v });
+                }
+                if !keys.is_empty() {
+                    let seq = NumberSequence::new(keys);
+                    match target {
+                        0 => em.size_seq = seq,
+                        1 => em.speed_seq = seq,
+                        _ => em.opacity_seq = seq,
+                    }
+                }
+            }
+        }
+        if let Some(arr) = req.get("color_seq").and_then(|v| v.as_arr()) {
+            let mut stops = Vec::new();
+            for item in arr {
+                let t = item.get_f32("t").unwrap_or(0.0).clamp(0.0, 1.0);
+                let c = item.get("c").map(parse_f32_vec).unwrap_or_else(|| vec![1.0, 1.0, 1.0]);
+                if c.len() >= 3 {
+                    stops.push(ColorStop { time: t, color: Color::rgb(c[0], c[1], c[2]) });
+                }
+            }
+            if !stops.is_empty() {
+                em.color_seq = ColorSequence::new(stops);
+            }
+        }
+        if let Some(fb) = req.get("flipbook") {
+            if let Some(st_s) = fb.get_str("style") { em.flipbook.style = FlipbookStyle::from_str_loose(st_s); }
+            if let Some(r) = fb.get_f32("rows") { em.flipbook.rows = (r.round() as u32).clamp(1, 8); }
+            if let Some(c) = fb.get_f32("cols") { em.flipbook.cols = (c.round() as u32).clamp(1, 8); }
+            if let Some(fps) = fb.get_f32("fps") { em.flipbook.fps = fps.clamp(1.0, 60.0); }
+            if let Some(ol) = fb.get_bool("over_life") { em.flipbook.play_over_life = ol; }
+        }
+        if let Some(ff) = req.get("forces") {
+            if let Some(gy) = ff.get_f32("grav_y") { em.forces.gravity.y = gy.clamp(-25.0, 25.0); }
+            if let Some(wx) = ff.get_f32("wind_x") { em.forces.wind.x = wx.clamp(-15.0, 15.0); }
+            if let Some(wz) = ff.get_f32("wind_z") { em.forces.wind.z = wz.clamp(-15.0, 15.0); }
+            if let Some(vx) = ff.get_f32("vortex") { em.forces.vortex_strength = vx.clamp(-15.0, 15.0); }
+            if let Some(tb) = ff.get_f32("turb") { em.forces.turbulence = tb.clamp(0.0, 6.0); }
+            if let Some(dg) = ff.get_f32("drag") { em.forces.drag = dg.clamp(0.0, 4.0); }
+            if let Some(at) = ff.get_f32("attract") { em.forces.attractor_strength = at.clamp(-15.0, 15.0); }
+            if let Some(fb) = ff.get_bool("floor_bounce") { em.forces.floor_bounce = fb; }
+        }
+    }
+
+    if let Some(cp) = req.get("compositor") {
+        let c = &mut st.scene.vfx.compositor;
+        if let Some(en) = cp.get_bool("enabled") { c.enabled = en; }
+        if let Some(ex) = cp.get_f32("exposure") { c.exposure = ex.clamp(0.3, 3.0); c.enabled = true; }
+        if let Some(ct) = cp.get_f32("contrast") { c.contrast = ct.clamp(0.4, 2.2); c.enabled = true; }
+        if let Some(sa) = cp.get_f32("saturation") { c.saturation = sa.clamp(0.0, 2.5); c.enabled = true; }
+        if let Some(bl) = cp.get_f32("bloom") { c.bloom = bl.clamp(0.0, 2.5); c.enabled = true; }
+        if let Some(vg) = cp.get_f32("vignette") { c.vignette = vg.clamp(0.0, 1.0); c.enabled = true; }
+        if let Some(ti) = cp.get("tint") {
+            let a = parse_f32_vec(ti);
+            if a.len() >= 3 { c.tint = [a[0].clamp(0.2, 1.8), a[1].clamp(0.2, 1.8), a[2].clamp(0.2, 1.8)]; c.enabled = true; }
+        }
+    }
+
+    st.rebuild_buffers();
+    ok_json(format!("\"vfx\":{}", st.scene.vfx.to_json()))
+}
+
 pub fn execute_json_command(raw: &str) -> String {
     let req = match JsonVal::parse(raw) {
         Ok(v) => v,
@@ -1555,6 +1711,8 @@ pub fn execute_json_command(raw: &str) -> String {
         "set_keyframe_value" => cmd_set_keyframe_value(&mut st, &req),
         "set_physics" => cmd_set_physics(&mut st, &req),
         "physics_control" => cmd_physics_control(&mut st, &req),
+        "vfx_get_state" => cmd_vfx_get_state(&mut st),
+        "vfx_update" => cmd_vfx_update(&mut st, &req),
         other => err_json(&format!("Unknown native cmd '{}'", other)),
     }
 }
