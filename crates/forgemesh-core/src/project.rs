@@ -180,12 +180,13 @@ pub fn save_project_json(scene: &Scene) -> String {
         for (ki, kf) in obj.anim_track.keyframes.iter().enumerate() {
             if ki > 0 { out.push(','); }
             out.push_str(&format!(
-                "{{\"f\":{},\"p\":[{:.4},{:.4},{:.4}],\"r\":[{:.3},{:.3},{:.3}],\"s\":[{:.4},{:.4},{:.4}],\"e\":\"{}\"}}",
+                "{{\"f\":{},\"p\":[{:.4},{:.4},{:.4}],\"r\":[{:.3},{:.3},{:.3}],\"s\":[{:.4},{:.4},{:.4}],\"e\":\"{}\",\"c\":[{:.3},{:.3},{:.3},{:.3}]}}",
                 kf.frame,
                 kf.position.x, kf.position.y, kf.position.z,
                 kf.rotation_deg.x, kf.rotation_deg.y, kf.rotation_deg.z,
                 kf.scale.x, kf.scale.y, kf.scale.z,
-                easing_to_str(kf.easing)
+                easing_to_str(kf.easing),
+                kf.curve[0], kf.curve[1], kf.curve[2], kf.curve[3]
             ));
         }
         out.push_str("]}");
@@ -373,6 +374,17 @@ pub fn load_project_json(raw: &str) -> Result<Scene, String> {
                     &Transform { position: pos, rotation_deg: rot, scale: scl },
                     easing,
                 );
+                if let Some(ca) = k.get("c").and_then(|v| v.as_array()) {
+                    if ca.len() >= 4 {
+                        let curve = [
+                            ca[0].as_f64().unwrap_or(0.42) as f32,
+                            ca[1].as_f64().unwrap_or(0.0) as f32,
+                            ca[2].as_f64().unwrap_or(0.58) as f32,
+                            ca[3].as_f64().unwrap_or(1.0) as f32,
+                        ];
+                        obj.anim_track.set_keyframe_curve(frame, easing, curve);
+                    }
+                }
             }
             obj.anim_track.keyframes.sort_by_key(|k| k.frame);
         }
