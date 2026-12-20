@@ -31,6 +31,8 @@ pub struct FrameUniforms {
     pub env_params: [f32; 4],           // x = exposure, y = ibl_strength, z = ao_strength, w = time
     pub light_pos_type: [[f32; 4]; 4],  // xyz = dir (Sun) or world pos (Point/Spot/Area), w = kind (0=off,1=Sun,2=Point,3=Spot,4=Area)
     pub light_col_int: [[f32; 4]; 4],   // rgb = linear color, w = intensity
+    pub comp_a: [f32; 4],               // x = bloom, y = contrast, z = saturation, w = vignette
+    pub comp_b: [f32; 4],               // rgb = tint, w = enabled (0/1)
 }
 
 #[repr(C)]
@@ -58,6 +60,8 @@ struct FrameUniforms {
     env_params: vec4<f32>,
     light_pos_type: array<vec4<f32>, 4>,
     light_col_int: array<vec4<f32>, 4>,
+    comp_a: vec4<f32>,
+    comp_b: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -217,7 +221,22 @@ fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
 }
 
 fn finalize_color(linear_hdr: vec3<f32>) -> vec3<f32> {
-    let mapped = aces_filmic(linear_hdr * u.env_params.x);
+    var hdr = linear_hdr * u.env_params.x;
+    if (u.comp_b.w > 0.5) {
+        let bloom_amt = u.comp_a.x;
+        let luma_hdr = dot(hdr, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let glow_boost = max(luma_hdr - 0.75, 0.0) * bloom_amt;
+        hdr = hdr + hdr * glow_boost * 0.65;
+    }
+    var mapped = aces_filmic(hdr);
+    if (u.comp_b.w > 0.5) {
+        let contrast = u.comp_a.y;
+        let sat = u.comp_a.z;
+        mapped = clamp((mapped - vec3<f32>(0.5)) * contrast + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
+        let luma = dot(mapped, vec3<f32>(0.2126, 0.7152, 0.0722));
+        mapped = clamp(mix(vec3<f32>(luma), mapped, sat), vec3<f32>(0.0), vec3<f32>(1.0));
+        mapped = clamp(mapped * u.comp_b.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
     if (u.flags.y == 1u) {
         return mapped;
     }
@@ -226,6 +245,55 @@ fn finalize_color(linear_hdr: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    // v5.2.0 VFX Procedural Flipbook Billboard Particle Pass (encoded via uv.x <= -1.5)
+    if (in.uv.x < -1.5) {
+        let lu = clamp(-in.uv.x - 2.0, 0.0, 1.0);
+        let lv = clamp(in.uv.y, 0.0, 1.0);
+        let p = vec2<f32>(lu * 2.0 - 1.0, lv * 2.0 - 1.0);
+        let r = length(p);
+        let style = u32(in.mat.x + 0.5);
+        let phase = in.mat.y;
+        let glow_alpha = in.mat.z;
+        var mask = 0.0;
+
+        if (style == 1u) {
+            // Fireball animated flipbook
+            let ang = atan2(p.y, p.x);
+            let turb = 0.16 * sin(ang * 5.0 + phase * 12.56) + 0.10 * cos(ang * 3.0 - phase * 18.84);
+            mask = smoothstep(0.95 + turb, 0.12, r);
+        } else if (style == 2u) {
+            // Smoke puff animated flipbook
+            let c1 = length(p - vec2<f32>(0.18 * cos(phase * 6.28), 0.14 * sin(phase * 6.28)));
+            let c2 = length(p + vec2<f32>(0.16 * sin(phase * 6.28), 0.12 * cos(phase * 6.28)));
+            mask = max(smoothstep(0.82, 0.15, c1), smoothstep(0.76, 0.2, c2)) * 0.85;
+        } else if (style == 3u) {
+            // Spark star 4-point flare
+            let star = exp(-abs(p.x) * 7.5 - abs(p.y) * 1.4) + exp(-abs(p.y) * 7.5 - abs(p.x) * 1.4);
+            let core = smoothstep(0.45, 0.0, r);
+            mask = clamp(star * 0.65 + core, 0.0, 1.0);
+        } else if (style == 4u) {
+            // Energy shockwave ring
+            let ring_r = 0.35 + 0.45 * phase;
+            mask = smoothstep(0.20, 0.02, abs(r - ring_r)) * smoothstep(1.0, 0.72, r);
+        } else if (style == 5u) {
+            // Electric bolt / slash arc
+            let arc = abs(p.y - 0.28 * sin(p.x * 5.5 + phase * 18.84));
+            mask = smoothstep(0.22, 0.02, arc) * smoothstep(1.0, 0.3, abs(p.x));
+        } else {
+            // Soft radial glow orb
+            mask = smoothstep(1.0, 0.05, r);
+            mask = mask * mask;
+        }
+
+        let alpha = clamp(mask * min(glow_alpha, 1.0), 0.0, 1.0);
+        if (alpha < 0.06) {
+            discard;
+        }
+        let lin_col = pow(clamp(in.base_color, vec3<f32>(0.02), vec3<f32>(1.0)), vec3<f32>(2.2));
+        let hdr_col = lin_col * (0.85 + glow_alpha * 1.35) * (0.65 + mask * 0.75);
+        return vec4<f32>(finalize_color(hdr_col), alpha);
+    }
+
     let n = normalize(in.world_norm + vec3<f32>(0.0, 0.00001, 0.0));
     let v = normalize(u.eye.xyz - in.world_pos + vec3<f32>(0.0, 0.0, 0.00001));
     let mode = u.flags.x;
@@ -341,6 +409,8 @@ struct FrameUniforms {
     env_params: vec4<f32>,
     light_pos_type: array<vec4<f32>, 4>,
     light_col_int: array<vec4<f32>, 4>,
+    comp_a: vec4<f32>,
+    comp_b: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -540,6 +610,8 @@ impl WgpuRendererHost {
             env_params: [1.10, 0.92, 0.85, 0.0],
             light_pos_type: [[0.0; 4]; 4],
             light_col_int: [[0.0; 4]; 4],
+            comp_a: [0.25, 1.0, 1.0, 0.0],
+            comp_b: [1.0, 1.0, 1.0, 0.0],
         };
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("FrameUniforms"),
@@ -982,6 +1054,8 @@ impl WgpuRendererHost {
         env_params: [f32; 4],
         light_pos_type: [[f32; 4]; 4],
         light_col_int: [[f32; 4]; 4],
+        comp_a: [f32; 4],
+        comp_b: [f32; 4],
     ) -> i32 {
         let r = &mut self.renderer;
         let frame = match r.surface.get_current_texture() {
@@ -1001,6 +1075,8 @@ impl WgpuRendererHost {
             env_params,
             light_pos_type,
             light_col_int,
+            comp_a,
+            comp_b,
         };
         r.queue.write_buffer(&r.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
@@ -1247,6 +1323,6 @@ mod wgpu_shader_tests {
         }
         assert_eq!(std::mem::size_of::<PbrVertex>(), 56);
         assert_eq!(std::mem::size_of::<LineVertex>(), 24);
-        assert_eq!(std::mem::size_of::<FrameUniforms>(), 240);
+        assert_eq!(std::mem::size_of::<FrameUniforms>(), 272);
     }
 }
