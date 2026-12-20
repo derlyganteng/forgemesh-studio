@@ -129,18 +129,45 @@ pub fn export_stl_binary(scene: &Scene) -> Vec<u8> {
     bytes
 }
 
-/// Exports the visible scene to a self-contained binary glTF 2.0 (.glb) file
-/// WITH REAL KEYFRAME ANIMATIONS (translation, quaternion rotation, scale channels & samplers)!
-/// Compatible with Blender, Godot 4, Roblox Studio, Unity, and Three.js.
+/// Exports the visible scene to a universal, self-contained binary glTF 2.0 (.glb) file:
+/// - Meshes with POSITION, NORMAL, TEXCOORD_0 (with TextureSettings UV transform), COLOR_0 (vertex paint),
+///   and JOINTS_0 / WEIGHTS_0 when rigged.
+/// - Embedded RGBA PNG textures (`images`, `textures`, `samplers`, `baseColorTexture`) + PBR metallic/roughness/emissive.
+/// - Full glTF 2.0 `skins` with `inverseBindMatrices` and hierarchical joint nodes.
+/// - Real Explorer parent-child hierarchy (`children`), including `ObjectKind::Group` nodes.
+/// - Both object keyframe animations (translation/rotation/scale) and skeletal bone `AnimationClip` channels.
+/// Directly importable in Roblox Studio 3D Importer, Blender, Unity, Unreal Engine, Godot 4, and Three.js.
 pub fn export_glb(scene: &Scene) -> Vec<u8> {
+    use crate::material::{TextureInterpolation, TextureWrapMode};
+    use crate::render::{encode_png, Framebuffer};
+    use crate::scene::ObjectKind;
+    use std::collections::HashMap;
+
+    struct GlbNode {
+        name: String,
+        mesh: Option<usize>,
+        skin: Option<usize>,
+        translation: [f32; 3],
+        rotation: [f32; 4],
+        scale: [f32; 3],
+        children: Vec<usize>,
+    }
+
     let mut bin: Vec<u8> = Vec::new();
-    let mut buffer_views = Vec::new();
-    let mut accessors = Vec::new();
-    let mut meshes_json = Vec::new();
-    let mut materials_json = Vec::new();
-    let mut nodes_json = Vec::new();
-    let mut anim_channels = Vec::new();
-    let mut anim_samplers = Vec::new();
+    let mut buffer_views: Vec<String> = Vec::new();
+    let mut accessors: Vec<String> = Vec::new();
+    let mut meshes_json: Vec<String> = Vec::new();
+    let mut materials_json: Vec<String> = Vec::new();
+    let mut images_json: Vec<String> = Vec::new();
+    let mut samplers_json: Vec<String> = Vec::new();
+    let mut textures_json: Vec<String> = Vec::new();
+    let mut skins_json: Vec<String> = Vec::new();
+    let mut nodes: Vec<GlbNode> = Vec::new();
+    let mut obj_id_to_node: HashMap<u64, usize> = HashMap::new();
+    let mut animations_json: Vec<String> = Vec::new();
+    let mut film_channels: Vec<String> = Vec::new();
+    let mut film_samplers: Vec<String> = Vec::new();
+    let mut root_nodes: Vec<usize> = Vec::new();
 
     let pad4 = |buf: &mut Vec<u8>| {
         while buf.len() % 4 != 0 {
@@ -151,23 +178,135 @@ pub fn export_glb(scene: &Scene) -> Vec<u8> {
     let fps = scene.timeline.fps.max(1.0);
     let start_f = scene.timeline.start_frame;
 
+    let mut pending_parents: Vec<(usize, u64)> = Vec::new();
+    let mut pending_joint_roots: Vec<(Vec<usize>, Option<u64>)> = Vec::new();
+
     for obj in &scene.objects {
-        if !obj.visible || !obj.is_renderable_mesh() { continue; }
+        if !scene.is_effectively_visible(obj.id) {
+            continue;
+        }
+        let p = obj.transform.position;
+        let q = euler_deg_to_quat(obj.transform.rotation_deg);
+        let s = obj.transform.scale;
+
+        if matches!(obj.kind, ObjectKind::Group) {
+            let node_idx = nodes.len();
+            nodes.push(GlbNode {
+                name: obj.name.clone(),
+                mesh: None,
+                skin: None,
+                translation: [p.x, p.y, p.z],
+                rotation: q,
+                scale: [s.x, s.y, s.z],
+                children: Vec::new(),
+            });
+            obj_id_to_node.insert(obj.id, node_idx);
+            if let Some(pid) = obj.parent_id {
+                pending_parents.push((node_idx, pid));
+            } else {
+                root_nodes.push(node_idx);
+            }
+            continue;
+        }
+
+        if !obj.is_renderable_mesh() {
+            continue;
+        }
         let local_m = &obj.mesh;
         let normals = local_m.compute_vertex_normals();
         let tris = local_m.triangulate();
-        if tris.is_empty() { continue; }
+        if tris.is_empty() {
+            continue;
+        }
 
         let mesh_idx = meshes_json.len();
         let mat_idx = materials_json.len();
-        let node_idx = nodes_json.len();
+
+        let has_tex_pixels = obj.has_custom_texture
+            || obj.texture.pixels.iter().any(|c| {
+                (c.r - 1.0).abs() > 0.01
+                    || (c.g - 1.0).abs() > 0.01
+                    || (c.b - 1.0).abs() > 0.01
+                    || (c.a - 1.0).abs() > 0.01
+            });
+
+        let base_tex_idx: Option<usize> = if has_tex_pixels && obj.texture.width > 0 && obj.texture.height > 0 {
+            let mut fb = Framebuffer::new(obj.texture.width, obj.texture.height);
+            for (i, c) in obj.texture.pixels.iter().enumerate() {
+                if i < fb.pixels.len() {
+                    fb.pixels[i] = [
+                        (c.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (c.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (c.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (c.a.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    ];
+                }
+            }
+            let png_bytes = encode_png(&fb);
+            pad4(&mut bin);
+            let img_off = bin.len();
+            bin.extend_from_slice(&png_bytes);
+            let bv_img = buffer_views.len();
+            buffer_views.push(format!(
+                r#"{{"buffer":0,"byteOffset":{},"byteLength":{}}}"#,
+                img_off,
+                png_bytes.len()
+            ));
+            let img_idx = images_json.len();
+            images_json.push(format!(
+                r#"{{"bufferView":{},"mimeType":"image/png","name":"{}_tex"}}"#,
+                bv_img,
+                escape_json(&obj.name)
+            ));
+            let gl_wrap = match obj.tex_settings.wrap_mode {
+                TextureWrapMode::Mirror => 33648,
+                TextureWrapMode::Clip | TextureWrapMode::Extend | TextureWrapMode::Stretch => 33071,
+                TextureWrapMode::Repeat | TextureWrapMode::Tile => 10497,
+            };
+            let (mag_f, min_f) = match obj.tex_settings.interpolation {
+                TextureInterpolation::Closest => (9728, 9728),
+                TextureInterpolation::Linear | TextureInterpolation::Cubic => (9729, 9987),
+            };
+            let samp_idx = samplers_json.len();
+            samplers_json.push(format!(
+                r#"{{"magFilter":{},"minFilter":{},"wrapS":{},"wrapT":{}}}"#,
+                mag_f, min_f, gl_wrap, gl_wrap
+            ));
+            let tex_idx = textures_json.len();
+            textures_json.push(format!(
+                r#"{{"sampler":{},"source":{}}}"#,
+                samp_idx, img_idx
+            ));
+            Some(tex_idx)
+        } else {
+            None
+        };
 
         let m = &obj.material;
+        let mut pbr_fields = format!(
+            r#""baseColorFactor":[{:.4},{:.4},{:.4},{:.4}],"metallicFactor":{:.4},"roughnessFactor":{:.4}"#,
+            m.base_color.r, m.base_color.g, m.base_color.b, m.base_color.a, m.metallic, m.roughness
+        );
+        if let Some(ti) = base_tex_idx {
+            pbr_fields.push_str(&format!(r#","baseColorTexture":{{"index":{}}}"#, ti));
+        }
+        let mut extra_mat = String::new();
+        if m.emissive.r > 1e-3 || m.emissive.g > 1e-3 || m.emissive.b > 1e-3 {
+            extra_mat.push_str(&format!(
+                r#","emissiveFactor":[{:.4},{:.4},{:.4}]"#,
+                m.emissive.r.clamp(0.0, 1.0),
+                m.emissive.g.clamp(0.0, 1.0),
+                m.emissive.b.clamp(0.0, 1.0)
+            ));
+        }
+        if m.base_color.a < 0.999 {
+            extra_mat.push_str(r#","alphaMode":"BLEND""#);
+        }
         materials_json.push(format!(
-            r#"{{"name":"{}","pbrMetallicRoughness":{{"baseColorFactor":[{:.4},{:.4},{:.4},{:.4}],"metallicFactor":{:.4},"roughnessFactor":{:.4}}}}}"#,
+            r#"{{"name":"{}","pbrMetallicRoughness":{{{}}}{}}}"#,
             escape_json(&m.name),
-            m.base_color.r, m.base_color.g, m.base_color.b, m.base_color.a,
-            m.metallic, m.roughness
+            pbr_fields,
+            extra_mat
         ));
 
         // 1. Local Positions (VEC3 f32)
@@ -202,7 +341,28 @@ pub fn export_glb(scene: &Scene) -> Vec<u8> {
         let acc_norm = accessors.len();
         accessors.push(format!(r#"{{"bufferView":{},"componentType":5126,"count":{},"type":"VEC3"}}"#, bv_norm, normals.len()));
 
-        // 3. Vertex Colors (VEC4 f32)
+        // 3. UV Coordinates TEXCOORD_0 (VEC2 f32, with TextureSettings transform applied)
+        pad4(&mut bin);
+        let uv_offset = bin.len();
+        let ts = &obj.tex_settings;
+        let rot_rad = ts.rotation_deg.to_radians();
+        let (sin_r, cos_r) = rot_rad.sin_cos();
+        for i in 0..local_m.vertices.len() {
+            let raw_uv = local_m.uvs.get(i).copied().unwrap_or(crate::math::Vec2::ZERO);
+            let du = (raw_uv.x - ts.pivot[0]) * ts.scale[0];
+            let dv = (raw_uv.y - ts.pivot[1]) * ts.scale[1];
+            let ru = du * cos_r - dv * sin_r + ts.pivot[0] + ts.offset[0] + ts.location[0];
+            let rv = du * sin_r + dv * cos_r + ts.pivot[1] + ts.offset[1] + ts.location[1];
+            bin.extend_from_slice(&ru.to_le_bytes());
+            bin.extend_from_slice(&rv.to_le_bytes());
+        }
+        let uv_len = bin.len() - uv_offset;
+        let bv_uv = buffer_views.len();
+        buffer_views.push(format!(r#"{{"buffer":0,"byteOffset":{},"byteLength":{},"target":34962}}"#, uv_offset, uv_len));
+        let acc_uv = accessors.len();
+        accessors.push(format!(r#"{{"bufferView":{},"componentType":5126,"count":{},"type":"VEC2"}}"#, bv_uv, local_m.vertices.len()));
+
+        // 4. Vertex Colors COLOR_0 (VEC4 f32)
         pad4(&mut bin);
         let col_offset = bin.len();
         for i in 0..local_m.vertices.len() {
@@ -218,7 +378,51 @@ pub fn export_glb(scene: &Scene) -> Vec<u8> {
         let acc_col = accessors.len();
         accessors.push(format!(r#"{{"bufferView":{},"componentType":5126,"count":{},"type":"VEC4"}}"#, bv_col, local_m.vertices.len()));
 
-        // 4. Triangle Indices (SCALAR u32)
+        // 5. Optional Skinning Attributes (JOINTS_0 u16x4 + WEIGHTS_0 f32x4)
+        let has_skin = !obj.skeleton.bones.is_empty();
+        let mut skin_attr_str = String::new();
+        let mut skin_idx_opt: Option<usize> = None;
+
+        if has_skin {
+            let num_bones = obj.skeleton.bones.len();
+            pad4(&mut bin);
+            let j_off = bin.len();
+            for i in 0..local_m.vertices.len() {
+                let sw = local_m.skin.get(i).copied().unwrap_or_default();
+                for k in 0..4 {
+                    let ji = (sw.joints[k] as usize).min(num_bones.saturating_sub(1)) as u16;
+                    bin.extend_from_slice(&ji.to_le_bytes());
+                }
+            }
+            let bv_j = buffer_views.len();
+            buffer_views.push(format!(r#"{{"buffer":0,"byteOffset":{},"byteLength":{},"target":34962}}"#, j_off, bin.len() - j_off));
+            let acc_j = accessors.len();
+            accessors.push(format!(r#"{{"bufferView":{},"componentType":5123,"count":{},"type":"VEC4"}}"#, bv_j, local_m.vertices.len()));
+
+            pad4(&mut bin);
+            let w_off = bin.len();
+            for i in 0..local_m.vertices.len() {
+                let sw = local_m.skin.get(i).copied().unwrap_or_default();
+                let mut w = sw.weights;
+                let sum: f32 = w.iter().copied().sum();
+                if sum > 1e-6 {
+                    for x in &mut w { *x /= sum; }
+                } else {
+                    w = [1.0, 0.0, 0.0, 0.0];
+                }
+                for x in w {
+                    bin.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            let bv_w = buffer_views.len();
+            buffer_views.push(format!(r#"{{"buffer":0,"byteOffset":{},"byteLength":{},"target":34962}}"#, w_off, bin.len() - w_off));
+            let acc_w = accessors.len();
+            accessors.push(format!(r#"{{"bufferView":{},"componentType":5126,"count":{},"type":"VEC4"}}"#, bv_w, local_m.vertices.len()));
+
+            skin_attr_str = format!(r#","JOINTS_0":{},"WEIGHTS_0":{}"#, acc_j, acc_w);
+        }
+
+        // 6. Triangle Indices (SCALAR u32)
         pad4(&mut bin);
         let idx_offset = bin.len();
         for [i0, i1, i2] in &tris {
@@ -233,19 +437,166 @@ pub fn export_glb(scene: &Scene) -> Vec<u8> {
         accessors.push(format!(r#"{{"bufferView":{},"componentType":5125,"count":{},"type":"SCALAR"}}"#, bv_idx, tris.len() * 3));
 
         meshes_json.push(format!(
-            r#"{{"name":"{}","primitives":[{{"attributes":{{"POSITION":{},"NORMAL":{},"COLOR_0":{}}},"indices":{},"material":{}}}]}}"#,
-            escape_json(&obj.name), acc_pos, acc_norm, acc_col, acc_idx, mat_idx
+            r#"{{"name":"{}","primitives":[{{"attributes":{{"POSITION":{},"NORMAL":{},"TEXCOORD_0":{},"COLOR_0":{}{}}},"indices":{},"material":{}}}]}}"#,
+            escape_json(&obj.name), acc_pos, acc_norm, acc_uv, acc_col, skin_attr_str, acc_idx, mat_idx
         ));
 
-        let p = obj.transform.position;
-        let q = euler_deg_to_quat(obj.transform.rotation_deg);
-        let s = obj.transform.scale;
-        nodes_json.push(format!(
-            r#"{{"name":"{}","mesh":{},"translation":[{:.6},{:.6},{:.6}],"rotation":[{:.6},{:.6},{:.6},{:.6}],"scale":[{:.6},{:.6},{:.6}]}}"#,
-            escape_json(&obj.name), mesh_idx, p.x, p.y, p.z, q[0], q[1], q[2], q[3], s.x, s.y, s.z
-        ));
+        // 7. Build glTF Skin + Joint Nodes + Bone Clip Animations
+        if has_skin {
+            let bones = &obj.skeleton.bones;
+            let first_joint_node = nodes.len();
+            let mut joint_node_ids: Vec<usize> = Vec::with_capacity(bones.len());
+            let mut obj_joint_roots: Vec<usize> = Vec::new();
 
-        // 5. Real glTF 2.0 Keyframe Animation Channels (Translation, Rotation Quat, Scale)
+            for (bi, bone) in bones.iter().enumerate() {
+                let parent_head = bone
+                    .parent
+                    .and_then(|pi| bones.get(pi))
+                    .map(|pb| pb.rest_head)
+                    .unwrap_or(Vec3::ZERO);
+                let rel_pos = bone.rest_head - parent_head;
+                let rq = euler_deg_to_quat(bone.local_rotation_deg);
+                let jn = nodes.len();
+                nodes.push(GlbNode {
+                    name: bone.name.clone(),
+                    mesh: None,
+                    skin: None,
+                    translation: [rel_pos.x, rel_pos.y, rel_pos.z],
+                    rotation: rq,
+                    scale: [1.0, 1.0, 1.0],
+                    children: Vec::new(),
+                });
+                joint_node_ids.push(jn);
+                if bone.parent.is_none() {
+                    obj_joint_roots.push(jn);
+                }
+                let _ = bi;
+            }
+            for (bi, bone) in bones.iter().enumerate() {
+                if let Some(pi) = bone.parent {
+                    if pi < bones.len() {
+                        let p_node = first_joint_node + pi;
+                        let c_node = first_joint_node + bi;
+                        nodes[p_node].children.push(c_node);
+                    }
+                }
+            }
+
+            pad4(&mut bin);
+            let ibm_off = bin.len();
+            for bone in bones {
+                let h = bone.rest_head;
+                let mat16: [f32; 16] = [
+                    1.0, 0.0, 0.0, 0.0,
+                    0.0, 1.0, 0.0, 0.0,
+                    0.0, 0.0, 1.0, 0.0,
+                    -h.x, -h.y, -h.z, 1.0,
+                ];
+                for val in mat16 {
+                    bin.extend_from_slice(&val.to_le_bytes());
+                }
+            }
+            let bv_ibm = buffer_views.len();
+            buffer_views.push(format!(r#"{{"buffer":0,"byteOffset":{},"byteLength":{}}}"#, ibm_off, bin.len() - ibm_off));
+            let acc_ibm = accessors.len();
+            accessors.push(format!(r#"{{"bufferView":{},"componentType":5126,"count":{},"type":"MAT4"}}"#, bv_ibm, bones.len()));
+
+            let joints_csv: Vec<String> = joint_node_ids.iter().map(|i| i.to_string()).collect();
+            let root_skel = obj_joint_roots.first().copied().unwrap_or(first_joint_node);
+            let s_idx = skins_json.len();
+            skins_json.push(format!(
+                r#"{{"name":"{}_Skin","joints":[{}],"inverseBindMatrices":{},"skeleton":{}}}"#,
+                escape_json(&obj.name),
+                joints_csv.join(","),
+                acc_ibm,
+                root_skel
+            ));
+            skin_idx_opt = Some(s_idx);
+            pending_joint_roots.push((obj_joint_roots, obj.parent_id));
+
+            if let Some(clip) = &obj.clip {
+                if !clip.keyframes.is_empty() {
+                    let mut times: Vec<f32> = clip.keyframes.iter().map(|k| k.time_sec.max(0.0)).collect();
+                    let mut kfs: Vec<&crate::rig::Keyframe> = clip.keyframes.iter().collect();
+                    if kfs.len() == 1 {
+                        times.push(clip.duration_sec.max(0.1));
+                        kfs.push(kfs[0]);
+                    }
+                    let t_min = times.iter().copied().fold(f32::INFINITY, f32::min);
+                    let t_max = times.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+
+                    pad4(&mut bin);
+                    let bt_off = bin.len();
+                    for &sec in &times {
+                        bin.extend_from_slice(&sec.to_le_bytes());
+                    }
+                    let bv_bt = buffer_views.len();
+                    buffer_views.push(format!(r#"{{"buffer":0,"byteOffset":{},"byteLength":{}}}"#, bt_off, bin.len() - bt_off));
+                    let acc_bt = accessors.len();
+                    accessors.push(format!(
+                        r#"{{"bufferView":{},"componentType":5126,"count":{},"type":"SCALAR","min":[{:.6}],"max":[{:.6}]}}"#,
+                        bv_bt, times.len(), t_min, t_max
+                    ));
+
+                    let mut clip_channels = Vec::new();
+                    let mut clip_samplers = Vec::new();
+                    for (bi, bone) in bones.iter().enumerate() {
+                        let any_rot = kfs.iter().any(|kf| kf.bone_rotations_deg.contains_key(&bi));
+                        if !any_rot {
+                            continue;
+                        }
+                        pad4(&mut bin);
+                        let br_off = bin.len();
+                        for kf in &kfs {
+                            let rot = kf.bone_rotations_deg.get(&bi).copied().unwrap_or(bone.local_rotation_deg);
+                            let qf = euler_deg_to_quat(rot);
+                            for comp in qf {
+                                bin.extend_from_slice(&comp.to_le_bytes());
+                            }
+                        }
+                        let bv_br = buffer_views.len();
+                        buffer_views.push(format!(r#"{{"buffer":0,"byteOffset":{},"byteLength":{}}}"#, br_off, bin.len() - br_off));
+                        let acc_br = accessors.len();
+                        accessors.push(format!(r#"{{"bufferView":{},"componentType":5126,"count":{},"type":"VEC4"}}"#, bv_br, kfs.len()));
+
+                        let s_i = clip_samplers.len();
+                        clip_samplers.push(format!(r#"{{"input":{},"interpolation":"LINEAR","output":{}}}"#, acc_bt, acc_br));
+                        clip_channels.push(format!(
+                            r#"{{"sampler":{},"target":{{"node":{},"path":"rotation"}}}}"#,
+                            s_i,
+                            first_joint_node + bi
+                        ));
+                    }
+                    if !clip_channels.is_empty() {
+                        animations_json.push(format!(
+                            r#"{{"name":"{}","channels":[{}],"samplers":[{}]}}"#,
+                            escape_json(&clip.name),
+                            clip_channels.join(","),
+                            clip_samplers.join(",")
+                        ));
+                    }
+                }
+            }
+        }
+
+        let node_idx = nodes.len();
+        nodes.push(GlbNode {
+            name: obj.name.clone(),
+            mesh: Some(mesh_idx),
+            skin: skin_idx_opt,
+            translation: [p.x, p.y, p.z],
+            rotation: q,
+            scale: [s.x, s.y, s.z],
+            children: Vec::new(),
+        });
+        obj_id_to_node.insert(obj.id, node_idx);
+        if let Some(pid) = obj.parent_id {
+            pending_parents.push((node_idx, pid));
+        } else {
+            root_nodes.push(node_idx);
+        }
+
+        // 8. Object Keyframe Animation Channels (Translation, Rotation Quat, Scale)
         if obj.anim_track.keyframes.len() >= 2 {
             let f_min = obj.anim_track.keyframes.first().unwrap().frame;
             let f_max = obj.anim_track.keyframes.last().unwrap().frame;
@@ -262,7 +613,6 @@ pub fn export_glb(scene: &Scene) -> Vec<u8> {
             let mut t_min = f32::INFINITY;
             let mut t_max = f32::NEG_INFINITY;
 
-            // Time input accessor (SCALAR f32 seconds)
             pad4(&mut bin);
             let time_off = bin.len();
             for &fr in &sample_frames {
@@ -279,7 +629,6 @@ pub fn export_glb(scene: &Scene) -> Vec<u8> {
                 bv_time, count, t_min, t_max
             ));
 
-            // Translation output (VEC3)
             pad4(&mut bin);
             let tr_off = bin.len();
             for &fr in &sample_frames {
@@ -293,7 +642,6 @@ pub fn export_glb(scene: &Scene) -> Vec<u8> {
             let acc_tr = accessors.len();
             accessors.push(format!(r#"{{"bufferView":{},"componentType":5126,"count":{},"type":"VEC3"}}"#, bv_tr, count));
 
-            // Rotation output (VEC4 quaternion)
             pad4(&mut bin);
             let rot_off = bin.len();
             for &fr in &sample_frames {
@@ -306,7 +654,6 @@ pub fn export_glb(scene: &Scene) -> Vec<u8> {
             let acc_rot = accessors.len();
             accessors.push(format!(r#"{{"bufferView":{},"componentType":5126,"count":{},"type":"VEC4"}}"#, bv_rot, count));
 
-            // Scale output (VEC3)
             pad4(&mut bin);
             let sc_off = bin.len();
             for &fr in &sample_frames {
@@ -320,42 +667,110 @@ pub fn export_glb(scene: &Scene) -> Vec<u8> {
             let acc_sc = accessors.len();
             accessors.push(format!(r#"{{"bufferView":{},"componentType":5126,"count":{},"type":"VEC3"}}"#, bv_sc, count));
 
-            let s_tr = anim_samplers.len();
-            anim_samplers.push(format!(r#"{{"input":{},"interpolation":"LINEAR","output":{}}}"#, acc_time, acc_tr));
-            anim_channels.push(format!(r#"{{"sampler":{},"target":{{"node":{},"path":"translation"}}}}"#, s_tr, node_idx));
+            let s_tr = film_samplers.len();
+            film_samplers.push(format!(r#"{{"input":{},"interpolation":"LINEAR","output":{}}}"#, acc_time, acc_tr));
+            film_channels.push(format!(r#"{{"sampler":{},"target":{{"node":{},"path":"translation"}}}}"#, s_tr, node_idx));
 
-            let s_rot = anim_samplers.len();
-            anim_samplers.push(format!(r#"{{"input":{},"interpolation":"LINEAR","output":{}}}"#, acc_time, acc_rot));
-            anim_channels.push(format!(r#"{{"sampler":{},"target":{{"node":{},"path":"rotation"}}}}"#, s_rot, node_idx));
+            let s_rot = film_samplers.len();
+            film_samplers.push(format!(r#"{{"input":{},"interpolation":"LINEAR","output":{}}}"#, acc_time, acc_rot));
+            film_channels.push(format!(r#"{{"sampler":{},"target":{{"node":{},"path":"rotation"}}}}"#, s_rot, node_idx));
 
-            let s_sc = anim_samplers.len();
-            anim_samplers.push(format!(r#"{{"input":{},"interpolation":"LINEAR","output":{}}}"#, acc_time, acc_sc));
-            anim_channels.push(format!(r#"{{"sampler":{},"target":{{"node":{},"path":"scale"}}}}"#, s_sc, node_idx));
+            let s_sc = film_samplers.len();
+            film_samplers.push(format!(r#"{{"input":{},"interpolation":"LINEAR","output":{}}}"#, acc_time, acc_sc));
+            film_channels.push(format!(r#"{{"sampler":{},"target":{{"node":{},"path":"scale"}}}}"#, s_sc, node_idx));
         }
     }
 
+    for (child_node, pid) in pending_parents {
+        if let Some(&parent_node) = obj_id_to_node.get(&pid) {
+            if parent_node != child_node {
+                nodes[parent_node].children.push(child_node);
+            } else {
+                root_nodes.push(child_node);
+            }
+        } else {
+            root_nodes.push(child_node);
+        }
+    }
+    for (jroots, pid_opt) in pending_joint_roots {
+        for jr in jroots {
+            if let Some(pid) = pid_opt {
+                if let Some(&parent_node) = obj_id_to_node.get(&pid) {
+                    nodes[parent_node].children.push(jr);
+                    continue;
+                }
+            }
+            root_nodes.push(jr);
+        }
+    }
+
+    if !film_channels.is_empty() {
+        animations_json.push(format!(
+            r#"{{"name":"ForgeMesh_Film","channels":[{}],"samplers":[{}]}}"#,
+            film_channels.join(","),
+            film_samplers.join(",")
+        ));
+    }
+
+    let nodes_json: Vec<String> = nodes
+        .iter()
+        .map(|n| {
+            let mut parts = vec![format!(r#""name":"{}""#, escape_json(&n.name))];
+            if let Some(mi) = n.mesh {
+                parts.push(format!(r#""mesh":{}"#, mi));
+            }
+            if let Some(si) = n.skin {
+                parts.push(format!(r#""skin":{}"#, si));
+            }
+            if !n.children.is_empty() {
+                let cs: Vec<String> = n.children.iter().map(|c| c.to_string()).collect();
+                parts.push(format!(r#""children":[{}]"#, cs.join(",")));
+            }
+            parts.push(format!(
+                r#""translation":[{:.6},{:.6},{:.6}]"#,
+                n.translation[0], n.translation[1], n.translation[2]
+            ));
+            parts.push(format!(
+                r#""rotation":[{:.6},{:.6},{:.6},{:.6}]"#,
+                n.rotation[0], n.rotation[1], n.rotation[2], n.rotation[3]
+            ));
+            parts.push(format!(
+                r#""scale":[{:.6},{:.6},{:.6}]"#,
+                n.scale[0], n.scale[1], n.scale[2]
+            ));
+            format!("{{{}}}", parts.join(","))
+        })
+        .collect();
+
     pad4(&mut bin);
-    let node_indices: Vec<String> = (0..nodes_json.len()).map(|i| i.to_string()).collect();
-    let anim_block = if !anim_channels.is_empty() {
-        format!(
-            r#","animations":[{{"name":"ForgeMesh_Film","channels":[{}],"samplers":[{}]}}]"#,
-            anim_channels.join(","),
-            anim_samplers.join(",")
-        )
-    } else {
-        String::new()
-    };
+    let root_csv: Vec<String> = root_nodes.iter().map(|i| i.to_string()).collect();
+    let mut extras = String::new();
+    if !images_json.is_empty() {
+        extras.push_str(&format!(r#","images":[{}]"#, images_json.join(",")));
+    }
+    if !samplers_json.is_empty() {
+        extras.push_str(&format!(r#","samplers":[{}]"#, samplers_json.join(",")));
+    }
+    if !textures_json.is_empty() {
+        extras.push_str(&format!(r#","textures":[{}]"#, textures_json.join(",")));
+    }
+    if !skins_json.is_empty() {
+        extras.push_str(&format!(r#","skins":[{}]"#, skins_json.join(",")));
+    }
+    if !animations_json.is_empty() {
+        extras.push_str(&format!(r#","animations":[{}]"#, animations_json.join(",")));
+    }
 
     let mut json = format!(
-        r#"{{"asset":{{"version":"2.0","generator":"ForgeMesh Studio Rust v1.3.0"}},"scene":0,"scenes":[{{"nodes":[{}]}}],"nodes":[{}],"meshes":[{}],"materials":[{}],"accessors":[{}],"bufferViews":[{}],"buffers":[{{"byteLength":{}}}]{}}}"#,
-        node_indices.join(","),
+        r#"{{"asset":{{"version":"2.0","generator":"ForgeMesh Studio Rust v6.2.0"}},"scene":0,"scenes":[{{"nodes":[{}]}}],"nodes":[{}],"meshes":[{}],"materials":[{}],"accessors":[{}],"bufferViews":[{}],"buffers":[{{"byteLength":{}}}]{}}}"#,
+        root_csv.join(","),
         nodes_json.join(","),
         meshes_json.join(","),
         materials_json.join(","),
         accessors.join(","),
         buffer_views.join(","),
         bin.len(),
-        anim_block
+        extras
     );
     while json.len() % 4 != 0 { json.push(' '); }
 
@@ -371,6 +786,63 @@ pub fn export_glb(scene: &Scene) -> Vec<u8> {
     glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
     glb.extend_from_slice(&bin);
     glb
+}
+
+#[cfg(test)]
+mod glb_universal_export_tests {
+    use super::*;
+    use crate::math::Color;
+    use crate::primitives;
+    use crate::rig::{AnimationClip, Keyframe};
+    use std::collections::HashMap;
+
+    #[test]
+    fn test_glb_exports_uvs_png_texture_skin_bone_clip_and_groups() {
+        let mut s = Scene::new();
+        let gid = s.add_group("CharacterGroup");
+        let oid = s.add_object("Hero", primitives::cube(1.6));
+        let _ = s.set_parent(oid, Some(gid));
+
+        if let Some(o) = s.objects.iter_mut().find(|x| x.id == oid) {
+            o.has_custom_texture = true;
+            o.texture.paint_uv_checker(4, Color::rgb(0.9, 0.2, 0.2), Color::rgb(0.2, 0.2, 0.9), 1.0);
+            let b0 = o.skeleton.add_bone("Root", None, Vec3::new(0.0, -0.8, 0.0), Vec3::new(0.0, 0.0, 0.0));
+            let b1 = o.skeleton.add_bone("Spine", Some(b0), Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.8, 0.0));
+            o.skeleton.auto_weight_mesh(&mut o.mesh);
+            let mut r0 = HashMap::new();
+            r0.insert(b1, Vec3::ZERO);
+            let mut r1 = HashMap::new();
+            r1.insert(b1, Vec3::new(0.0, 0.0, 35.0));
+            o.clip = Some(AnimationClip {
+                name: "Wave".into(),
+                duration_sec: 1.0,
+                keyframes: vec![
+                    Keyframe { time_sec: 0.0, bone_rotations_deg: r0 },
+                    Keyframe { time_sec: 1.0, bone_rotations_deg: r1 },
+                ],
+            });
+        }
+
+        let glb = export_glb(&s);
+        assert_eq!(&glb[0..4], b"glTF");
+        let json_len = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+        let json_str = std::str::from_utf8(&glb[20..20 + json_len]).expect("valid utf8 gltf json");
+
+        assert!(json_str.contains("\"TEXCOORD_0\""), "missing TEXCOORD_0");
+        assert!(json_str.contains("\"COLOR_0\""), "missing COLOR_0");
+        assert!(json_str.contains("\"JOINTS_0\""), "missing JOINTS_0");
+        assert!(json_str.contains("\"WEIGHTS_0\""), "missing WEIGHTS_0");
+        assert!(json_str.contains("\"baseColorTexture\""), "missing baseColorTexture");
+        assert!(json_str.contains("\"mimeType\":\"image/png\""), "missing embedded PNG");
+        assert!(json_str.contains("\"skins\":"), "missing skins");
+        assert!(json_str.contains("\"inverseBindMatrices\""), "missing inverseBindMatrices");
+        assert!(json_str.contains("\"name\":\"Wave\""), "missing skeletal Wave clip");
+        assert!(json_str.contains("\"name\":\"CharacterGroup\""), "missing group node");
+        assert!(json_str.contains("\"children\":["), "missing parent-child hierarchy");
+
+        let imported = crate::io_import::import_model("hero.glb", &glb, false).expect("GLB roundtrip import");
+        assert!(!imported.parts.is_empty());
+    }
 }
 
 /// Exports the visible scene AND ALL KEYFRAME ANIMATION CURVES to Autodesk FBX 7.4 ASCII (.fbx).
