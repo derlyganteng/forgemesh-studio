@@ -556,8 +556,15 @@ impl AppState {
         let t = if self.anim_playing { Some(self.anim_time) } else { None };
         let is_edit = self.workspace_mode == "edit";
 
-        // 1. 14-float PBR vertex buffer + 2D Albedo Texture Atlas
-        let (vbuf, atlas_rgba, atlas_w, atlas_h) = self.scene.build_gl_pbr_vertex_buffer_with_atlas(t, is_edit, &self.selected_faces, self.uv_checker);
+        // 1. 14-float PBR vertex buffer + 2D Albedo Texture Atlas + Live VFX Particle Billboards
+        let (mut vbuf, atlas_rgba, atlas_w, atlas_h) = self.scene.build_gl_pbr_vertex_buffer_with_atlas(t, is_edit, &self.selected_faces, self.uv_checker);
+        if self.scene.vfx.total_particles() > 0 {
+            let eye = self.camera.eye();
+            let fwd = (self.camera.target - eye).normalize();
+            let right = fwd.cross(Vec3::Y).normalize();
+            let up = right.cross(fwd).normalize();
+            self.scene.vfx.append_billboard_vertices(right, up, &mut vbuf);
+        }
         self.last_vertex_buf = vbuf;
         self.last_atlas_rgba = atlas_rgba;
         self.last_atlas_w = atlas_w;
@@ -1128,6 +1135,11 @@ pub extern "C" fn forgemesh_tick(dt_sec: f32) -> i32 {
             dirty = true;
         } else {
             app.physics_live = false;
+        }
+    }
+    if app.scene.vfx.playing {
+        if app.scene.vfx.step(dt) {
+            dirty = true;
         }
     }
 
@@ -3609,9 +3621,14 @@ pub extern "C" fn forgemesh_wgpu_render_frame(dt_sec: f32) -> i32 {
     };
 
     let aspect = host.aspect();
-    let (vp, eye, shading_mode, wire_ov, show_grid, env_preset, env_params, l_pos, l_col, needs_upload, gen, mesh_b, wire_b, sel_b, pts_b, gz_b, atlas_b, atlas_w, atlas_h) = {
+    let (vp, eye, shading_mode, wire_ov, show_grid, env_preset, env_params, l_pos, l_col, comp_a, comp_b, needs_upload, gen, mesh_b, wire_b, sel_b, pts_b, gz_b, atlas_b, atlas_w, atlas_h) = {
         let mut app = state().lock().unwrap();
         app.step_tweens(dt_sec);
+        if app.scene.vfx.playing {
+            if app.scene.vfx.step(dt_sec.clamp(0.001, 0.05)) {
+                app.rebuild_buffers();
+            }
+        }
         if app.anim_playing {
             let dt = dt_sec.clamp(0.0, 0.1);
             let fps = app.scene.timeline.fps.max(1.0);
@@ -3632,7 +3649,12 @@ pub extern "C" fn forgemesh_wgpu_render_frame(dt_sec: f32) -> i32 {
         let (vp_mat, eye_v, _, _, _) = app.effective_view_proj(aspect);
         let vp_m = vp_mat.m;
         let l = &app.scene.lighting;
-        let env_p = [l.exposure, l.ibl_strength, l.ao_strength, app.anim_time];
+        let comp = &app.scene.vfx.compositor;
+        let comp_node_on = comp.enabled && app.scene.vfx.node_enabled("Compositor");
+        let eff_exposure = if comp_node_on { l.exposure * comp.exposure } else { l.exposure };
+        let env_p = [eff_exposure, l.ibl_strength, l.ao_strength, app.anim_time];
+        let comp_a_v = [comp.bloom, comp.contrast, comp.saturation, comp.vignette];
+        let comp_b_v = [comp.tint[0], comp.tint[1], comp.tint[2], if comp_node_on { 1.0 } else { 0.0 }];
         let mut l_pos = [[0.0f32; 4]; 4];
         let mut l_col = [[0.0f32; 4]; 4];
         let az = l.sun_azimuth_deg.to_radians();
@@ -3654,7 +3676,7 @@ pub extern "C" fn forgemesh_wgpu_render_frame(dt_sec: f32) -> i32 {
         if needs {
             (
                 vp_m, [eye_v.x, eye_v.y, eye_v.z], app.shading_mode, app.wireframe_overlay,
-                s_grid, ep, env_p, l_pos, l_col, true, app.scene_generation,
+                s_grid, ep, env_p, l_pos, l_col, comp_a_v, comp_b_v, true, app.scene_generation,
                 app.last_vertex_buf.clone(), app.last_wire_buf.clone(),
                 app.last_sel_overlay_buf.clone(), app.last_edit_points_buf.clone(),
                 app.last_gizmo_buf.clone(),
@@ -3665,7 +3687,7 @@ pub extern "C" fn forgemesh_wgpu_render_frame(dt_sec: f32) -> i32 {
         } else {
             (
                 vp_m, [eye_v.x, eye_v.y, eye_v.z], app.shading_mode, app.wireframe_overlay,
-                s_grid, ep, env_p, l_pos, l_col, false, app.scene_generation,
+                s_grid, ep, env_p, l_pos, l_col, comp_a_v, comp_b_v, false, app.scene_generation,
                 Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
                 Vec::new(), 0u32, 0u32,
             )
@@ -3675,7 +3697,7 @@ pub extern "C" fn forgemesh_wgpu_render_frame(dt_sec: f32) -> i32 {
     if needs_upload {
         host.upload_geometry(gen, &mesh_b, &wire_b, &sel_b, &pts_b, &gz_b, &atlas_b, atlas_w, atlas_h);
     }
-    host.render(vp, eye, shading_mode, wire_ov, show_grid, env_preset, env_params, l_pos, l_col)
+    host.render(vp, eye, shading_mode, wire_ov, show_grid, env_preset, env_params, l_pos, l_col, comp_a, comp_b)
 }
 
 #[cfg(test)]
