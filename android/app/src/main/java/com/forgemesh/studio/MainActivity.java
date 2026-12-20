@@ -3537,6 +3537,26 @@ public class MainActivity extends Activity {
                             : (id.endsWith("fbx") ? ".fbx"
                             : (id.endsWith("usda") ? ".usda" : ".glb")));
                         saveExport(id, activeProjectName + ext);
+                    } else if ("paint_color_wheel".equals(id)) {
+                        float pr = 0.94f, pg = 0.28f, pb = 0.24f;
+                        try {
+                            String pc = NativeBridge.execJson("{\"cmd\":\"get_paint_color\"}");
+                            JSONObject jo = new JSONObject(pc);
+                            JSONArray col = jo.optJSONArray("color");
+                            if (col != null && col.length() >= 3) {
+                                pr = (float) col.getDouble(0);
+                                pg = (float) col.getDouble(1);
+                                pb = (float) col.getDouble(2);
+                            }
+                        } catch (Exception ignored) {}
+                        showColorPickerModal("Paint Color", pr, pg, pb, (nr, ng, nb) -> {
+                            String cmd = String.format(java.util.Locale.US,
+                                "{\"cmd\":\"set_paint_color\",\"color\":[%.4f,%.4f,%.4f]}", nr, ng, nb);
+                            NativeBridge.execJson(cmd);
+                            String hex = String.format(java.util.Locale.US, "#%02X%02X%02X",
+                                Math.round(nr * 255f), Math.round(ng * 255f), Math.round(nb * 255f));
+                            showStudioToast("Paint Color " + hex);
+                        });
                     } else {
                         dispatchAndNotify(id);
                     }
