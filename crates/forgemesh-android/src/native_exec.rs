@@ -2302,6 +2302,31 @@ fn cmd_mcp_extra_tools() -> String {
     format!("{{\"ok\":true,\"tools\":{}}}", TOOLS_JSON)
 }
 
+
+fn cmd_get_paint_color(st: &AppState) -> String {
+    let c = st.paint_color;
+    ok_json(format!("\"color\":[{:.4},{:.4},{:.4}],\"hex\":\"#{:02X}{:02X}{:02X}\"", c.r, c.g, c.b, (c.r.clamp(0.0, 1.0) * 255.0).round() as u8, (c.g.clamp(0.0, 1.0) * 255.0).round() as u8, (c.b.clamp(0.0, 1.0) * 255.0).round() as u8))
+}
+
+fn cmd_set_paint_color(st: &mut AppState, req: &JsonVal) -> String {
+    if let Some(c) = req.get_vec3("color") {
+        st.paint_color = Color::rgb(c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0));
+    } else if let Some(hex) = req.get_str("hex") {
+        let clean = hex.trim().trim_start_matches('#');
+        if clean.len() == 6 {
+            if let (Ok(r), Ok(g), Ok(b)) = (
+                u8::from_str_radix(&clean[0..2], 16),
+                u8::from_str_radix(&clean[2..4], 16),
+                u8::from_str_radix(&clean[4..6], 16),
+            ) {
+                st.paint_color = Color::rgb(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+            }
+        }
+    }
+    let c = st.paint_color;
+    ok_json(format!("\"color\":[{:.4},{:.4},{:.4}]", c.r, c.g, c.b))
+}
+
 pub fn execute_json_command(raw: &str) -> String {
     let req = match JsonVal::parse(raw) {
         Ok(v) => v,
@@ -2355,6 +2380,8 @@ pub fn execute_json_command(raw: &str) -> String {
         "vfx_get_state" => cmd_vfx_get_state(&mut st),
         "vfx_update" => cmd_vfx_update(&mut st, &req),
         "vfx_set_texture" => cmd_vfx_set_texture(&mut st, &req),
+        "get_paint_color" => cmd_get_paint_color(&st),
+        "set_paint_color" => cmd_set_paint_color(&mut st, &req),
         other => err_json(&format!("Unknown native cmd '{}'", other)),
     }
 }
