@@ -559,6 +559,17 @@ public class OutlineIconDrawable extends Drawable {
             p.lineTo(17.8f, 13.2f);
             p.close();
             c.drawPath(p, stroke);
+        } else if ("gizmo".equals(k)) {
+            // Unified 3D Transform Gizmo: rotation arc + 3D XYZ arrows + center hub
+            c.drawArc(rf(4.8f, 4.8f, 19.2f, 19.2f), 25f, 220f, false, stroke);
+            c.drawLine(12.0f, 12.0f, 12.0f, 3.4f, stroke);
+            c.drawLine(12.0f, 3.4f, 9.7f, 6.0f, stroke);
+            c.drawLine(12.0f, 3.4f, 14.3f, 6.0f, stroke);
+            c.drawLine(12.0f, 12.0f, 20.2f, 15.8f, stroke);
+            c.drawLine(20.2f, 15.8f, 17.0f, 16.5f, stroke);
+            c.drawLine(20.2f, 15.8f, 18.7f, 13.0f, stroke);
+            c.drawLine(12.0f, 12.0f, 4.4f, 16.6f, stroke);
+            c.drawCircle(12.0f, 12.0f, 1.8f, fill);
         } else if ("move".equals(k)) {
             // Balanced 4-way gizmo arrows
             c.drawLine(12.0f, 3.6f, 12.0f, 20.4f, stroke);
