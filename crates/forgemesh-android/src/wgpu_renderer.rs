@@ -245,7 +245,27 @@ fn finalize_color(linear_hdr: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    // v5.2.0 VFX Procedural Flipbook Billboard Particle Pass (encoded via uv.x <= -1.5)
+    // Sample 2D texture atlas in uniform control flow (serves both PBR meshes and custom VFX textures/flipbooks)
+    let is_vfx_tex = in.uv.x < -3.5;
+    let atlas_uv = select(in.uv, vec2<f32>(-in.uv.x - 4.0, in.uv.y), is_vfx_tex);
+    let tex_sample = textureSample(albedo_tex, albedo_sampler, clamp(atlas_uv, vec2<f32>(0.0), vec2<f32>(1.0)));
+
+    // v5.3.0 Custom RGBA Texture / Flipbook Spritesheet Particle Pass (encoded via uv.x < -3.5)
+    if (is_vfx_tex) {
+        let light_em = clamp(in.mat.x, 0.0, 1.0);
+        let opacity = clamp(in.mat.y, 0.0, 1.0);
+        let brightness = max(in.mat.z, 0.1);
+        let lum = max(tex_sample.r, max(tex_sample.g, tex_sample.b));
+        let eff_alpha = mix(tex_sample.a, lum * tex_sample.a, light_em * 0.85) * opacity;
+        if (eff_alpha < 0.04) {
+            discard;
+        }
+        let lin_col = pow(clamp(tex_sample.rgb * in.base_color, vec3<f32>(0.01), vec3<f32>(1.0)), vec3<f32>(2.2));
+        let hdr_col = lin_col * (0.70 + brightness * (0.45 + light_em * 0.90));
+        return vec4<f32>(finalize_color(hdr_col), clamp(eff_alpha, 0.0, 1.0));
+    }
+
+    // v5.2.0 VFX Procedural Flipbook Billboard Particle Pass (encoded via uv.x in [-3.5, -1.5])
     if (in.uv.x < -1.5) {
         let lu = clamp(-in.uv.x - 2.0, 0.0, 1.0);
         let lv = clamp(in.uv.y, 0.0, 1.0);
@@ -328,7 +348,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     // Mode 0: True Cook-Torrance GGX PBR + Procedural Studio IBL + 2D Albedo Atlas + Ground Contact AO
-    let tex_sample = textureSample(albedo_tex, albedo_sampler, clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0)));
     var base_srgb = in.base_color;
     if (in.uv.x >= 0.0) {
         base_srgb = base_srgb * tex_sample.rgb;
