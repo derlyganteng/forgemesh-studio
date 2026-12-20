@@ -2479,6 +2479,152 @@ public class MainActivity extends Activity {
                 refreshTimelineUi();
             }
 
+            // v5.1.0 Blender-style Rigid Body Physics Engine Inspector Section
+            if (selectedObj != null) {
+                boolean physLive = root.optBoolean("physics_live", false);
+                double physGrav = root.optDouble("phys_gravity", -9.81);
+                boolean physFloor = root.optBoolean("phys_floor", true);
+                String pType = root.optString("sel_phys_type", "None");
+                String pShape = root.optString("sel_phys_shape", "Auto");
+                float pMass = (float) root.optDouble("sel_phys_mass", 1.0);
+                float pBounce = (float) root.optDouble("sel_phys_bounce", 0.35);
+                float pFric = (float) root.optDouble("sel_phys_friction", 0.50);
+
+                TextView phHdr = new TextView(this);
+                phHdr.setText(physLive ? "PHYSICS · SIMULATING" : "PHYSICS (RIGID BODY)");
+                phHdr.setTextSize(9.5f);
+                phHdr.setTextColor(physLive ? cAccent() : Color.parseColor("#888888"));
+                phHdr.setPadding(0, dp(8), 0, dp(3));
+                inspectorContainer.addView(phHdr);
+
+                LinearLayout phCtrlRow = new LinearLayout(this);
+                phCtrlRow.setOrientation(LinearLayout.HORIZONTAL);
+                TextView btnSim = makeMiniChip(physLive ? "⏸ Pause" : "▶ Sim", v -> {
+                    String res = NativeBridge.execJson("{\"cmd\":\"physics_control\",\"action\":\"toggle\"}");
+                    glView.reloadMesh();
+                    refreshSceneUi();
+                    try {
+                        JSONObject jo = new JSONObject(res);
+                        showStudioToast(jo.optString("msg", jo.optString("error", "Physics")));
+                    } catch (Exception ignored) {}
+                });
+                if (physLive) btnSim.setTextColor(cAccent());
+                phCtrlRow.addView(btnSim);
+                phCtrlRow.addView(makeSpacer(dp(3)));
+                phCtrlRow.addView(makeMiniChip("↺ Reset", v -> {
+                    NativeBridge.execJson("{\"cmd\":\"physics_control\",\"action\":\"reset\"}");
+                    glView.reloadMesh();
+                    refreshSceneUi();
+                    showStudioToast("Physics Reset");
+                }));
+                phCtrlRow.addView(makeSpacer(dp(3)));
+                phCtrlRow.addView(makeMiniChip("Step", v -> {
+                    NativeBridge.execJson("{\"cmd\":\"physics_control\",\"action\":\"step\"}");
+                    glView.reloadMesh();
+                    refreshSceneUi();
+                }));
+                phCtrlRow.addView(makeSpacer(dp(3)));
+                phCtrlRow.addView(makeMiniChip("Bake", v -> {
+                    String res = NativeBridge.execJson("{\"cmd\":\"physics_control\",\"action\":\"bake\"}");
+                    glView.reloadMesh();
+                    refreshSceneUi();
+                    refreshTimelineUi();
+                    try {
+                        JSONObject jo = new JSONObject(res);
+                        showStudioToast(jo.optString("msg", "Baked Physics Keyframes"));
+                    } catch (Exception ignored) {}
+                }));
+                inspectorContainer.addView(phCtrlRow);
+
+                LinearLayout phTypeRow = new LinearLayout(this);
+                phTypeRow.setOrientation(LinearLayout.HORIZONTAL);
+                phTypeRow.setPadding(0, dp(4), 0, 0);
+                String[][] bodyTypes = new String[][]{{"Off", "None"}, {"Active", "Active"}, {"Passive", "Passive"}};
+                for (int bi = 0; bi < bodyTypes.length; bi++) {
+                    final String bLbl = bodyTypes[bi][0];
+                    final String bVal = bodyTypes[bi][1];
+                    TextView chip = makeMiniChip(bLbl, v -> {
+                        NativeBridge.execJson("{\"cmd\":\"set_physics\",\"body_type\":\"" + bVal + "\"}");
+                        glView.reloadMesh();
+                        refreshSceneUi();
+                        showStudioToast("Rigid Body: " + bLbl);
+                    });
+                    if (bVal.equalsIgnoreCase(pType)) chip.setTextColor(cAccent());
+                    phTypeRow.addView(chip);
+                    if (bi < bodyTypes.length - 1) phTypeRow.addView(makeSpacer(dp(3)));
+                }
+                inspectorContainer.addView(phTypeRow);
+
+                if (!"None".equalsIgnoreCase(pType)) {
+                    LinearLayout phShapeRow = new LinearLayout(this);
+                    phShapeRow.setOrientation(LinearLayout.HORIZONTAL);
+                    phShapeRow.setPadding(0, dp(4), 0, dp(2));
+                    String[] shapes = new String[]{"Auto", "Box", "Sphere", "Capsule"};
+                    for (int si = 0; si < shapes.length; si++) {
+                        final String sh = shapes[si];
+                        TextView sChip = makeMiniChip(sh, v -> {
+                            NativeBridge.execJson("{\"cmd\":\"set_physics\",\"shape\":\"" + sh + "\"}");
+                            refreshSceneUi();
+                        });
+                        if (sh.equalsIgnoreCase(pShape)) sChip.setTextColor(cAccent());
+                        phShapeRow.addView(sChip);
+                        if (si < shapes.length - 1) phShapeRow.addView(makeSpacer(dp(3)));
+                    }
+                    inspectorContainer.addView(phShapeRow);
+
+                    if ("Active".equalsIgnoreCase(pType)) {
+                        inspectorContainer.addView(makePropStepper("Mass", pMass, 0.50f, val -> {
+                            float m = Math.max(0.1f, val);
+                            NativeBridge.execJson(String.format(Locale.US, "{\"cmd\":\"set_physics\",\"mass\":%.2f}", m));
+                            refreshSceneUi();
+                        }));
+                    }
+                    inspectorContainer.addView(makePropStepper("Bnc", pBounce, 0.10f, val -> {
+                        float b = Math.max(0f, Math.min(1f, val));
+                        NativeBridge.execJson(String.format(Locale.US, "{\"cmd\":\"set_physics\",\"bounciness\":%.2f}", b));
+                        refreshSceneUi();
+                    }));
+                    inspectorContainer.addView(makePropStepper("Fric", pFric, 0.10f, val -> {
+                        float f = Math.max(0f, Math.min(1f, val));
+                        NativeBridge.execJson(String.format(Locale.US, "{\"cmd\":\"set_physics\",\"friction\":%.2f}", f));
+                        refreshSceneUi();
+                    }));
+                }
+
+                LinearLayout phWorldRow = new LinearLayout(this);
+                phWorldRow.setOrientation(LinearLayout.HORIZONTAL);
+                phWorldRow.setPadding(0, dp(4), 0, 0);
+                TextView floorChip = makeMiniChip(physFloor ? "Floor:ON" : "Floor:OFF", v -> {
+                    NativeBridge.execJson("{\"cmd\":\"set_physics\",\"floor_enabled\":" + (!physFloor) + "}");
+                    refreshSceneUi();
+                });
+                if (physFloor) floorChip.setTextColor(cAccent());
+                phWorldRow.addView(floorChip);
+                phWorldRow.addView(makeSpacer(dp(3)));
+                String gravLbl = String.format(Locale.US, "G:%.1f", physGrav);
+                phWorldRow.addView(makeMiniChip(gravLbl, v -> {
+                    double nextG = (physGrav < -5.0) ? -1.62 : (physGrav < -0.5 ? 0.0 : (physGrav < 1.0 ? 9.81 : -9.81));
+                    NativeBridge.execJson(String.format(Locale.US, "{\"cmd\":\"set_physics\",\"gravity\":%.2f}", nextG));
+                    refreshSceneUi();
+                    showStudioToast(String.format(Locale.US, "Gravity: %.2f m/s²", nextG));
+                }));
+                phWorldRow.addView(makeSpacer(dp(3)));
+                phWorldRow.addView(makeMiniChip("+Tower", v -> {
+                    NativeBridge.execJson("{\"cmd\":\"physics_control\",\"action\":\"demo_tower\"}");
+                    glView.reloadMesh();
+                    refreshSceneUi();
+                    showStudioToast("Tower Smash Physics Demo!");
+                }));
+                phWorldRow.addView(makeSpacer(dp(3)));
+                phWorldRow.addView(makeMiniChip("+Bounce", v -> {
+                    NativeBridge.execJson("{\"cmd\":\"physics_control\",\"action\":\"demo_bounce\"}");
+                    glView.reloadMesh();
+                    refreshSceneUi();
+                    showStudioToast("Bouncy Balls Physics Demo!");
+                }));
+                inspectorContainer.addView(phWorldRow);
+            }
+
             // v3.0.0 Procedural PBR Shader & Emission Inspector Section
             if (selectedObj != null) {
                 String shName = root.optString("sel_shader", "Solid");
