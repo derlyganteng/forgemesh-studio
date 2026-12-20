@@ -557,13 +557,13 @@ impl AppState {
         let is_edit = self.workspace_mode == "edit";
 
         // 1. 14-float PBR vertex buffer + 2D Albedo Texture Atlas + Live VFX Particle Billboards
-        let (mut vbuf, atlas_rgba, atlas_w, atlas_h) = self.scene.build_gl_pbr_vertex_buffer_with_atlas(t, is_edit, &self.selected_faces, self.uv_checker);
+        let (mut vbuf, atlas_rgba, atlas_w, atlas_h, vfx_tex_rects) = self.scene.build_gl_pbr_vertex_buffer_with_atlas_and_vfx(t, is_edit, &self.selected_faces, self.uv_checker);
         if self.scene.vfx.total_particles() > 0 {
             let eye = self.camera.eye();
             let fwd = (self.camera.target - eye).normalize();
             let right = fwd.cross(Vec3::Y).normalize();
             let up = right.cross(fwd).normalize();
-            self.scene.vfx.append_billboard_vertices(right, up, &mut vbuf);
+            self.scene.vfx.append_billboard_vertices_with_atlas(right, up, &vfx_tex_rects, &mut vbuf);
         }
         self.last_vertex_buf = vbuf;
         self.last_atlas_rgba = atlas_rgba;
