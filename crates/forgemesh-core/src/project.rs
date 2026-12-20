@@ -57,6 +57,7 @@ fn str_to_shader(s: &str) -> ProceduralShader {
 fn str_to_kind(s: &str) -> ObjectKind {
     match s {
         "camera" => ObjectKind::Camera,
+        "group" => ObjectKind::Group,
         "light_sun" => ObjectKind::Light(LightKind::Sun),
         "light_point" => ObjectKind::Light(LightKind::Point),
         "light_spot" => ObjectKind::Light(LightKind::Spot),
