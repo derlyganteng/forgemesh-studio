@@ -151,6 +151,10 @@ public class MainActivity extends Activity {
     private String mcpWorkerUrl = McpBridgeService.DEFAULT_WORKER_BASE;
     private String mcpToken = "";
     private String mcpStatusText = "OFFLINE";
+    private boolean mcpLiveWatch = true;
+    private int mcpLiveStepMs = 220;
+    private TextView aiLivePill;
+    private Runnable hideAiLivePillTask;
     private LinearLayout topBarWrapperRef;
     private View topBottomBorderRef;
     private FrameLayout bottomDockRef;
@@ -202,6 +206,8 @@ public class MainActivity extends Activity {
         defaultShadingIdx = prefs.getInt("default_shading_idx", 0);
         mcpRemoteEnabled = prefs.getBoolean("mcp_remote_enabled", false);
         mcpLocalEnabled = prefs.getBoolean("mcp_local_enabled", false);
+        mcpLiveWatch = prefs.getBoolean("mcp_live_watch", true);
+        mcpLiveStepMs = prefs.getInt("mcp_live_step_ms", 220);
         mcpWorkerUrl = McpBridgeService.DEFAULT_WORKER_BASE;
         mcpToken = prefs.getString("mcp_token", "");
         if (mcpToken == null || mcpToken.trim().length() < 12) {
@@ -238,7 +244,13 @@ public class MainActivity extends Activity {
             public boolean getAutoFitImports() {
                 return autoFitImports;
             }
+            @Override
+            public void onAiStepStatus(String stepLabel) {
+                uiHandler.post(() -> updateAiLivePill(stepLabel));
+            }
         });
+        mcpBridge.setLiveWatch(mcpLiveWatch, mcpLiveStepMs);
+        NativeBridge.execJson("{\"cmd\":\"set_ai_watch\",\"enabled\":" + mcpLiveWatch + "}");
         mcpBridge.configure(mcpWorkerUrl, mcpToken, mcpRemoteEnabled, mcpLocalEnabled);
         rootLayout.addView(glView, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -342,6 +354,23 @@ public class MainActivity extends Activity {
         sLp.setMargins(dp(10), dp(48), 0, 0);
         statsBadge.setVisibility(showStatsHud ? View.VISIBLE : View.GONE);
         chrome.addView(statsBadge, sLp);
+
+        // 2b. Live AI Step-by-Step HUD Pill (top-center, monochrome + cyan indicator)
+        aiLivePill = new TextView(this);
+        aiLivePill.setTextSize(11.0f);
+        aiLivePill.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        aiLivePill.setTextColor(Color.parseColor("#E6F7F8"));
+        aiLivePill.setPadding(dp(12), dp(5), dp(12), dp(5));
+        GradientDrawable aiPillBg = new GradientDrawable();
+        aiPillBg.setColor(Color.parseColor("#E6161C20"));
+        aiPillBg.setStroke(dp(1), Color.parseColor("#5CE1E6"));
+        aiPillBg.setCornerRadius(dp(14));
+        aiLivePill.setBackground(aiPillBg);
+        aiLivePill.setVisibility(View.GONE);
+        FrameLayout.LayoutParams aiLp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        aiLp.setMargins(dp(10), dp(48), dp(10), 0);
+        chrome.addView(aiLivePill, aiLp);
 
         // 3. Custom Floating Studio Toast Pill
         studioToastPill = new TextView(this);
@@ -1283,6 +1312,21 @@ public class MainActivity extends Activity {
         if (hideToastTask != null) uiHandler.removeCallbacks(hideToastTask);
         hideToastTask = () -> studioToastPill.setVisibility(View.GONE);
         uiHandler.postDelayed(hideToastTask, 1800);
+    }
+
+    private void updateAiLivePill(String stepLabel) {
+        if (aiLivePill == null) return;
+        if (hideAiLivePillTask != null) uiHandler.removeCallbacks(hideAiLivePillTask);
+        if (stepLabel == null || stepLabel.isEmpty()) {
+            aiLivePill.setVisibility(View.GONE);
+            return;
+        }
+        aiLivePill.setText("\u25CF " + stepLabel);
+        aiLivePill.setVisibility(View.VISIBLE);
+        hideAiLivePillTask = () -> {
+            if (aiLivePill != null) aiLivePill.setVisibility(View.GONE);
+        };
+        uiHandler.postDelayed(hideAiLivePillTask, 2200);
     }
 
     private void dismissPopovers() {
@@ -3665,6 +3709,8 @@ public class MainActivity extends Activity {
             .putInt("default_shading_idx", defaultShadingIdx)
             .putBoolean("mcp_remote_enabled", mcpRemoteEnabled)
             .putBoolean("mcp_local_enabled", mcpLocalEnabled)
+            .putBoolean("mcp_live_watch", mcpLiveWatch)
+            .putInt("mcp_live_step_ms", mcpLiveStepMs)
             .putString("mcp_worker_url", mcpWorkerUrl)
             .putString("mcp_token", mcpToken)
             .apply();
@@ -3975,6 +4021,39 @@ public class MainActivity extends Activity {
             showMcpTunnelModal();
         }));
         body.addView(localRow);
+
+        // Watch AI Live (1-by-1 Showcase Mode)
+        LinearLayout watchRow = makeSettingsRow("Watch AI Live (1-by-1)", "Animate gizmo, tween transforms & pace batch steps");
+        watchRow.addView(makeStudioToggleChip(mcpLiveWatch ? "ON" : "OFF", mcpLiveWatch, v -> {
+            mcpLiveWatch = !mcpLiveWatch;
+            saveStudioPrefs();
+            mcpBridge.setLiveWatch(mcpLiveWatch, mcpLiveStepMs);
+            NativeBridge.execJson("{\"cmd\":\"set_ai_watch\",\"enabled\":" + mcpLiveWatch + "}");
+            showMcpTunnelModal();
+        }));
+        body.addView(watchRow);
+
+        if (mcpLiveWatch) {
+            LinearLayout spdRow = new LinearLayout(this);
+            spdRow.setOrientation(LinearLayout.HORIZONTAL);
+            spdRow.setPadding(0, dp(2), 0, dp(6));
+            String[] spdLabels = { "Fast 120ms", "Normal 220ms", "Slow 380ms" };
+            int[] spdVals = { 120, 220, 380 };
+            for (int si = 0; si < spdLabels.length; si++) {
+                final int msVal = spdVals[si];
+                TextView sc = makeStudioToggleChip(spdLabels[si], mcpLiveStepMs == msVal, v -> {
+                    mcpLiveStepMs = msVal;
+                    saveStudioPrefs();
+                    mcpBridge.setLiveWatch(mcpLiveWatch, mcpLiveStepMs);
+                    showMcpTunnelModal();
+                });
+                LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                if (si > 0) slp.leftMargin = dp(6);
+                spdRow.addView(sc, slp);
+            }
+            body.addView(spdRow);
+        }
 
         body.addView(makeSettingsDivider());
         body.addView(makePanelSectionLabel("YOUR MCP TUNNEL LINK"));
