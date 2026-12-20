@@ -109,7 +109,13 @@ fn spawn_mesh_obj(st: &mut AppState, name: &str, mesh: Mesh, req: &JsonVal, undo
             let _ = st.scene.set_parent(id, Some(pid));
         }
     }
-    st.rebuild_buffers();
+    if st.ai_live_watch {
+        st.scene.select_single(id);
+        st.set_active_tool("move");
+        st.start_spawn_pop_tween(id, 0.16);
+    } else {
+        st.rebuild_buffers();
+    }
     ok_json(format!(
         "\"id\":{},\"name\":\"{}\",\"verts\":{},\"faces\":{},\"tris\":{}",
         id, escape_json(name), nv, nf, nt
@@ -1038,7 +1044,8 @@ fn cmd_create_sdf_sculpt(st: &mut AppState, req: &JsonVal) -> String {
     ))
 }
 
-fn cmd_inspect_bounds(st: &AppState, req: &JsonVal) -> String {
+fn cmd_inspect_bounds(st: &mut AppState, req: &JsonVal) -> String {
+    st.finish_all_tweens();
     if let Some(id) = req.get_u64("id").filter(|&v| v > 0) {
         let obj = match st.scene.objects.iter().find(|o| o.id == id) {
             Some(o) => o,
@@ -1090,6 +1097,7 @@ fn cmd_inspect_bounds(st: &AppState, req: &JsonVal) -> String {
 }
 
 fn cmd_frame_scene(st: &mut AppState, req: &JsonVal) -> String {
+    st.finish_all_tweens();
     let bounds = if let Some(id) = req.get_u64("id").filter(|&v| v > 0) {
         match st.scene.objects.iter().find(|o| o.id == id) {
             Some(o) => st.scene.object_world_bounds(o, None),
@@ -1253,6 +1261,56 @@ fn cmd_set_camera_pov(st: &mut AppState, req: &JsonVal) -> String {
     ))
 }
 
+fn cmd_set_ai_watch(st: &mut AppState, req: &JsonVal) -> String {
+    let enabled = req.get_bool("enabled").unwrap_or(true);
+    st.ai_live_watch = enabled;
+    if !enabled {
+        st.finish_all_tweens();
+    }
+    ok_json(format!("\"ai_live_watch\":{}", enabled))
+}
+
+fn cmd_flush_tweens(st: &mut AppState) -> String {
+    st.finish_all_tweens();
+    ok_json("\"flushed\":true".to_string())
+}
+
+fn cmd_ai_focus(st: &mut AppState, req: &JsonVal) -> String {
+    let id = match find_target_id(st, req, "id") {
+        Some(v) => v,
+        None => return ok_json("\"focused\":false".to_string()),
+    };
+    st.scene.select_single(id);
+    if let Some(tool) = req.get_str("tool") {
+        if matches!(tool, "move" | "rotate" | "scale" | "select") {
+            st.set_active_tool(tool);
+        }
+    }
+    let dur = req.get_f32("duration").unwrap_or(0.18).clamp(0.05, 0.8);
+    if req.get_bool("pop_in").unwrap_or(false) {
+        st.start_spawn_pop_tween(id, dur);
+    } else if let Some(obj) = st.scene.objects.iter().find(|o| o.id == id) {
+        let to_pos = obj.transform.position;
+        let to_rot = obj.transform.rotation_deg;
+        let to_scale = obj.transform.scale;
+        let from_pos = req.get("from_pos").and_then(|v| {
+            let a = parse_f32_vec(v);
+            if a.len() >= 3 { Some(Vec3::new(a[0], a[1], a[2])) } else { None }
+        }).unwrap_or(to_pos);
+        let from_rot = req.get("from_rot").and_then(|v| {
+            let a = parse_f32_vec(v);
+            if a.len() >= 3 { Some(Vec3::new(a[0], a[1], a[2])) } else { None }
+        }).unwrap_or(to_rot);
+        let from_scale = req.get("from_scale").and_then(|v| {
+            let a = parse_f32_vec(v);
+            if a.len() >= 3 { Some(Vec3::new(a[0], a[1], a[2])) } else { None }
+        }).unwrap_or(to_scale);
+        st.start_transform_tween(id, from_pos, from_rot, from_scale, to_pos, to_rot, to_scale, dur);
+    }
+    st.rebuild_buffers();
+    ok_json(format!("\"focused\":true,\"id\":{}", id))
+}
+
 pub fn execute_json_command(raw: &str) -> String {
     let req = match JsonVal::parse(raw) {
         Ok(v) => v,
@@ -1279,13 +1337,16 @@ pub fn execute_json_command(raw: &str) -> String {
         "paint_uv" => cmd_paint_uv(&mut st, &req),
         "voxel_ops" => cmd_voxel_ops(&mut st, &req),
         "create_sdf_sculpt" => cmd_create_sdf_sculpt(&mut st, &req),
-        "inspect_bounds" => cmd_inspect_bounds(&st, &req),
+        "inspect_bounds" => cmd_inspect_bounds(&mut st, &req),
         "frame_scene" => cmd_frame_scene(&mut st, &req),
         "set_parent" => cmd_set_parent(&mut st, &req),
         "add_camera" => cmd_add_camera(&mut st, &req),
         "add_light" => cmd_add_light(&mut st, &req),
         "set_camera_pov" => cmd_set_camera_pov(&mut st, &req),
         "set_texture_image" => cmd_set_texture_image(&mut st, &req),
+        "set_ai_watch" => cmd_set_ai_watch(&mut st, &req),
+        "flush_tweens" => cmd_flush_tweens(&mut st),
+        "ai_focus" => cmd_ai_focus(&mut st, &req),
         other => err_json(&format!("Unknown native cmd '{}'", other)),
     }
 }
