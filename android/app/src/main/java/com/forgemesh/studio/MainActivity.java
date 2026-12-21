@@ -172,6 +172,10 @@ public class MainActivity extends Activity {
     private TextView aiLivePill;
     private Runnable hideAiLivePillTask;
     private LinearLayout topBarWrapperRef;
+    private LinearLayout topMenuBarRef;
+    private LinearLayout modeRibbonBarRef;
+    private LinearLayout modeRibbonRow;
+    private TextView topProjectTitleLabel;
     private View topBottomBorderRef;
     private FrameLayout bottomDockRef;
     private LinearLayout animTitleBarRef;
@@ -275,81 +279,96 @@ public class MainActivity extends Activity {
         FrameLayout chrome = new FrameLayout(this);
         editorChrome = chrome;
 
-        // 1. Connected Edge-to-Edge Top Bar (Undo & Redo prominent at left-front!)
+        // 1. Two-Row Studio Top Bar (Row 1: Desktop Menu Bar; Row 2: Ribbon-Style Mode Bar; tools stay in bottom dock)
         LinearLayout topBarWrapper = new LinearLayout(this);
         topBarWrapperRef = topBarWrapper;
         topBarWrapper.setOrientation(LinearLayout.VERTICAL);
-        topBarWrapper.setBackgroundColor(Color.parseColor("#EE2C2C2C"));
+        topBarWrapper.setBackgroundColor(Color.parseColor("#F514161D"));
 
-        LinearLayout topBarOuter = new LinearLayout(this);
-        topBarOuter.setOrientation(LinearLayout.HORIZONTAL);
-        topBarOuter.setGravity(Gravity.CENTER_VERTICAL);
-        topBarOuter.setMinimumHeight(dp(40));
+        // --- Row 1: Upper Desktop Menu Bar (File, Edit, Add, View, Modifiers, Lighting, Assets, Settings + Project Title) ---
+        LinearLayout topMenuBar = new LinearLayout(this);
+        topMenuBarRef = topMenuBar;
+        topMenuBar.setOrientation(LinearLayout.HORIZONTAL);
+        topMenuBar.setGravity(Gravity.CENTER_VERTICAL);
+        topMenuBar.setBackgroundColor(Color.parseColor("#FA12141A"));
+        topMenuBar.setMinimumHeight(dp(28));
 
-        HorizontalScrollView topScroll = new HorizontalScrollView(this);
-        topScroll.setHorizontalScrollBarEnabled(false);
-        LinearLayout topBarRow = new LinearLayout(this);
-        topBarRow.setOrientation(LinearLayout.HORIZONTAL);
-        topBarRow.setGravity(Gravity.CENTER_VERTICAL);
+        HorizontalScrollView menuScroll = new HorizontalScrollView(this);
+        menuScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout menuRow = new LinearLayout(this);
+        menuRow.setOrientation(LinearLayout.HORIZONTAL);
+        menuRow.setGravity(Gravity.CENTER_VERTICAL);
+        menuRow.setPadding(dp(8), 0, dp(8), 0);
 
-        topBarRow.addView(makeSpacer(dp(6)));
-        topBarRow.addView(makeTopIconBtn("undo", true, () -> dispatchAndNotify("undo")));
-        topBarRow.addView(makeTopIconBtn("redo", true, () -> dispatchAndNotify("redo")));
-        topBarRow.addView(makeVerticalDivider());
-        topBarRow.addView(makeTopIconTab("file", "File", this::showFileMenu, null, null));
-        topBarRow.addView(makeVerticalDivider());
-        topBarRow.addView(makeTopIconTab("edit", "Edit", this::showEditMenu, null, null));
-        topBarRow.addView(makeVerticalDivider());
-        topBarRow.addView(makeTopIconTab("plus", "Add", this::showAddMenu, null, null));
-        topBarRow.addView(makeVerticalDivider());
-        topBarRow.addView(makeTopIconTab("mod", "Mod", this::showModifiersMenu, null, null));
-        topBarRow.addView(makeVerticalDivider());
-        topBarRow.addView(makeTopIconTab("view", "View", this::showViewMenu, null, null));
-        topBarRow.addView(makeVerticalDivider());
-        topBarRow.addView(makeTopIconTab("light_sun", "Light", this::showLightingRenderPanel, null, null));
-        topBarRow.addView(makeVerticalDivider());
-        topBarRow.addView(makeTopIconTab("explorer", "Scene", v -> toggleExplorerDrawer(),
-            iv -> explorerTabIcon = iv, tv -> explorerTabLabel = tv));
-        topBarRow.addView(makeVerticalDivider());
-        topBarRow.addView(makeTopIconTab("file", "Assets", v -> showAssetManagerModal(assetManagerTab), null, null));
-        topBarRow.addView(makeVerticalDivider());
-        topBarRow.addView(makeTopIconTab("mode_animate", "Anim", v -> toggleTimelinePanel(),
-            iv -> animTabIcon = iv, tv -> animTabLabel = tv));
-        topBarRow.addView(makeVerticalDivider());
-        topBarRow.addView(makeTopIconTab("add_cube", "Object ▾", this::showModeMenu,
-            iv -> modeTabIcon = iv, tv -> modeTabLabel = tv));
-        topBarRow.addView(makeVerticalDivider());
+        ImageView brandIcon = new ImageView(this);
+        brandIcon.setImageDrawable(new OutlineIconDrawable(this, "add_cube", Color.WHITE));
+        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(dp(15), dp(15));
+        bLp.rightMargin = dp(8);
+        menuRow.addView(brandIcon, bLp);
 
-        topScroll.addView(topBarRow);
-        topBarOuter.addView(topScroll, new LinearLayout.LayoutParams(
-            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        View brandDiv = new View(this);
+        brandDiv.setBackgroundColor(Color.parseColor("#2A2E3A"));
+        LinearLayout.LayoutParams bdLp = new LinearLayout.LayoutParams(dp(1), dp(14));
+        bdLp.rightMargin = dp(4);
+        menuRow.addView(brandDiv, bdLp);
 
-        // Right-aligned quick studio icon (Wireframe toggle)
-        LinearLayout quickRight = new LinearLayout(this);
-        quickRight.setOrientation(LinearLayout.HORIZONTAL);
-        quickRight.setGravity(Gravity.CENTER_VERTICAL);
-        quickRight.setPadding(dp(4), 0, dp(8), 0);
-        wireTopBtn = makeTopIconBtn("wireframe", false, () -> {
-            wireOverlayOn = !wireOverlayOn;
-            wireTopBtn.setImageDrawable(new OutlineIconDrawable(this, "wireframe", wireOverlayOn));
-            glView.toggleWireframe();
-            showStudioToast(wireOverlayOn ? "Wireframe Overlay: ON" : "Wireframe Overlay: OFF");
-        });
-        quickRight.addView(wireTopBtn);
-        settingsTopBtn = makeTopIconBtn("settings", false, this::showSettingsModal);
-        LinearLayout.LayoutParams setLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        setLp.leftMargin = dp(4);
-        quickRight.addView(settingsTopBtn, setLp);
-        topBarOuter.addView(quickRight, new LinearLayout.LayoutParams(
+        menuRow.addView(makeDesktopMenuItem("File", this::showFileMenu));
+        menuRow.addView(makeDesktopMenuItem("Edit", this::showEditMenu));
+        menuRow.addView(makeDesktopMenuItem("Add", this::showAddMenu));
+        menuRow.addView(makeDesktopMenuItem("View", this::showViewMenu));
+        menuRow.addView(makeDesktopMenuItem("Modifiers", this::showModifiersMenu));
+        menuRow.addView(makeDesktopMenuItem("Lighting", this::showLightingRenderPanel));
+        menuRow.addView(makeDesktopMenuItem("Assets", v -> showAssetManagerModal(assetManagerTab)));
+        menuRow.addView(makeDesktopMenuItem("Settings", v -> showSettingsModal()));
+
+        menuScroll.addView(menuRow);
+        topMenuBar.addView(menuScroll, new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+
+        topProjectTitleLabel = new TextView(this);
+        topProjectTitleLabel.setText(activeProjectName + " - ForgeMesh");
+        topProjectTitleLabel.setTextSize(11f);
+        topProjectTitleLabel.setTextColor(Color.parseColor("#C8CDD8"));
+        topProjectTitleLabel.setSingleLine(true);
+        topProjectTitleLabel.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        topProjectTitleLabel.setMaxWidth(dp(180));
+        topProjectTitleLabel.setPadding(dp(8), 0, dp(12), 0);
+        topMenuBar.addView(topProjectTitleLabel, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        topBarWrapper.addView(topBarOuter, new LinearLayout.LayoutParams(
+        topBarWrapper.addView(topMenuBar, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(28)));
+
+        View row1Sep = new View(this);
+        row1Sep.setBackgroundColor(Color.parseColor("#252834"));
+        topBarWrapper.addView(row1Sep, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+
+        // --- Row 2: Ribbon-Style Mode Bar (Icon-over-Label tiles with blue active pill + group dividers) ---
+        LinearLayout modeRibbonBar = new LinearLayout(this);
+        modeRibbonBarRef = modeRibbonBar;
+        modeRibbonBar.setOrientation(LinearLayout.HORIZONTAL);
+        modeRibbonBar.setGravity(Gravity.CENTER_VERTICAL);
+        modeRibbonBar.setBackgroundColor(Color.parseColor("#F51A1C24"));
+        modeRibbonBar.setMinimumHeight(dp(48));
+
+        HorizontalScrollView modeRibbonScroll = new HorizontalScrollView(this);
+        modeRibbonScroll.setHorizontalScrollBarEnabled(false);
+        modeRibbonRow = new LinearLayout(this);
+        modeRibbonRow.setOrientation(LinearLayout.HORIZONTAL);
+        modeRibbonRow.setGravity(Gravity.CENTER_VERTICAL);
+        modeRibbonRow.setPadding(dp(6), dp(3), dp(6), dp(3));
+        modeRibbonScroll.addView(modeRibbonRow);
+        modeRibbonBar.addView(modeRibbonScroll, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        rebuildModeRibbon();
+
+        topBarWrapper.addView(modeRibbonBar, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
 
         View topBottomBorder = new View(this);
         topBottomBorderRef = topBottomBorder;
-        topBottomBorder.setBackgroundColor(Color.parseColor("#666666"));
+        topBottomBorder.setBackgroundColor(Color.parseColor("#2D3140"));
         topBarWrapper.addView(topBottomBorder, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
 
@@ -369,7 +388,7 @@ public class MainActivity extends Activity {
         statsBadge.setBackground(badgeBg);
         FrameLayout.LayoutParams sLp = new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
-        sLp.setMargins(dp(10), dp(48), 0, 0);
+        sLp.setMargins(dp(10), dp(84), 0, 0);
         statsBadge.setVisibility(showStatsHud ? View.VISIBLE : View.GONE);
         chrome.addView(statsBadge, sLp);
 
@@ -387,7 +406,7 @@ public class MainActivity extends Activity {
         aiLivePill.setVisibility(View.GONE);
         FrameLayout.LayoutParams aiLp = new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        aiLp.setMargins(dp(10), dp(48), dp(10), 0);
+        aiLp.setMargins(dp(10), dp(84), dp(10), 0);
         chrome.addView(aiLivePill, aiLp);
 
         // 3. Custom Floating Studio Toast Pill
@@ -404,7 +423,7 @@ public class MainActivity extends Activity {
         studioToastPill.setVisibility(View.GONE);
         FrameLayout.LayoutParams tLp = new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        tLp.setMargins(0, dp(48), 0, 0);
+        tLp.setMargins(0, dp(84), 0, 0);
         chrome.addView(studioToastPill, tLp);
 
         // 4. Collapsible Explorer & Properties Inspector Drawer (Right side)
@@ -412,7 +431,7 @@ public class MainActivity extends Activity {
         explorerDrawer.setVisibility(View.GONE);
         FrameLayout.LayoutParams exLp = new FrameLayout.LayoutParams(
             dp(242), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END);
-        exLp.setMargins(0, dp(42), dp(6), dp(74));
+        exLp.setMargins(0, dp(80), dp(6), dp(74));
         chrome.addView(explorerDrawer, exLp);
 
         // 5. Floating Pill Bottom Dock
@@ -567,8 +586,15 @@ public class MainActivity extends Activity {
 
     private void applyThemeLive() {
         if (topBarWrapperRef != null) {
-            topBarWrapperRef.setBackgroundColor(cSurface(0xEE));
+            topBarWrapperRef.setBackgroundColor(materialYouEnabled ? cSurface(0xF5) : Color.parseColor("#F514161D"));
         }
+        if (topMenuBarRef != null) {
+            topMenuBarRef.setBackgroundColor(materialYouEnabled ? cPanelBg(0xFA) : Color.parseColor("#FA12141A"));
+        }
+        if (modeRibbonBarRef != null) {
+            modeRibbonBarRef.setBackgroundColor(materialYouEnabled ? cSurface(0xF5) : Color.parseColor("#F51A1C24"));
+        }
+        rebuildModeRibbon();
         if (topBottomBorderRef != null) {
             topBottomBorderRef.setBackgroundColor(cBorder());
         }
@@ -1247,7 +1273,7 @@ public class MainActivity extends Activity {
         animWinW = Math.min(screenW - dp(20), dp(540));
         animWinH = Math.min((int) (screenH * 0.40f), dp(172));
         animWinX = Math.max(dp(10), (screenW - animWinW) / 2);
-        animWinY = Math.max(dp(44), screenH - animWinH - dp(76));
+        animWinY = Math.max(dp(80), screenH - animWinH - dp(76));
         animWinCollapsed = false;
         animWinInitialized = true;
         applyAnimatorWindowLayout();
@@ -1279,7 +1305,7 @@ public class MainActivity extends Activity {
 
         int curH = animWinCollapsed ? dp(42) : animWinH;
         animWinX = Math.max(dp(4), Math.min(screenW - dp(80), animWinX));
-        animWinY = Math.max(dp(42), Math.min(screenH - dp(44), animWinY));
+        animWinY = Math.max(dp(80), Math.min(screenH - dp(44), animWinY));
 
         if (animWindowBody != null) {
             animWindowBody.setVisibility(animWinCollapsed ? View.GONE : View.VISIBLE);
@@ -1345,7 +1371,7 @@ public class MainActivity extends Activity {
                     int minH = dp(124);
                     int maxH = Math.max(minH, (int) (screenH * 0.74f));
                     int bottomEdge = startGeo[0] + startGeo[1];
-                    int newY = Math.max(dp(42), Math.min(bottomEdge - minH, startGeo[0] + dy));
+                    int newY = Math.max(dp(80), Math.min(bottomEdge - minH, startGeo[0] + dy));
                     int newH = Math.max(minH, Math.min(maxH, bottomEdge - newY));
                     animWinY = bottomEdge - newH;
                     animWinH = newH;
@@ -2089,6 +2115,9 @@ public class MainActivity extends Activity {
     }
 
     private void refreshSceneUi() {
+        if (topProjectTitleLabel != null) {
+            topProjectTitleLabel.setText(activeProjectName + " - ForgeMesh");
+        }
         refreshTimelineUi();
         try {
             JSONObject root = new JSONObject(NativeBridge.getSceneHierarchyJson());
@@ -3398,7 +3427,7 @@ public class MainActivity extends Activity {
                     int pw = rootLayout.getWidth();
                     int ph = rootLayout.getHeight();
                     if (pw > panel.getWidth()) nx = Math.max(dp(6), Math.min(pw - panel.getWidth() - dp(6), nx));
-                    if (ph > panel.getHeight()) ny = Math.max(dp(46), Math.min(ph - panel.getHeight() - dp(6), ny));
+                    if (ph > panel.getHeight()) ny = Math.max(dp(80), Math.min(ph - panel.getHeight() - dp(6), ny));
                     panel.setX(nx);
                     panel.setY(ny);
                     return true;
@@ -3497,14 +3526,116 @@ public class MainActivity extends Activity {
     }
 
     private void updateModeTabLabel() {
-        String raw = activeMode.replace("mode_", "");
-        String cap = raw.isEmpty() ? "Object" : Character.toUpperCase(raw.charAt(0)) + raw.substring(1);
-        modeTabLabel.setText(" " + cap + " ▾");
+        if (modeTabLabel != null) {
+            String raw = activeMode.replace("mode_", "");
+            String cap = raw.isEmpty() ? "Object" : Character.toUpperCase(raw.charAt(0)) + raw.substring(1);
+            modeTabLabel.setText(" " + cap + " ▾");
+        }
         if (modeTabIcon != null) {
             String ik = "mode_object".equals(activeMode) ? "add_cube"
                 : ("mode_edit".equals(activeMode) ? "sub_face" : activeMode);
             modeTabIcon.setImageDrawable(new OutlineIconDrawable(this, ik, true));
         }
+        rebuildModeRibbon();
+    }
+
+    private TextView makeDesktopMenuItem(String label, View.OnClickListener listener) {
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextSize(11.5f);
+        tv.setTextColor(Color.parseColor("#DCE0E8"));
+        tv.setGravity(Gravity.CENTER);
+        tv.setPadding(dp(9), dp(4), dp(9), dp(4));
+        tv.setSingleLine(true);
+        tv.setOnClickListener(listener);
+        return tv;
+    }
+
+    private View makeRibbonDivider() {
+        View v = new View(this);
+        v.setBackgroundColor(Color.parseColor("#2E3342"));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(1), dp(26));
+        lp.setMargins(dp(5), 0, dp(5), 0);
+        v.setLayoutParams(lp);
+        return v;
+    }
+
+    private LinearLayout makeRibbonTile(String iconKey, String label, int tintColor, boolean active, Runnable onClick) {
+        LinearLayout tile = new LinearLayout(this);
+        tile.setOrientation(LinearLayout.VERTICAL);
+        tile.setGravity(Gravity.CENTER);
+        tile.setMinimumWidth(dp(46));
+        tile.setPadding(dp(7), dp(4), dp(7), dp(4));
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, dp(42));
+        tLp.setMargins(dp(1), 0, dp(1), 0);
+        tile.setLayoutParams(tLp);
+
+        if (active) {
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(Color.parseColor("#1F2F57"));
+            bg.setStroke(dp(1), Color.parseColor("#4B75D6"));
+            bg.setCornerRadius(dp(6));
+            tile.setBackground(bg);
+        }
+
+        ImageView iv = new ImageView(this);
+        iv.setLayoutParams(new LinearLayout.LayoutParams(dp(18), dp(18)));
+        iv.setImageDrawable(new OutlineIconDrawable(this, iconKey, active ? Color.WHITE : tintColor));
+        tile.addView(iv);
+
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextSize(9.5f);
+        tv.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        tv.setSingleLine(true);
+        tv.setMaxLines(1);
+        tv.setTextColor(active ? Color.WHITE : Color.parseColor("#C4C9D4"));
+        LinearLayout.LayoutParams lLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lLp.topMargin = dp(2);
+        tile.addView(tv, lLp);
+
+        tile.setOnClickListener(v -> onClick.run());
+        return tile;
+    }
+
+    private void rebuildModeRibbon() {
+        if (modeRibbonRow == null) return;
+        modeRibbonRow.removeAllViews();
+
+        // Cluster 1: Quick Undo / Redo
+        modeRibbonRow.addView(makeRibbonTile("undo", "Undo", Color.parseColor("#C8CDD8"), false, () -> dispatchAndNotify("undo")));
+        modeRibbonRow.addView(makeRibbonTile("redo", "Redo", Color.parseColor("#C8CDD8"), false, () -> dispatchAndNotify("redo")));
+        modeRibbonRow.addView(makeRibbonDivider());
+
+        // Cluster 2: Modeling Modes (color-accented outline icons matching reference bar 3)
+        modeRibbonRow.addView(makeRibbonTile("add_cube", "Object", Color.parseColor("#B794F6"), "mode_object".equals(activeMode), () -> switchMode("mode_object")));
+        modeRibbonRow.addView(makeRibbonTile("sub_face", "Edit", Color.parseColor("#5EEAD4"), "mode_edit".equals(activeMode), () -> switchMode("mode_edit")));
+        modeRibbonRow.addView(makeRibbonTile("mode_sculpt", "Sculpt", Color.parseColor("#FBBF24"), "mode_sculpt".equals(activeMode), () -> switchMode("mode_sculpt")));
+        modeRibbonRow.addView(makeRibbonTile("mode_voxel", "Voxel", Color.parseColor("#F472B6"), "mode_voxel".equals(activeMode), () -> switchMode("mode_voxel")));
+        modeRibbonRow.addView(makeRibbonDivider());
+
+        // Cluster 3: Coloring, UV & Render Modes
+        modeRibbonRow.addView(makeRibbonTile("mode_paint", "Paint", Color.parseColor("#A3E635"), "mode_paint".equals(activeMode), () -> switchMode("mode_paint")));
+        modeRibbonRow.addView(makeRibbonTile("mode_uv", "UV", Color.parseColor("#60A5FA"), "mode_uv".equals(activeMode), () -> switchMode("mode_uv")));
+        modeRibbonRow.addView(makeRibbonTile("mode_render", "Render", Color.parseColor("#E2E8F0"), "mode_render".equals(activeMode), () -> switchMode("mode_render")));
+        modeRibbonRow.addView(makeRibbonDivider());
+
+        // Cluster 4: Rigging & Animation Modes
+        modeRibbonRow.addView(makeRibbonTile("mode_rig", "Rig", Color.parseColor("#FB923C"), "mode_rig".equals(activeMode), () -> switchMode("mode_rig")));
+        modeRibbonRow.addView(makeRibbonTile("mode_animate", "Animate", Color.parseColor("#FB7185"), "mode_animate".equals(activeMode), () -> switchMode("mode_animate")));
+        modeRibbonRow.addView(makeRibbonDivider());
+
+        // Cluster 5: Studio Panels & Toggles (like Explorer / Properties on the right of bar 3)
+        modeRibbonRow.addView(makeRibbonTile("wireframe", "Wire", Color.parseColor("#C8CDD8"), wireOverlayOn, () -> {
+            wireOverlayOn = !wireOverlayOn;
+            glView.toggleWireframe();
+            rebuildModeRibbon();
+            showStudioToast(wireOverlayOn ? "Wireframe Overlay: ON" : "Wireframe Overlay: OFF");
+        }));
+        modeRibbonRow.addView(makeRibbonTile("explorer", "Explorer", Color.parseColor("#C8CDD8"), explorerOpen, this::toggleExplorerDrawer));
+        modeRibbonRow.addView(makeRibbonTile("timeline", "Timeline", Color.parseColor("#C8CDD8"), timelineOpen, this::toggleTimelinePanel));
     }
 
     private void dispatchAndNotify(String actionId) {
@@ -3671,6 +3802,7 @@ public class MainActivity extends Activity {
         int col = active ? cAccent() : Color.WHITE;
         if (iv != null) iv.setImageDrawable(new OutlineIconDrawable(this, iconKey, col));
         if (tv != null) tv.setTextColor(col);
+        rebuildModeRibbon();
     }
 
     private TextView makeTopMenuTab(String text, View.OnClickListener listener) {
